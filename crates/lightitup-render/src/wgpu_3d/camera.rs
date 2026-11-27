@@ -1,0 +1,175 @@
+//! Column-major matrix math, three.js-compatible transforms (Euler XYZ), camera projection, AABBs.
+
+use lightitup_protocol::{Camera3dSpec, Transform3dSpec};
+
+pub(crate) type M4 = [[f32; 4]; 4];
+
+pub(crate) const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+pub(crate) fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub(crate) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(crate) fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let len = dot3(v, v).sqrt();
+    if len > 1e-6 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 1.0, 0.0] }
+}
+
+pub(crate) fn mat4_mul(a: &M4, b: &M4) -> M4 {
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] = (0..4).map(|k| a[k][r] * b[c][k]).sum();
+        }
+    }
+    out
+}
+
+pub(crate) fn transform_point(m: &M4, p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+/// three.js Euler order `XYZ`: R = Rx · Ry · Rz (column-major 3×3).
+pub(crate) fn mat3_rot_xyz(rot_deg: [f32; 3]) -> [[f32; 3]; 3] {
+    let (a, b) = (rot_deg[0].to_radians().cos(), rot_deg[0].to_radians().sin());
+    let (c, d) = (rot_deg[1].to_radians().cos(), rot_deg[1].to_radians().sin());
+    let (e, f) = (rot_deg[2].to_radians().cos(), rot_deg[2].to_radians().sin());
+    let (ae, af, be, bf) = (a * e, a * f, b * e, b * f);
+    // Rows of three.js `makeRotationFromEuler` (XYZ), transposed into columns.
+    let rows = [[c * e, -c * f, d], [af + be * d, ae - bf * d, -b * c], [bf - ae * d, be + af * d, a * c]];
+    [[rows[0][0], rows[1][0], rows[2][0]], [rows[0][1], rows[1][1], rows[2][1]], [rows[0][2], rows[1][2], rows[2][2]]]
+}
+
+pub(crate) fn mat4_trs(pos: [f32; 3], rot_deg: [f32; 3], scale: [f32; 3]) -> M4 {
+    let r = mat3_rot_xyz(rot_deg);
+    [
+        [r[0][0] * scale[0], r[0][1] * scale[0], r[0][2] * scale[0], 0.0],
+        [r[1][0] * scale[1], r[1][1] * scale[1], r[1][2] * scale[1], 0.0],
+        [r[2][0] * scale[2], r[2][1] * scale[2], r[2][2] * scale[2], 0.0],
+        [pos[0], pos[1], pos[2], 1.0],
+    ]
+}
+
+/// World matrix for a mesh nested in group transforms (outermost first).
+pub(crate) fn world_matrix(parents: &[Transform3dSpec], pos: [f32; 3], rot_deg: [f32; 3], scale: [f32; 3]) -> M4 {
+    let mut m = IDENTITY;
+    for p in parents {
+        m = mat4_mul(&m, &mat4_trs(p.position, p.rotation_deg, p.scale));
+    }
+    mat4_mul(&m, &mat4_trs(pos, rot_deg, scale))
+}
+
+pub(crate) fn is_finite_m4(m: &M4) -> bool {
+    m.iter().flatten().all(|v| v.is_finite())
+}
+
+/// Inverse-transpose of the upper 3×3 (columns, padded to vec4) for transforming normals.
+/// Degenerate (zero-scale) matrices fall back to the plain 3×3.
+pub(crate) fn normal_matrix(m: &M4) -> [[f32; 4]; 3] {
+    let a = [[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]];
+    // Columns of inverse-transpose = cofactor columns / det.
+    let c0 = cross3(a[1], a[2]);
+    let c1 = cross3(a[2], a[0]);
+    let c2 = cross3(a[0], a[1]);
+    let det = dot3(a[0], c0);
+    let s = if det.abs() > 1e-12 { 1.0 / det } else { return [[a[0][0], a[0][1], a[0][2], 0.0], [a[1][0], a[1][1], a[1][2], 0.0], [a[2][0], a[2][1], a[2][2], 0.0]] };
+    [[c0[0] * s, c0[1] * s, c0[2] * s, 0.0], [c1[0] * s, c1[1] * s, c1[2] * s, 0.0], [c2[0] * s, c2[1] * s, c2[2] * s, 0.0]]
+}
+
+pub(crate) struct ResolvedCamera {
+    pub view_proj: M4,
+    pub position: [f32; 3],
+}
+
+/// Right-handed look-at + WebGPU (0..1 depth) perspective, three.js `PerspectiveCamera` semantics.
+pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32) -> ResolvedCamera {
+    let f = norm3(sub3(cam.target, cam.position));
+    let mut r = cross3(f, cam.up);
+    if dot3(r, r) < 1e-6 {
+        r = cross3(f, [0.0, 0.0, 1.0]);
+    }
+    let r = norm3(r);
+    let u = cross3(r, f);
+    let view = [
+        [r[0], u[0], -f[0], 0.0],
+        [r[1], u[1], -f[1], 0.0],
+        [r[2], u[2], -f[2], 0.0],
+        [-dot3(r, cam.position), -dot3(u, cam.position), dot3(f, cam.position), 1.0],
+    ];
+    let fov = cam.fov_deg.clamp(1.0, 170.0).to_radians();
+    let near = cam.near.max(0.001);
+    let far = cam.far.max(near + 0.01);
+    let y = 1.0 / (fov * 0.5).tan();
+    let x = y / aspect.max(0.01);
+    let proj = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, far / (near - far), -1.0], [0.0, 0.0, far * near / (near - far), 0.0]];
+    ResolvedCamera { view_proj: mat4_mul(&proj, &view), position: cam.position }
+}
+
+#[allow(dead_code)] // consumed by shadows/fit/glTF (Tasks 8, 11, 12)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Aabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+#[allow(dead_code)]
+impl Aabb {
+    pub fn from_points(pts: impl IntoIterator<Item = [f32; 3]>) -> Option<Aabb> {
+        let mut it = pts.into_iter();
+        let first = it.next()?;
+        Some(it.fold(Aabb { min: first, max: first }, |b, p| Aabb {
+            min: [b.min[0].min(p[0]), b.min[1].min(p[1]), b.min[2].min(p[2])],
+            max: [b.max[0].max(p[0]), b.max[1].max(p[1]), b.max[2].max(p[2])],
+        }))
+    }
+
+    pub fn transform(&self, m: &M4) -> Aabb {
+        let (a, b) = (self.min, self.max);
+        let corners = (0..8).map(|i| transform_point(m, [if i & 1 == 0 { a[0] } else { b[0] }, if i & 2 == 0 { a[1] } else { b[1] }, if i & 4 == 0 { a[2] } else { b[2] }]));
+        Aabb::from_points(corners).unwrap_or(*self)
+    }
+
+    pub fn union(self, o: Aabb) -> Aabb {
+        Aabb {
+            min: [self.min[0].min(o.min[0]), self.min[1].min(o.min[1]), self.min[2].min(o.min[2])],
+            max: [self.max[0].max(o.max[0]), self.max[1].max(o.max[1]), self.max[2].max(o.max[2])],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euler_xyz_matches_three_js_order() {
+        // three.js: Euler(90°, 0, 90°) 'XYZ' maps +X → +Z... verify via R = Rx·Ry·Rz on unit X.
+        let r = mat3_rot_xyz([90.0, 0.0, 90.0]);
+        let m = [[r[0][0], r[0][1], r[0][2], 0.0], [r[1][0], r[1][1], r[1][2], 0.0], [r[2][0], r[2][1], r[2][2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let x = transform_point(&m, [1.0, 0.0, 0.0]);
+        // Rz(90) takes X→Y, then Rx(90) takes Y→Z.
+        assert!((x[2] - 1.0).abs() < 1e-5 && x[0].abs() < 1e-5 && x[1].abs() < 1e-5, "{x:?}");
+    }
+
+    #[test]
+    fn normal_matrix_handles_non_uniform_scale() {
+        let m = mat4_trs([0.0; 3], [0.0, 0.0, 45.0], [2.0, 1.0, 1.0]);
+        let n = normal_matrix(&m);
+        // Normal of the surface x = y (before transform) stays perpendicular to the transformed tangent.
+        let t = transform_point(&m, [1.0, -1.0, 0.0]);
+        let nn = [n[0][0] + n[1][0], n[0][1] + n[1][1], n[0][2] + n[1][2]];
+        assert!(dot3(t, nn).abs() < 1e-4);
+    }
+}

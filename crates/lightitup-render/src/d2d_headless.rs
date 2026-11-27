@@ -949,14 +949,12 @@ impl D2dHeadlessRenderer {
                         if slot.is_none() {
                             *slot = Some(crate::wgpu_3d::Wgpu3dRenderer::new()?);
                         }
-                        let t0 = std::time::Instant::now();
-                        let bgra = slot.as_mut().unwrap().render_scene_bgra(scene, w_px, h_px)?;
-                        self.record_stats3d(lightitup_protocol::Render3dStats {
-                            triangles: 0,
-                            draw_calls: scene.meshes.len().max(1) as u32,
-                            render3d_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        });
-                        bgra
+                        let out = slot.as_mut().unwrap().render_scene(scene, w_px, h_px)?;
+                        self.record_stats3d(out.stats);
+                        if let Ok(mut d) = self.diagnostics.lock() {
+                            d.extend(out.diagnostics);
+                        }
+                        out.bgra
                     };
                     let props = D2D1_BITMAP_PROPERTIES1 {
                         pixelFormat: D2D1_PIXEL_FORMAT {

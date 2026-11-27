@@ -1,0 +1,202 @@
+// LightItUp physically based mesh shader.
+// Lighting follows three.js r160 `MeshStandardMaterial` / `lights_physical_pars_fragment`
+// (MIT, (c) three.js authors): Lambert diffuse albedo/π, GGX + Smith-correlated + Schlick specular.
+// Output is linear HDR, premultiplied alpha.
+
+const PI: f32 = 3.141592653589793;
+const RECIPROCAL_PI: f32 = 0.3183098861837907;
+
+struct GpuLight {
+    pos_kind: vec4<f32>,        // xyz position, w kind (0 dir, 1 point, 2 spot, 3 hemisphere)
+    dir_range: vec4<f32>,       // xyz direction light travels (toward target), w cutoff distance (0 = ∞)
+    color_intensity: vec4<f32>, // linear rgb, w intensity
+    spot_decay: vec4<f32>,      // x cos(angle), y cos(angle·(1−penumbra)), z decay, w shadow index (−1 none)
+    ground: vec4<f32>,          // hemisphere ground color (linear)
+};
+
+struct SceneU {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,      // xyz, w time (s)
+    ambient: vec4<f32>,         // linear irradiance rgb
+    counts: vec4<u32>,          // x light count
+    lights: array<GpuLight, 8>,
+};
+
+struct MeshU {
+    model: mat4x4<f32>,
+    normal_c0: vec4<f32>,
+    normal_c1: vec4<f32>,
+    normal_c2: vec4<f32>,
+    base_color: vec4<f32>,      // linear rgb, a opacity
+    emissive: vec4<f32>,        // linear rgb × intensity
+    material: vec4<f32>,        // x metalness, y roughness, z normal scale, w flags
+    params: array<vec4<f32>, 4>,
+};
+
+@group(0) @binding(0) var<uniform> scene: SceneU;
+@group(1) @binding(0) var<uniform> mesh: MeshU;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) norm: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    let wp = mesh.model * vec4<f32>(in.pos, 1.0);
+    let nmat = mat3x3<f32>(mesh.normal_c0.xyz, mesh.normal_c1.xyz, mesh.normal_c2.xyz);
+    let mmat = mat3x3<f32>(mesh.model[0].xyz, mesh.model[1].xyz, mesh.model[2].xyz);
+    var out: VsOut;
+    out.clip_pos = scene.view_proj * wp;
+    out.world_pos = wp.xyz;
+    out.normal = normalize(nmat * in.norm);
+    out.uv = in.uv;
+    out.tangent = vec4<f32>(normalize(mmat * in.tangent.xyz), in.tangent.w);
+    return out;
+}
+
+struct SurfaceIn {
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec4<f32>,
+    uv: vec2<f32>,
+    view_dir: vec3<f32>,
+    time: f32,
+    params: array<vec4<f32>, 4>,
+};
+
+struct Surface {
+    albedo: vec3<f32>,
+    alpha: f32,
+    normal: vec3<f32>,
+    roughness: f32,
+    metalness: f32,
+    emissive: vec3<f32>,
+    ao: f32,
+};
+
+fn default_surface(s: SurfaceIn) -> Surface {
+    var o: Surface;
+    o.albedo = mesh.base_color.rgb;
+    o.alpha = mesh.base_color.a;
+    o.normal = s.normal;
+    o.roughness = mesh.material.y;
+    o.metalness = mesh.material.x;
+    o.emissive = mesh.emissive.rgb;
+    o.ao = 1.0;
+    return o;
+}
+
+//__SURFACE_HOOK__
+
+fn brdf_lambert(diffuse_color: vec3<f32>) -> vec3<f32> {
+    return RECIPROCAL_PI * diffuse_color;
+}
+
+fn f_schlick(f0: vec3<f32>, f90: f32, v_o_h: f32) -> vec3<f32> {
+    let fresnel = exp2((-5.55473 * v_o_h - 6.98316) * v_o_h);
+    return f0 * (1.0 - fresnel) + (f90 * fresnel);
+}
+
+fn v_ggx_smith_correlated(alpha: f32, n_o_l: f32, n_o_v: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let gv = n_o_l * sqrt(a2 + (1.0 - a2) * n_o_v * n_o_v);
+    let gl = n_o_v * sqrt(a2 + (1.0 - a2) * n_o_l * n_o_l);
+    return 0.5 / max(gv + gl, 1e-6);
+}
+
+fn d_ggx(alpha: f32, n_o_h: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let denom = n_o_h * n_o_h * (a2 - 1.0) + 1.0;
+    return RECIPROCAL_PI * a2 / (denom * denom);
+}
+
+fn distance_attenuation(d: f32, cutoff: f32, decay: f32) -> f32 {
+    var falloff = 1.0 / max(pow(d, decay), 0.01);
+    if (cutoff > 0.0) {
+        let r = saturate(1.0 - pow(d / cutoff, 4.0));
+        falloff = falloff * r * r;
+    }
+    return falloff;
+}
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var geo_n = normalize(in.normal);
+    if (!front) {
+        geo_n = -geo_n;
+    }
+    let v = normalize(scene.camera_pos.xyz - in.world_pos);
+
+    var si: SurfaceIn;
+    si.world_pos = in.world_pos;
+    si.normal = geo_n;
+    si.tangent = in.tangent;
+    si.uv = in.uv;
+    si.view_dir = v;
+    si.time = scene.camera_pos.w;
+    si.params = mesh.params;
+    let s = surface(si);
+
+    let n = normalize(s.normal);
+    let metal = saturate(s.metalness);
+    // Specular anti-aliasing from screen-space normal variation (three.js geometryRoughness).
+    let dxy = max(abs(dpdx(geo_n)), abs(dpdy(geo_n)));
+    let geometry_roughness = max(max(dxy.x, dxy.y), dxy.z);
+    let roughness = min(max(s.roughness, 0.0525) + geometry_roughness, 1.0);
+    let alpha_r = roughness * roughness;
+    let diffuse_color = s.albedo * (1.0 - metal);
+    let f0 = mix(vec3<f32>(0.04), s.albedo, metal);
+    let n_o_v = saturate(dot(n, v));
+
+    var diffuse = scene.ambient.rgb * brdf_lambert(diffuse_color) * s.ao;
+    var specular = vec3<f32>(0.0);
+
+    let count = min(scene.counts.x, 8u);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let lt = scene.lights[i];
+        let kind = u32(lt.pos_kind.w + 0.5);
+        var color = lt.color_intensity.rgb * lt.color_intensity.w;
+        if (kind == 3u) {
+            let w = 0.5 * n.y + 0.5;
+            diffuse = diffuse + mix(lt.ground.rgb, lt.color_intensity.rgb, w) * lt.color_intensity.w * brdf_lambert(diffuse_color) * s.ao;
+            continue;
+        }
+        var l = -lt.dir_range.xyz;
+        if (kind == 1u || kind == 2u) {
+            let delta = lt.pos_kind.xyz - in.world_pos;
+            let d = max(length(delta), 1e-4);
+            l = delta / d;
+            color = color * distance_attenuation(d, lt.dir_range.w, lt.spot_decay.z);
+            if (kind == 2u) {
+                let angle_cos = dot(l, -lt.dir_range.xyz);
+                color = color * smoothstep(lt.spot_decay.x, lt.spot_decay.y, angle_cos);
+            }
+        }
+        let n_o_l = saturate(dot(n, l));
+        if (n_o_l <= 0.0) {
+            continue;
+        }
+        let irradiance = n_o_l * color;
+        let h = normalize(l + v);
+        let n_o_h = saturate(dot(n, h));
+        let v_o_h = saturate(dot(v, h));
+        let f = f_schlick(f0, 1.0, v_o_h);
+        specular = specular + irradiance * f * v_ggx_smith_correlated(alpha_r, n_o_l, n_o_v) * d_ggx(alpha_r, n_o_h);
+        diffuse = diffuse + irradiance * brdf_lambert(diffuse_color);
+    }
+
+    let lit = diffuse + specular + s.emissive;
+    let a = saturate(s.alpha);
+    return vec4<f32>(lit * a, a);
+}

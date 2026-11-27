@@ -1,13 +1,17 @@
 //! Lazy hardware-accelerated `wgpu` DX12 3D & custom WGSL shader renderer with 4x MSAA,
 //! procedural PBR-inspired mesh primitives, wireframe mode, and validation-scoped error reporting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use bytemuck::{Pod, Zeroable};
 use lightitup_protocol::{Camera3dSpec, Mesh3dSpec, Scene3dSpec};
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
+
+mod geometry;
+
+use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
 
 use crate::RenderError;
 use crate::color::{Rgba, parse_color};
@@ -34,14 +38,6 @@ pub struct Wgpu3dInfo {
     pub features: Vec<String>,
     pub primitives: Vec<String>,
     pub error: Option<String>,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct Vertex3d {
-    position: [f32; 3],
-    normal: [f32; 3],
-    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -107,7 +103,8 @@ struct MeshUniforms {
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) norm: vec3<f32>,
-    @location(2) vcol: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
 };
 
 struct VsOut {
@@ -125,7 +122,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.clip_pos = scene.view_proj * wp;
     out.world_pos = wp.xyz;
     out.world_norm = normalize(nmat * in.norm);
-    out.color = in.vcol * mesh.base_color;
+    out.color = mesh.base_color;
     return out;
 }
 
@@ -388,6 +385,11 @@ impl Wgpu3dRenderer {
                 wgpu::VertexAttribute {
                     offset: 24,
                     shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
                     format: wgpu::VertexFormat::Float32x4,
                 },
             ],
@@ -661,7 +663,14 @@ impl Wgpu3dRenderer {
         let mut mesh_uniform_bytes =
             vec![0u8; (scene.meshes.len().max(1) as u64 * self.uniform_stride) as usize];
         for (idx, m) in scene.meshes.iter().enumerate() {
-            let (verts, indices) = build_primitive_geometry(&m.primitive, m.segments, m.wireframe);
+            let mut diags = Vec::new();
+            let geo = match &m.geometry {
+                Some(g) => build_custom(g, &mut diags),
+                None => build_primitive(m, &mut diags),
+            };
+            let Some(geo) = geo else { continue };
+            let indices = if m.wireframe { wireframe_indices(&geo, &m.primitive) } else { geo.indices.clone() };
+            let verts = geo.vertices;
             if indices.is_empty() {
                 continue;
             }
@@ -925,11 +934,11 @@ fn pack_mesh_uniforms(m: &Mesh3dSpec) -> MeshUniforms {
     }
 }
 
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -937,11 +946,11 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn norm3(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn norm3(v: [f32; 3]) -> [f32; 3] {
     let len = dot3(v, v).sqrt();
     if len > 1e-6 {
         [v[0] / len, v[1] / len, v[2] / len]
@@ -1029,320 +1038,6 @@ fn mat3_normal_cols(rot_deg: [f32; 3], scale: [f32; 3]) -> ([f32; 4], [f32; 4], 
         [rot[1][0] * inv[1], rot[1][1] * inv[1], rot[1][2] * inv[1], 0.0],
         [rot[2][0] * inv[2], rot[2][1] * inv[2], rot[2][2] * inv[2], 0.0],
     )
-}
-
-fn vtx(p: [f32; 3], n: [f32; 3]) -> Vertex3d {
-    Vertex3d {
-        position: p,
-        normal: norm3(n),
-        color: [1.0, 1.0, 1.0, 1.0],
-    }
-}
-
-fn triangles_to_wireframe_lines(tris: &[u32]) -> Vec<u32> {
-    let mut seen: HashSet<(u32, u32)> = HashSet::with_capacity(tris.len());
-    let mut lines = Vec::with_capacity(tris.len() * 2);
-    for tri in tris.chunks_exact(3) {
-        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-            let edge = if a < b { (a, b) } else { (b, a) };
-            if seen.insert(edge) {
-                lines.push(edge.0);
-                lines.push(edge.1);
-            }
-        }
-    }
-    lines
-}
-
-fn build_primitive_geometry(
-    primitive: &str,
-    segments: Option<u32>,
-    wireframe: bool,
-) -> (Vec<Vertex3d>, Vec<u32>) {
-    let (verts, indices) = match primitive.trim().to_ascii_lowercase().as_str() {
-        "cube" | "box" => build_cube(),
-        "sphere" => build_uv_sphere(segments.unwrap_or(28).clamp(8, 64)),
-        "icosphere" | "ico" => build_icosphere(segments.unwrap_or(2).clamp(0, 3)),
-        "torus" | "donut" => build_torus(
-            0.78,
-            0.25,
-            segments.unwrap_or(36).clamp(12, 72),
-            (segments.unwrap_or(36) / 2).clamp(8, 36),
-        ),
-        "cylinder" => build_cylinder(0.65, 1.4, segments.unwrap_or(28).clamp(8, 64)),
-        "cone" => build_cone(0.75, 1.5, segments.unwrap_or(28).clamp(8, 64)),
-        "octahedron" | "diamond" => build_octahedron(),
-        "plane" | "quad" => build_plane(),
-        "ring" => build_ring(0.7, 1.0, segments.unwrap_or(36).clamp(12, 72)),
-        _ => build_cube(),
-    };
-    if wireframe {
-        let line_idx = if matches!(primitive.trim().to_ascii_lowercase().as_str(), "cube" | "box") {
-            cube_wireframe_indices()
-        } else {
-            triangles_to_wireframe_lines(&indices)
-        };
-        (verts, line_idx)
-    } else {
-        (verts, indices)
-    }
-}
-
-fn push_quad(verts: &mut Vec<Vertex3d>, indices: &mut Vec<u32>, pts: [[f32; 3]; 4], n: [f32; 3]) {
-    let base = verts.len() as u32;
-    for p in pts {
-        verts.push(vtx(p, n));
-    }
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-}
-
-fn build_cube() -> (Vec<Vertex3d>, Vec<u32>) {
-    let s = 0.72;
-    let mut v = Vec::with_capacity(24);
-    let mut i = Vec::with_capacity(36);
-    push_quad(&mut v, &mut i, [[-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s]], [0.0, 0.0, 1.0]);
-    push_quad(&mut v, &mut i, [[s, -s, -s], [-s, -s, -s], [-s, s, -s], [s, s, -s]], [0.0, 0.0, -1.0]);
-    push_quad(&mut v, &mut i, [[s, -s, s], [s, -s, -s], [s, s, -s], [s, s, s]], [1.0, 0.0, 0.0]);
-    push_quad(&mut v, &mut i, [[-s, -s, -s], [-s, -s, s], [-s, s, s], [-s, s, -s]], [-1.0, 0.0, 0.0]);
-    push_quad(&mut v, &mut i, [[-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s]], [0.0, 1.0, 0.0]);
-    push_quad(&mut v, &mut i, [[-s, -s, -s], [s, -s, -s], [s, -s, s], [-s, -s, s]], [0.0, -1.0, 0.0]);
-    (v, i)
-}
-
-fn cube_wireframe_indices() -> Vec<u32> {
-    vec![
-        0, 1, 1, 2, 2, 3, 3, 0, // front
-        4, 5, 5, 6, 6, 7, 7, 4, // back
-        0, 5, 1, 4, 2, 7, 3, 6, // struts
-    ]
-}
-
-fn build_plane() -> (Vec<Vertex3d>, Vec<u32>) {
-    let mut v = Vec::with_capacity(4);
-    let mut i = Vec::with_capacity(6);
-    push_quad(
-        &mut v,
-        &mut i,
-        [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]],
-        [0.0, 1.0, 0.0],
-    );
-    (v, i)
-}
-
-fn build_octahedron() -> (Vec<Vertex3d>, Vec<u32>) {
-    let top = [0.0, 1.05, 0.0];
-    let bot = [0.0, -1.05, 0.0];
-    let ring = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-    let mut verts = Vec::with_capacity(24);
-    let mut indices = Vec::with_capacity(24);
-    for k in 0..4 {
-        let a = ring[k];
-        let b = ring[(k + 1) % 4];
-        let n_up = cross3(sub3(a, top), sub3(b, top));
-        let base = verts.len() as u32;
-        verts.push(vtx(top, n_up));
-        verts.push(vtx(a, n_up));
-        verts.push(vtx(b, n_up));
-        indices.extend_from_slice(&[base, base + 1, base + 2]);
-
-        let n_dn = cross3(sub3(b, bot), sub3(a, bot));
-        let base2 = verts.len() as u32;
-        verts.push(vtx(bot, n_dn));
-        verts.push(vtx(b, n_dn));
-        verts.push(vtx(a, n_dn));
-        indices.extend_from_slice(&[base2, base2 + 1, base2 + 2]);
-    }
-    (verts, indices)
-}
-
-fn build_uv_sphere(segs: u32) -> (Vec<Vertex3d>, Vec<u32>) {
-    let stacks = (segs / 2).max(6);
-    let slices = segs;
-    let mut verts = Vec::new();
-    let mut indices = Vec::new();
-    for st in 0..=stacks {
-        let phi = std::f32::consts::PI * (st as f32 / stacks as f32);
-        let (sp, cp) = phi.sin_cos();
-        for sl in 0..=slices {
-            let theta = std::f32::consts::TAU * (sl as f32 / slices as f32);
-            let (st_th, ct_th) = theta.sin_cos();
-            let p = [sp * ct_th, cp, sp * st_th];
-            verts.push(vtx(p, p));
-        }
-    }
-    let stride = slices + 1;
-    for st in 0..stacks {
-        for sl in 0..slices {
-            let a = st * stride + sl;
-            let b = a + stride;
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
-        }
-    }
-    (verts, indices)
-}
-
-fn build_icosphere(subdiv: u32) -> (Vec<Vertex3d>, Vec<u32>) {
-    let t = (1.0 + 5.0f32.sqrt()) * 0.5;
-    let raw = [
-        [-1.0, t, 0.0], [1.0, t, 0.0], [-1.0, -t, 0.0], [1.0, -t, 0.0],
-        [0.0, -1.0, t], [0.0, 1.0, t], [0.0, -1.0, -t], [0.0, 1.0, -t],
-        [t, 0.0, -1.0], [t, 0.0, 1.0], [-t, 0.0, -1.0], [-t, 0.0, 1.0],
-    ];
-    let mut positions: Vec<[f32; 3]> = raw.into_iter().map(norm3).collect();
-    let mut tris: Vec<[u32; 3]> = vec![
-        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
-    ];
-
-    for _ in 0..subdiv {
-        let mut mid_cache: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut next = Vec::with_capacity(tris.len() * 4);
-        let mut midpoint = |a: u32, b: u32| -> u32 {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&idx) = mid_cache.get(&key) {
-                return idx;
-            }
-            let pa = positions[a as usize];
-            let pb = positions[b as usize];
-            let m = norm3([(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5]);
-            let idx = positions.len() as u32;
-            positions.push(m);
-            mid_cache.insert(key, idx);
-            idx
-        };
-        for [a, b, c] in tris {
-            let ab = midpoint(a, b);
-            let bc = midpoint(b, c);
-            let ca = midpoint(c, a);
-            next.push([a, ab, ca]);
-            next.push([b, bc, ab]);
-            next.push([c, ca, bc]);
-            next.push([ab, bc, ca]);
-        }
-        tris = next;
-    }
-
-    let verts = positions.into_iter().map(|p| vtx(p, p)).collect();
-    let indices = tris.into_iter().flatten().collect();
-    (verts, indices)
-}
-
-fn build_torus(major_r: f32, minor_r: f32, major_segs: u32, minor_segs: u32) -> (Vec<Vertex3d>, Vec<u32>) {
-    let mut verts = Vec::new();
-    let mut indices = Vec::new();
-    for i in 0..=major_segs {
-        let u = std::f32::consts::TAU * (i as f32 / major_segs as f32);
-        let (su, cu) = u.sin_cos();
-        for j in 0..=minor_segs {
-            let v = std::f32::consts::TAU * (j as f32 / minor_segs as f32);
-            let (sv, cv) = v.sin_cos();
-            let ring_r = major_r + minor_r * cv;
-            let p = [ring_r * cu, minor_r * sv, ring_r * su];
-            let n = [cv * cu, sv, cv * su];
-            verts.push(vtx(p, n));
-        }
-    }
-    let stride = minor_segs + 1;
-    for i in 0..major_segs {
-        for j in 0..minor_segs {
-            let a = i * stride + j;
-            let b = a + stride;
-            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
-        }
-    }
-    (verts, indices)
-}
-
-fn build_cylinder(radius: f32, height: f32, segs: u32) -> (Vec<Vertex3d>, Vec<u32>) {
-    let half_h = height * 0.5;
-    let mut verts = Vec::new();
-    let mut indices = Vec::new();
-    for s in 0..=segs {
-        let a = std::f32::consts::TAU * (s as f32 / segs as f32);
-        let (sa, ca) = a.sin_cos();
-        let n = [ca, 0.0, sa];
-        verts.push(vtx([radius * ca, half_h, radius * sa], n));
-        verts.push(vtx([radius * ca, -half_h, radius * sa], n));
-    }
-    for s in 0..segs {
-        let i0 = s * 2;
-        indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 2, i0 + 1, i0 + 3]);
-    }
-    // Top & bottom caps
-    let top_c = verts.len() as u32;
-    verts.push(vtx([0.0, half_h, 0.0], [0.0, 1.0, 0.0]));
-    for s in 0..=segs {
-        let a = std::f32::consts::TAU * (s as f32 / segs as f32);
-        let (sa, ca) = a.sin_cos();
-        verts.push(vtx([radius * ca, half_h, radius * sa], [0.0, 1.0, 0.0]));
-    }
-    for s in 0..segs {
-        indices.extend_from_slice(&[top_c, top_c + 1 + s, top_c + 2 + s]);
-    }
-    let bot_c = verts.len() as u32;
-    verts.push(vtx([0.0, -half_h, 0.0], [0.0, -1.0, 0.0]));
-    for s in 0..=segs {
-        let a = std::f32::consts::TAU * (s as f32 / segs as f32);
-        let (sa, ca) = a.sin_cos();
-        verts.push(vtx([radius * ca, -half_h, radius * sa], [0.0, -1.0, 0.0]));
-    }
-    for s in 0..segs {
-        indices.extend_from_slice(&[bot_c, bot_c + 2 + s, bot_c + 1 + s]);
-    }
-    (verts, indices)
-}
-
-fn build_cone(radius: f32, height: f32, segs: u32) -> (Vec<Vertex3d>, Vec<u32>) {
-    let half_h = height * 0.5;
-    let mut verts = Vec::new();
-    let mut indices = Vec::new();
-    for s in 0..=segs {
-        let a = std::f32::consts::TAU * (s as f32 / segs as f32);
-        let (sa, ca) = a.sin_cos();
-        let n = norm3([ca, radius / height.max(0.1), sa]);
-        verts.push(vtx([0.0, half_h, 0.0], n));
-        verts.push(vtx([radius * ca, -half_h, radius * sa], n));
-    }
-    for s in 0..segs {
-        let i0 = s * 2;
-        indices.extend_from_slice(&[i0, i0 + 1, i0 + 3]);
-    }
-    let bot_c = verts.len() as u32;
-    verts.push(vtx([0.0, -half_h, 0.0], [0.0, -1.0, 0.0]));
-    for s in 0..=segs {
-        let a = std::f32::consts::TAU * (s as f32 / segs as f32);
-        let (sa, ca) = a.sin_cos();
-        verts.push(vtx([radius * ca, -half_h, radius * sa], [0.0, -1.0, 0.0]));
-    }
-    for s in 0..segs {
-        indices.extend_from_slice(&[bot_c, bot_c + 2 + s, bot_c + 1 + s]);
-    }
-    (verts, indices)
-}
-
-fn build_ring(inner_r: f32, outer_r: f32, segs: u32) -> (Vec<Vertex3d>, Vec<u32>) {
-    let mut verts = Vec::new();
-    let mut indices = Vec::new();
-    for &(y, n) in &[(0.03f32, [0.0f32, 1.0, 0.0]), (-0.03, [0.0, -1.0, 0.0])] {
-        let base = verts.len() as u32;
-        for s in 0..=segs {
-            let a = std::f32::consts::TAU * (s as f32 / segs as f32);
-            let (sa, ca) = a.sin_cos();
-            verts.push(vtx([inner_r * ca, y, inner_r * sa], n));
-            verts.push(vtx([outer_r * ca, y, outer_r * sa], n));
-        }
-        for s in 0..segs {
-            let i0 = base + s * 2;
-            if y > 0.0 {
-                indices.extend_from_slice(&[i0, i0 + 2, i0 + 1, i0 + 1, i0 + 2, i0 + 3]);
-            } else {
-                indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2]);
-            }
-        }
-    }
-    (verts, indices)
 }
 
 #[cfg(test)]

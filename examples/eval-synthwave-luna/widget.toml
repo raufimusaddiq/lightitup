@@ -1,0 +1,48 @@
+id = "eval-synthwave-luna"
+name = "Luna Synthwave"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 420
+height = 420
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+self_anchor = ["100%", "100%"]
+offset = [-32, -32]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1000
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 1000
+
+[[sources]]
+id = "audio"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 120
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory", "audio.fft"]

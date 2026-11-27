@@ -1,0 +1,66 @@
+id = "synthwave-statue"
+name = "Synthwave Statue Head"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 400
+height = 600
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+self_anchor = ["100%", "100%"]
+offset = [-26, -26]
+layer = "topmost"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 120
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 100
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1000
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 1000
+
+[[sources]]
+id = "gpu"
+kind = "builtin"
+topic = "system.gpu"
+interval_ms = 1000
+
+[[sources]]
+id = "vol"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 500
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[permissions]
+sources = ["system.time", "audio.fft", "system.cpu", "system.memory", "system.gpu", "audio.volume"]
+actions = ["toggle_mute"]

@@ -1,0 +1,60 @@
+id = "eval-synthwave-deepseek"
+name = "SYNTH//MARBLE"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 380
+height = 500
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+self_anchor = ["100%", "100%"]
+offset = [-28, -28]
+layer = "desktop"
+click_through = "never"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1500
+
+[[sources]]
+id = "mem"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 3000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 80
+
+[[sources]]
+id = "vol"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 1000
+
+[[actions]]
+id = "mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory", "audio.fft", "audio.volume"]
+actions = ["mute"]

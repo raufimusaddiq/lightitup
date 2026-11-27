@@ -1,0 +1,100 @@
+id = "eval-synthwave-neon"
+name = "Apollo '84 — Synthwave Bust"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "3d"]
+
+[window]
+width = 360
+height = 460
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+self_anchor = ["100%", "0%"]
+offset = [-24, 24]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 100
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1000
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 2000
+
+[[sources]]
+id = "gpu"
+kind = "builtin"
+topic = "system.gpu"
+interval_ms = 2000
+
+[[sources]]
+id = "volume"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 500
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 100
+
+[[sources]]
+id = "media"
+kind = "builtin"
+topic = "media.now_playing"
+interval_ms = 1000
+
+[[actions]]
+id = "play_pause"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "next_track"
+kind = "builtin"
+op = "media.next"
+
+[[actions]]
+id = "prev_track"
+kind = "builtin"
+op = "media.prev"
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[[actions]]
+id = "adjust_volume"
+kind = "builtin"
+op = "audio.adjust_volume"
+
+[permissions]
+sources = [
+  "system.time",
+  "system.cpu",
+  "system.memory",
+  "system.gpu",
+  "audio.volume",
+  "audio.fft",
+  "media.now_playing",
+]
+actions = ["play_pause", "next_track", "prev_track", "toggle_mute", "adjust_volume"]

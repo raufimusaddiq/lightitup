@@ -1,0 +1,45 @@
+id = "eval-synthwave-ember"
+name = "SYNTHWAVE EMBER — Apollo"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+
+[window]
+width = 360
+height = 520
+anchor = "center"
+self_anchor = ["50%", "50%"]
+offset = [0, 0]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 50
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 500
+
+[[sources]]
+id = "mem"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 1000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 50
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory", "audio.fft"]

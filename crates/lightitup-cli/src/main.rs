@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use lightitup_agent::{
+    CodemodeConfig, McpServerConfig, execute_codemode, serve_mcp_http, serve_mcp_stdio,
+};
 use lightitup_daemon::{DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, default_data_dir, run_daemon};
 use lightitup_protocol::{
     Anchor, BackdropMode, ClickThroughMode, MonitorTarget, SensorMockParams, WidgetInspectParams,
@@ -13,8 +17,8 @@ use lightitup_protocol::{
 use lightitup_render::{D2dHeadlessRenderer, compute_layout};
 use lightitup_runtime::{JsRenderConfig, render_js_widget};
 use lightitup_sources::{
-    BuiltinCollector, TopicBus, evaluate_source_spec, fetch_http_source, list_builtin_topics,
-    read_fs_source,
+    BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec, fetch_http_source,
+    list_builtin_topics, read_fs_source,
 };
 use lightitup_win::{build_doctor_report, list_monitors};
 use serde::Serialize;
@@ -68,6 +72,51 @@ enum Commands {
         #[command(subcommand)]
         cmd: SdkCmd,
     },
+    /// Run the native Model Context Protocol (MCP) server (stdio or localhost HTTP)
+    Mcp {
+        /// Optional loopback HTTP bind address (e.g. 127.0.0.1:7777); omit for stdio
+        #[arg(long)]
+        http: Option<SocketAddr>,
+        /// Required bearer token when --http is enabled
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Execute a confined QuickJS-NG Codemode script (`engine.*` Proxy sandbox)
+    Exec {
+        /// Script file path, or inline JS code when --inline is passed
+        script: String,
+        #[arg(long)]
+        inline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage Windows DPAPI encrypted secrets (`${secret:KEY}`)
+    Secret {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
+    /// Get or set shared workspace theme tokens (`useTheme()`) on the live daemon
+    Theme {
+        #[command(subcommand)]
+        cmd: ThemeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    Set { key: String, value: String },
+    Get { key: String },
+    List { #[arg(long)] json: bool },
+    Delete { key: String },
+}
+
+#[derive(Subcommand)]
+enum ThemeCmd {
+    Get { #[arg(long)] json: bool },
+    /// Set a single theme token key=value (value parsed as JSON if valid, else string)
+    Set { key: String, value: String, #[arg(long)] json: bool },
 }
 
 #[derive(Subcommand)]
@@ -787,6 +836,87 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 SdkKind::Codemode => print!("{}", lightitup_agent::codemode_sdk_dts()),
                 SdkKind::Guide => print!("{}", lightitup_agent::agent_guide_md()),
             },
+        },
+        Commands::Mcp { http, token } => {
+            let cfg = McpServerConfig { pipe_name: pipe };
+            if let Some(addr) = http {
+                let tok = token.ok_or("--token is required when running MCP over --http")?;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(serve_mcp_http(addr, tok, cfg))
+                    .map_err(|e| format!("MCP HTTP error: {e}"))?;
+            } else {
+                serve_mcp_stdio(cfg)?;
+            }
+        }
+        Commands::Exec {
+            script,
+            inline,
+            json,
+        } => {
+            let code = if inline {
+                script
+            } else {
+                fs::read_to_string(&script)?
+            };
+            let out = execute_codemode(
+                &code,
+                &CodemodeConfig {
+                    pipe_name: pipe,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("codemode error: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for l in &out.logs {
+                    println!("{l}");
+                }
+                println!("{}", serde_json::to_string_pretty(&out.result)?);
+            }
+        }
+        Commands::Secret { data_dir, cmd } => {
+            let vault = SecretVault::in_dir(&data_dir.unwrap_or_else(default_data_dir));
+            match cmd {
+                SecretCmd::Set { key, value } => {
+                    vault.set(&key, &value)?;
+                    println!("Stored DPAPI secret `{key}`");
+                }
+                SecretCmd::Get { key } => match vault.get(&key)? {
+                    Some(v) => println!("{v}"),
+                    None => return Err(format!("secret `{key}` not found").into()),
+                },
+                SecretCmd::List { json } => {
+                    let keys = vault.list_keys()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&keys)?);
+                    } else {
+                        for k in keys {
+                            println!("{k}");
+                        }
+                    }
+                }
+                SecretCmd::Delete { key } => {
+                    let removed = vault.delete(&key)?;
+                    println!("{}", json!({ "key": key, "removed": removed }));
+                }
+            }
+        }
+        Commands::Theme { cmd } => match cmd {
+            ThemeCmd::Get { json } => {
+                let res = PipeClient::new(&pipe).call_blocking("theme.get", json!({}))?;
+                print_value(&res, json)?;
+            }
+            ThemeCmd::Set { key, value, json } => {
+                let parsed = serde_json::from_str::<Value>(&value)
+                    .unwrap_or_else(|_| Value::String(value));
+                let mut map = serde_json::Map::new();
+                map.insert(key, parsed);
+                let res = PipeClient::new(&pipe).call_blocking("theme.set", Value::Object(map))?;
+                print_value(&res, json)?;
+            }
         },
     }
 

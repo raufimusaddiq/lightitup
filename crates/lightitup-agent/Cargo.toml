@@ -5,7 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lightitup-daemon = { path = "../lightitup-daemon" }
 lightitup-protocol = { path = "../lightitup-protocol" }
+lightitup-render = { path = "../lightitup-render" }
+lightitup-runtime = { path = "../lightitup-runtime" }
+lightitup-sources = { path = "../lightitup-sources" }
+lightitup-win = { path = "../lightitup-win" }
+rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

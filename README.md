@@ -2,7 +2,7 @@
 
 **A native Windows desktop widget engine built in Rust** combining Rainmeter's ultra-light footprint and wallpaper-pinned ergonomics with JSX/TSX and polyglot authoring, universal custom datasources, and an agent-first Co-Design control plane.
 
-> **Status:** Active development. **Milestone 1A and 1B** (live Win32 desktop-pinned daemon, `Windows.UI.Composition` `HostBackdropBrush` frosted glass, Helper-Window `Win+D` Z-order stack, Named Pipe IPC, HMR file watcher, Direct2D/DirectWrite + Taffy renderer, `oxc` + QuickJS-NG micro-runtime, built-in telemetry, and `fs`/`http` datasources) are implemented and passing tests. Milestone 2 (MCP server, confined Codemode, DPAPI secret vault) is next.
+> **Status:** Active development. **Milestone 1A, 1B, and 2** (live Win32 desktop-pinned daemon, `Windows.UI.Composition` `HostBackdropBrush` frosted glass, Helper-Window `Win+D` Z-order stack, Named Pipe IPC, HMR file watcher, Direct2D/DirectWrite + Taffy renderer, `oxc` + QuickJS-NG micro-runtime, built-in + `fs`/`http` datasources, native MCP server, confined Codemode sandbox, Windows DPAPI secret vault, and shared `useTheme()` store) are implemented and passing tests. Milestone 3 (polyglot NDJSON `process` runtime, `shm`/`stream`/`push` sources, WASAPI FFT, opt-in WebView2) is next.
 
 <p align="center">
   <img src="examples/atelier-desk/preview.png" alt="Atelier Desk transparent frosted widget rendered natively by LightItUp Direct2D" width="780" />
@@ -80,6 +80,21 @@ cargo run -p lightitup-cli -- widget rollback atelier-desk --json
 cargo run -p lightitup-cli -- daemon stop --json
 ```
 
+### Agent Co-Design (MCP, Codemode & DPAPI Vault)
+
+```powershell
+# Start native MCP server over stdio (or localhost-only Streamable HTTP)
+cargo run -p lightitup-cli -- mcp
+cargo run -p lightitup-cli -- mcp --http 127.0.0.1:7777 --token dev-secret
+
+# Run a confined QuickJS-NG Codemode script (`engine.*` Proxy sandbox)
+cargo run -p lightitup-cli -- exec --inline "return engine.desktop.context().monitors.length;" --json
+
+# Store user-scoped DPAPI encrypted secrets (`${secret:KEY}`) and shared theme tokens
+cargo run -p lightitup-cli -- secret set OLLAMA_TOKEN "local-token"
+cargo run -p lightitup-cli -- theme set accent "#FF5A36" --json
+```
+
 ---
 
 ## Example Widgets
@@ -123,12 +138,12 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, COM/WinRT thre
 - [x] Named Pipe IPC (`\\.\pipe\lightitup`), HMR file watcher with last-known-good preservation, `http` (WinHTTP) & `fs` datasources, `widget upsert|list|move|reload|rollback|inspect|remove`
 - [x] [`examples/atelier-desk`](examples/atelier-desk) transparent frosted glass showcase widget
 
-### Milestone 2 — Agent Co-Design Plane (Next)
-- [ ] `lightitup mcp` (`stdio` + Streamable HTTP) with `desktop_context`, `widget_preview_draft`, `widget_stage_action`, `widget_inspect`
-- [ ] Confined Codemode (`execute_code` / `lightitup exec`) with lazy `Proxy` namespaces & typo suggestions
-- [ ] Windows DPAPI / Credential Manager secret vault (`${secret:...}`), capability prompts, shared `useTheme` store
+### Milestone 2 — Agent Co-Design Plane
+- [x] `lightitup mcp` (`stdio` + hardened `127.0.0.1` Streamable HTTP) with `desktop_context`, `source_test`, `widget_preview_draft` (multimodal PNG + `tree.json`), `widget_upsert|list|move|rollback|remove|inspect`, `sensor_mock`, `theme_set`, and `execute_code`
+- [x] Confined Codemode (`execute_code` / `lightitup exec`) with lazy `Proxy` namespaces, Levenshtein typo suggestions, and hard heap/CPU watchdogs
+- [x] Windows DPAPI secret vault (`${secret:...}` via `CryptProtectData`/`CryptUnprotectData`) and shared persistent `useTheme()` workspace store
 
-### Milestone 3 — Polyglot Runtimes & Full Windows Parity
+### Milestone 3 — Polyglot Runtimes & Full Windows Parity (Next)
 - [ ] External `process` NDJSON runtime (Python, PowerShell, Go/Rust) & zero-VM `declarative` TOML/JSON runtime
 - [ ] `shm` shared memory (`Uint8Array`/`DataView`), `stream` (WebSocket/SSE), `script` transformers, `push` webhooks
 - [ ] Expanded Windows providers (WASAPI loopback `audio.fft`, GPU, SMTC media, brightness, Wi-Fi/Bluetooth)

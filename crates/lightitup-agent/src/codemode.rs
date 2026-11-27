@@ -1,0 +1,393 @@
+//! Confined QuickJS-NG Codemode sandbox exposing a `Proxy`-backed `engine` API with
+//! lazy namespace discovery, Levenshtein typo suggestions, and hard heap/CPU watchdogs.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
+use lightitup_sources::{
+    BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source,
+};
+use lightitup_win::{discover_desktop_icons_host, list_monitors};
+use rquickjs::{Context, Function, Runtime};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::preview::{DraftPreviewRequest, render_draft_preview};
+
+#[derive(Debug, Clone)]
+pub struct CodemodeConfig {
+    pub pipe_name: String,
+    pub memory_limit_bytes: usize,
+    pub max_eval_ms: u64,
+}
+
+impl Default for CodemodeConfig {
+    fn default() -> Self {
+        Self {
+            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            memory_limit_bytes: 16 * 1024 * 1024,
+            max_eval_ms: 1500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodemodeOutput {
+    pub result: Value,
+    pub logs: Vec<String>,
+    pub eval_ms: f64,
+}
+
+const CODEMODE_PRELUDE: &str = r#"
+const __logs = [];
+globalThis.console = {
+  log: (...a) => __logs.push(a.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" ")),
+  warn: (...a) => __logs.push("[warn] " + a.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" ")),
+  error: (...a) => __logs.push("[error] " + a.map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" ")),
+};
+
+const __SCHEMA = {
+  desktop: ["context"],
+  sources: ["list", "read", "test"],
+  widgets: ["list", "upsert", "move", "reload", "rollback", "remove", "inspect", "previewDraft"],
+  theme: ["get", "set"],
+  daemon: ["status", "editMode"],
+};
+
+function __levenshtein(a, b) {
+  const m = a.length, n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[m][n];
+}
+
+function __suggest(input, candidates) {
+  let best = null, bestDist = 999;
+  for (const c of candidates) {
+    const d = __levenshtein(input.toLowerCase(), c.toLowerCase());
+    if (d < bestDist) { bestDist = d; best = c; }
+  }
+  return bestDist <= 3 ? best : null;
+}
+
+function __makeNamespace(ns) {
+  const methods = __SCHEMA[ns];
+  return new Proxy({}, {
+    get(_t, prop) {
+      if (typeof prop !== "string") return undefined;
+      if (prop === "help" || prop === "methods") return () => methods.slice();
+      if (!methods.includes(prop)) {
+        const hint = __suggest(prop, methods);
+        const msg = hint
+          ? `Unknown method engine.${ns}.${prop} — did you mean engine.${ns}.${hint}? Available: ${methods.join(", ")}`
+          : `Unknown method engine.${ns}.${prop}. Available: ${methods.join(", ")}`;
+        throw new Error(msg);
+      }
+      return (args) => {
+        const raw = __host_call(ns, prop, JSON.stringify(args === undefined ? {} : args));
+        const parsed = JSON.parse(raw);
+        if (!parsed.ok) throw new Error(parsed.error || "host call failed");
+        return parsed.result;
+      };
+    }
+  });
+}
+
+globalThis.engine = new Proxy({}, {
+  get(_t, prop) {
+    if (typeof prop !== "string") return undefined;
+    const namespaces = Object.keys(__SCHEMA);
+    if (prop === "help" || prop === "namespaces") return () => namespaces.slice();
+    if (!namespaces.includes(prop)) {
+      const hint = __suggest(prop, namespaces);
+      const msg = hint
+        ? `Unknown namespace engine.${prop} — did you mean engine.${hint}? Available: ${namespaces.join(", ")}`
+        : `Unknown namespace engine.${prop}. Available: ${namespaces.join(", ")}`;
+      throw new Error(msg);
+    }
+    return __makeNamespace(prop);
+  }
+});
+"#;
+
+/// Executes an agent-authored Codemode script in a confined QuickJS-NG sandbox.
+pub fn execute_codemode(script: &str, cfg: &CodemodeConfig) -> Result<CodemodeOutput, String> {
+    let start = Instant::now();
+    let rt = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
+    rt.set_memory_limit(cfg.memory_limit_bytes);
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let flag_clone = Arc::clone(&timed_out);
+    let max_ms = cfg.max_eval_ms;
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        if start.elapsed().as_millis() as u64 >= max_ms {
+            flag_clone.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    })));
+
+    let pipe_name = cfg.pipe_name.clone();
+    let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context init failed: {e}"))?;
+
+    let output_json: String = ctx.with(|ctx| -> Result<String, String> {
+        let host_fn = Function::new(ctx.clone(), move |ns: String, method: String, args_json: String| {
+            let args: Value = serde_json::from_str(&args_json).unwrap_or(Value::Null);
+            let res = dispatch_host_call(&pipe_name, &ns, &method, args);
+            match res {
+                Ok(v) => serde_json::to_string(&json!({ "ok": true, "result": v }))
+                    .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.into()),
+                Err(err) => serde_json::to_string(&json!({ "ok": false, "error": err }))
+                    .unwrap_or_else(|_| r#"{"ok":false,"error":"host error"}"#.into()),
+            }
+        })
+        .map_err(|e| format!("failed to bind __host_call: {e}"))?;
+
+        ctx.globals()
+            .set("__host_call", host_fn)
+            .map_err(|e| format!("failed to register __host_call: {e}"))?;
+
+        ctx.eval::<(), _>(CODEMODE_PRELUDE)
+            .map_err(|e| format_js_err(&ctx, e))?;
+
+        let wrapped = format!(
+            r#"(function() {{
+  const __res = (function() {{
+{script}
+  }})();
+  return JSON.stringify({{ result: __res === undefined ? null : __res, logs: __logs }});
+}})()"#
+        );
+
+        let raw: String = ctx
+            .eval(wrapped)
+            .map_err(|e| format_js_err(&ctx, e))?;
+        Ok(raw)
+    })?;
+
+    if timed_out.load(Ordering::Relaxed) {
+        return Err(format!(
+            "codemode script aborted: exceeded {} ms execution budget",
+            cfg.max_eval_ms
+        ));
+    }
+
+    let parsed: Value =
+        serde_json::from_str(&output_json).map_err(|e| format!("invalid codemode result: {e}"))?;
+    let logs = parsed
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(CodemodeOutput {
+        result: parsed.get("result").cloned().unwrap_or(Value::Null),
+        logs,
+        eval_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn format_js_err(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
+    let exc = ctx.catch();
+    if let Some(obj) = exc.as_object() {
+        let msg: Option<String> = obj.get("message").ok();
+        let stack: Option<String> = obj.get("stack").ok();
+        if let Some(m) = msg {
+            return match stack {
+                Some(s) if !s.trim().is_empty() => format!("{m}\n{s}"),
+                _ => m,
+            };
+        }
+    } else if let Some(s) = exc.as_string()
+        && let Ok(text) = s.to_string()
+    {
+        return text;
+    }
+    err.to_string()
+}
+
+pub fn build_desktop_context(pipe_name: &str) -> Value {
+    let monitors = list_monitors().unwrap_or_default();
+    let host = discover_desktop_icons_host();
+    let active_widgets = PipeClient::new(pipe_name)
+        .call_blocking("widget.list", json!({}))
+        .unwrap_or_else(|_| json!([]));
+    json!({
+        "desktopHost": host,
+        "monitors": monitors,
+        "activeWidgets": active_widgets,
+    })
+}
+
+fn dispatch_host_call(
+    pipe_name: &str,
+    ns: &str,
+    method: &str,
+    args: Value,
+) -> Result<Value, String> {
+    match (ns, method) {
+        ("desktop", "context") => Ok(build_desktop_context(pipe_name)),
+        ("sources", "list") => {
+            serde_json::to_value(list_builtin_topics()).map_err(|e| e.to_string())
+        }
+        ("sources", "read") => {
+            let topic = args
+                .as_str()
+                .or_else(|| args.get("topic").and_then(|v| v.as_str()))
+                .ok_or("sources.read expects a topic string or { topic }")?;
+            let mut collector = BuiltinCollector::new();
+            serde_json::to_value(collector.read(topic)).map_err(|e| e.to_string())
+        }
+        ("sources", "test") => {
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("builtin");
+            let env = match kind {
+                "fs" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or("sources.test(fs) requires `path`")?;
+                    let parser = args
+                        .get("parser")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("raw");
+                    read_fs_source("fs-test", path, parser, None)
+                }
+                "http" => {
+                    let url = args
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .ok_or("sources.test(http) requires `url`")?;
+                    let method = args
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GET");
+                    let parser = args.get("parser").and_then(|v| v.as_str());
+                    fetch_http_source("http-test", url, method, &BTreeMap::new(), parser)
+                }
+                _ => {
+                    let topic = args
+                        .get("topic")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("system.time");
+                    let mut collector = BuiltinCollector::new();
+                    collector.read(topic)
+                }
+            };
+            serde_json::to_value(env).map_err(|e| e.to_string())
+        }
+        ("widgets", "previewDraft") => {
+            let req: DraftPreviewRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid previewDraft args: {e}"))?;
+            let (report, _) = render_draft_preview(&req)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        ("widgets", "list") => PipeClient::new(pipe_name)
+            .call_blocking("widget.list", json!({}))
+            .map_err(|e| e.to_string()),
+        ("widgets", "upsert") => PipeClient::new(pipe_name)
+            .call_blocking("widget.upsert", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "move") => PipeClient::new(pipe_name)
+            .call_blocking("widget.move", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "reload") => PipeClient::new(pipe_name)
+            .call_blocking("widget.reload", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "rollback") => PipeClient::new(pipe_name)
+            .call_blocking("widget.rollback", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "remove") => PipeClient::new(pipe_name)
+            .call_blocking("widget.remove", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "inspect") => PipeClient::new(pipe_name)
+            .call_blocking("widget.inspect", args)
+            .map_err(|e| e.to_string()),
+        ("theme", "get") => PipeClient::new(pipe_name)
+            .call_blocking("theme.get", json!({}))
+            .map_err(|e| e.to_string()),
+        ("theme", "set") => PipeClient::new(pipe_name)
+            .call_blocking("theme.set", args)
+            .map_err(|e| e.to_string()),
+        ("daemon", "status") => PipeClient::new(pipe_name)
+            .call_blocking("daemon.status", json!({}))
+            .map_err(|e| e.to_string()),
+        ("daemon", "editMode") => PipeClient::new(pipe_name)
+            .call_blocking("daemon.edit_mode", args)
+            .map_err(|e| e.to_string()),
+        _ => Err(format!("unsupported host call `{ns}.{method}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executes_multi_step_codemode_script_with_preview() {
+        let script = r##"
+          const ctx = engine.desktop.context();
+          const now = engine.sources.read("system.time");
+          const draft = engine.widgets.previewDraft({
+            code: `export default function Test() { return <div style={{ width: 160, height: 60, background: "#141413" }}><span style={{ color: "#fff", fontSize: 18 }}>Hello</span></div>; }`,
+            width: 160,
+            height: 60
+          });
+          console.log("rendered", draft.width, draft.height);
+          return {
+            monitors: ctx.monitors.length,
+            hasIso: typeof now.data.iso === "string",
+            width: draft.width,
+            height: draft.height,
+            clipped: draft.tree.clippedNodes.length
+          };
+        "##;
+
+        let out = execute_codemode(script, &CodemodeConfig::default()).expect("codemode should pass");
+        assert!(out.result["monitors"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(out.result["hasIso"], true);
+        assert_eq!(out.result["width"], 160);
+        assert_eq!(out.result["height"], 60);
+        assert_eq!(out.result["clipped"], 0);
+        assert_eq!(out.logs, vec!["rendered 160 60"]);
+    }
+
+    #[test]
+    fn proxy_suggests_typo_corrections() {
+        let err = execute_codemode("return engine.widgts.list();", &CodemodeConfig::default())
+            .expect_err("typo should error with suggestion");
+        assert!(err.contains("engine.widgets"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn watchdog_aborts_infinite_loop_in_codemode() {
+        let cfg = CodemodeConfig {
+            max_eval_ms: 80,
+            ..Default::default()
+        };
+        let err = execute_codemode("while (true) {}", &cfg)
+            .expect_err("infinite loop should be interrupted");
+        assert!(
+            err.to_lowercase().contains("interrupted") || err.to_lowercase().contains("budget"),
+            "unexpected error: {err}"
+        );
+    }
+}

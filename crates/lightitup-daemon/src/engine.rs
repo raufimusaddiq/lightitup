@@ -154,6 +154,7 @@ struct EngineCore {
     started_at: Instant,
     edit_mode: bool,
     fullscreen_paused: bool,
+    theme: serde_json::Map<String, Value>,
     bus: TopicBus,
     collector: BuiltinCollector,
     layout_measurer: D2dHeadlessRenderer,
@@ -185,6 +186,7 @@ impl EngineCore {
     fn save_state(&self) {
         let persisted = DaemonPersistedState {
             version: 1,
+            theme: self.theme.clone(),
             widgets: self
                 .widgets
                 .values()
@@ -237,10 +239,11 @@ impl EngineCore {
         entry_source: &str,
     ) -> Result<(ComputedLayout, f64, f64, usize, Vec<String>, Vec<String>), String> {
         let data_map = self.bus.snapshot_data_map();
+        let theme_val = Value::Object(self.theme.clone());
         let js_out = render_js_widget(
             entry_source,
             &data_map,
-            &json!({}),
+            &theme_val,
             &json!({}),
             &JsRenderConfig {
                 entry_name: manifest.entry.clone(),
@@ -855,6 +858,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         started_at: Instant::now(),
         edit_mode: false,
         fullscreen_paused: false,
+        theme: serde_json::Map::new(),
         bus: TopicBus::new(),
         collector: BuiltinCollector::new(),
         layout_measurer,
@@ -865,9 +869,13 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         shutdown_tx: shutdown_tx.clone(),
     }));
 
-    // Restore persisted widgets from `state.json` if enabled.
+    // Restore persisted widgets and theme tokens from `state.json` if enabled.
     if config.restore_state {
         let persisted = DaemonPersistedState::load(&config.data_dir);
+        {
+            let mut guard = core.lock().await;
+            guard.theme = persisted.theme;
+        }
         for saved in persisted.widgets {
             let mut guard = core.lock().await;
             if let Err(err) = guard
@@ -1091,6 +1099,34 @@ async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcRespo
             }
             Err(e) => Err(format!("invalid widget.inspect params: {e}")),
         },
+        "theme.get" => {
+            let guard = core.lock().await;
+            Ok(Value::Object(guard.theme.clone()))
+        }
+        "theme.set" => {
+            let Some(obj) = req.params.as_object() else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("theme.set expects a JSON object of theme tokens".into()),
+                };
+            };
+            let mut guard = core.lock().await;
+            for (k, v) in obj {
+                if v.is_null() {
+                    guard.theme.remove(k);
+                } else {
+                    guard.theme.insert(k.clone(), v.clone());
+                }
+            }
+            let ids: Vec<String> = guard.widgets.keys().cloned().collect();
+            for wid in ids {
+                guard.rerender_live_widget(&wid);
+            }
+            guard.save_state();
+            Ok(Value::Object(guard.theme.clone()))
+        }
         "sensor.mock" => match serde_json::from_value::<SensorMockParams>(req.params) {
             Ok(p) => {
                 let mut guard = core.lock().await;

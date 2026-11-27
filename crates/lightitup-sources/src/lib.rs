@@ -5,11 +5,13 @@ pub mod builtin;
 pub mod bus;
 pub mod fs_source;
 pub mod http_source;
+pub mod vault;
 
 pub use builtin::{BuiltinCollector, BuiltinTopicMeta, list_builtin_topics};
 pub use bus::TopicBus;
 pub use fs_source::{read_fs_source, resolve_source_path};
 pub use http_source::fetch_http_source;
+pub use vault::{SecretVault, decode_b64, encode_b64};
 
 use std::path::Path;
 

@@ -35,6 +35,8 @@ pub struct PersistedWidget {
 #[serde(rename_all = "camelCase")]
 pub struct DaemonPersistedState {
     pub version: u32,
+    #[serde(default)]
+    pub theme: serde_json::Map<String, serde_json::Value>,
     pub widgets: Vec<PersistedWidget>,
 }
 
@@ -44,11 +46,13 @@ impl DaemonPersistedState {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
                 version: 1,
+                theme: serde_json::Map::new(),
                 widgets: Vec::new(),
             };
         };
         serde_json::from_str(&raw).unwrap_or(Self {
             version: 1,
+            theme: serde_json::Map::new(),
             widgets: Vec::new(),
         })
     }

@@ -11,6 +11,7 @@ use wgpu::util::DeviceExt;
 
 mod camera;
 mod geometry;
+mod gltf_load;
 mod hooks;
 mod ibl;
 mod post;
@@ -19,7 +20,8 @@ mod textures;
 
 pub(crate) use camera::{cross3, dot3, norm3, sub3};
 use camera::{Aabb, mat4_inverse, mat4_trs, normal_matrix, resolve_camera, world_matrix};
-use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
+use geometry::{Geometry, Vertex3d, build_custom, build_primitive, wireframe_indices};
+use gltf_load::{ModelCache, ModelMaterial};
 use hooks::{assemble_surface_wgsl, validate_wgsl};
 use ibl::{Ibl, SPEC_MIPS};
 use post::Bloom;
@@ -178,6 +180,8 @@ struct MeshUniforms {
     base_color: [f32; 4],
     emissive: [f32; 4],
     material: [f32; 4],
+    /// x alpha-mask cutoff
+    extra: [f32; 4],
     params: [[f32; 4]; 4],
 }
 
@@ -344,6 +348,7 @@ pub struct Wgpu3dRenderer {
     mat_bgl: wgpu::BindGroupLayout,
     mat_sampler: wgpu::Sampler,
     textures: TextureCache,
+    models: ModelCache,
     white_tex: GpuTexture,
     flat_normal_tex: GpuTexture,
     shadow_bgl: wgpu::BindGroupLayout,
@@ -735,6 +740,7 @@ impl Wgpu3dRenderer {
             mat_bgl,
             mat_sampler,
             textures: TextureCache::default(),
+            models: ModelCache::default(),
             white_tex,
             flat_normal_tex,
             shadow_bgl,
@@ -1017,17 +1023,18 @@ impl Wgpu3dRenderer {
             aabb: Option<Aabb>,
         }
         let mut draws: Vec<Draw> = Vec::with_capacity(scene.meshes.len());
-        let mut mesh_bytes = vec![0u8; (scene.meshes.len().max(1) as u64 * self.uniform_stride) as usize];
+        let mut mesh_bytes: Vec<u8> = Vec::new();
+        struct Part {
+            vbuf: wgpu::Buffer,
+            ibuf: wgpu::Buffer,
+            idx_count: u32,
+            local: camera::M4,
+            local_aabb: Option<Aabb>,
+            material: Option<std::sync::Arc<ModelMaterial>>,
+        }
         for (idx, m) in scene.meshes.iter().enumerate() {
             let who = m.key.clone().unwrap_or_else(|| idx.to_string());
             let src = format!("mesh:{who}");
-            let mut gd = Vec::new();
-            let geo = match &m.geometry {
-                Some(g) => build_custom(g, &mut gd),
-                None => build_primitive(m, &mut gd),
-            };
-            diags.extend(gd.into_iter().map(|d| if d.source.is_none() { d.with_source(src.clone()) } else { d }));
-            let Some(geo) = geo else { continue };
             let model = world_matrix(&m.parents, m.position, m.rotation_deg, m.scale);
             if !camera::is_finite_m4(&model) {
                 diags.push(
@@ -1036,10 +1043,54 @@ impl Wgpu3dRenderer {
                 );
                 continue;
             }
-            let indices = if m.wireframe { wireframe_indices(&geo, &m.primitive) } else { geo.indices };
-            if indices.is_empty() {
+            let lines_buf = |dev: &wgpu::Device, g: &Geometry, prim: &str| {
+                let li = wireframe_indices(g, prim);
+                let n = li.len() as u32;
+                (dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_lines"), contents: bytemuck::cast_slice(&li), usage: wgpu::BufferUsages::INDEX }), n)
+            };
+            let parts: Vec<Part> = if let Some(uri) = m.model.as_deref() {
+                let Some(lm) = self.models.get(&self.device, &self.queue, uri, &mut diags, &format!("{src}.model")) else { continue };
+                lm.parts
+                    .iter()
+                    .map(|p| {
+                        let (ibuf, idx_count) = if m.wireframe {
+                            lines_buf(&self.device, &Geometry { vertices: Vec::new(), indices: p.indices.clone() }, "model")
+                        } else {
+                            (p.ibuf.clone(), p.indices.len() as u32)
+                        };
+                        Part { vbuf: p.vbuf.clone(), ibuf, idx_count, local: p.local, local_aabb: p.local_aabb, material: Some(p.material.clone()) }
+                    })
+                    .collect()
+            } else if m.primitive.eq_ignore_ascii_case("model") {
+                diags.push(Diagnostic::error("invalid_value", "primitive \"model\" needs a `model` URI").with_hint("use ctx.model(\"asset://file.glb\")").with_source(src));
                 continue;
-            }
+            } else {
+                let mut gd = Vec::new();
+                let geo = match &m.geometry {
+                    Some(g) => build_custom(g, &mut gd),
+                    None => build_primitive(m, &mut gd),
+                };
+                diags.extend(gd.into_iter().map(|d| if d.source.is_none() { d.with_source(src.clone()) } else { d }));
+                let Some(geo) = geo else { continue };
+                let (ibuf, idx_count) = if m.wireframe {
+                    lines_buf(&self.device, &geo, &m.primitive)
+                } else {
+                    let n = geo.indices.len() as u32;
+                    (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_ib"), contents: bytemuck::cast_slice(&geo.indices), usage: wgpu::BufferUsages::INDEX }), n)
+                };
+                vec![Part {
+                    vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("mesh_vb"),
+                        contents: bytemuck::cast_slice(&geo.vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                    ibuf,
+                    idx_count,
+                    local: camera::IDENTITY,
+                    local_aabb: Aabb::from_points(geo.vertices.iter().map(|v| v.position)),
+                    material: None,
+                }]
+            };
             let (inst, inst_count) = match self.instance_buffer(m, &src, &mut diags) {
                 Some(v) => v,
                 None => continue,
@@ -1048,84 +1099,99 @@ impl Wgpu3dRenderer {
                 Some(agent) => self.hook_module(agent, &src, &mut diags).ok_or(()),
                 None => Ok(0),
             };
-            let mut mu = pack_mesh_uniforms(m, &model, &src, &mut diags);
-            if m.receive_shadow {
-                mu.material[3] += 2.0; // FLAG_RECEIVE_SHADOW
-            }
-            if hook.is_err() {
-                // Failed hook: unmistakable magenta debug material for this mesh only.
-                mu.base_color = [0.0, 0.0, 0.0, 1.0];
-                mu.emissive = [1.0, 0.0, 1.0, 0.0];
-                mu.material = [0.0, 1.0, 1.0, 0.0];
-            }
-            let hook = hook.unwrap_or(0);
-            let mut tex = |uri: &Option<String>, srgb: bool, field: &str| {
-                uri.as_deref().and_then(|u| self.textures.get(&self.device, &self.queue, u, srgb, &mut diags, &format!("{src}.{field}")))
+            // Standard-material maps (glTF parts bring their own).
+            let mesh_maps = if parts.iter().any(|p| p.material.is_none()) {
+                let mut tex = |uri: &Option<String>, srgb: bool, field: &str| {
+                    uri.as_deref().and_then(|u| self.textures.get(&self.device, &self.queue, u, srgb, &mut diags, &format!("{src}.{field}")))
+                };
+                [
+                    tex(&m.map, true, "map"),
+                    tex(&m.normal_map, false, "normalMap"),
+                    tex(&m.roughness_map, false, "roughnessMap"),
+                    tex(&m.metalness_map, false, "metalnessMap"),
+                    tex(&m.emissive_map, true, "emissiveMap"),
+                    tex(&m.ao_map, false, "aoMap"),
+                ]
+            } else {
+                Default::default()
             };
-            let maps = [
-                tex(&m.map, true, "map"),
-                tex(&m.normal_map, false, "normalMap"),
-                tex(&m.roughness_map, false, "roughnessMap"),
-                tex(&m.metalness_map, false, "metalnessMap"),
-                tex(&m.emissive_map, true, "emissiveMap"),
-                tex(&m.ao_map, false, "aoMap"),
-            ];
-            if maps[1].is_some() {
-                mu.material[3] = 1.0; // FLAG_NORMAL_MAP
-            }
-            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.mat_sampler) }];
-            for (i, t) in maps.iter().enumerate() {
-                let fallback = if i == 1 { &self.flat_normal_tex } else { &self.white_tex };
-                let view = t.as_deref().map(|t| &t.view).unwrap_or(&fallback.view);
-                entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) });
-            }
-            let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("mat_bg"), layout: &self.mat_bgl, entries: &entries });
-            let offset = (idx as u64 * self.uniform_stride) as usize;
-            let raw = bytemuck::bytes_of(&mu);
-            mesh_bytes[offset..offset + raw.len()].copy_from_slice(raw);
+            for part in parts {
+                let world = camera::mat4_mul(&model, &part.local);
+                let mut mu = match &part.material {
+                    None => pack_mesh_uniforms(m, &world, &src, &mut diags),
+                    Some(mm) => pack_model_uniforms(mm, &world, m),
+                };
+                let maps = part.material.as_ref().map(|mm| mm.maps.clone()).unwrap_or_else(|| mesh_maps.clone());
+                let mut flags = 0u32;
+                if maps[1].is_some() {
+                    flags |= 1; // FLAG_NORMAL_MAP
+                }
+                if m.receive_shadow {
+                    flags |= 2; // FLAG_RECEIVE_SHADOW
+                }
+                if let Some(cutoff) = part.material.as_ref().and_then(|mm| mm.alpha_cutoff) {
+                    flags |= 4; // FLAG_ALPHA_MASK
+                    mu.extra[0] = cutoff;
+                }
+                mu.material[3] = flags as f32;
+                if hook.is_err() {
+                    // Failed hook: unmistakable magenta debug material for this mesh only.
+                    mu.base_color = [0.0, 0.0, 0.0, 1.0];
+                    mu.emissive = [1.0, 0.0, 1.0, 0.0];
+                    mu.material = [0.0, 1.0, 1.0, 0.0];
+                }
+                let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.mat_sampler) }];
+                for (i, t) in maps.iter().enumerate() {
+                    let fallback = if i == 1 { &self.flat_normal_tex } else { &self.white_tex };
+                    let view = t.as_deref().map(|t| &t.view).unwrap_or(&fallback.view);
+                    entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) });
+                }
+                let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("mat_bg"), layout: &self.mat_bgl, entries: &entries });
+                let offset = draws.len() * self.uniform_stride as usize;
+                mesh_bytes.resize(offset + self.uniform_stride as usize, 0);
+                let raw = bytemuck::bytes_of(&mu);
+                mesh_bytes[offset..offset + raw.len()].copy_from_slice(raw);
 
-            let transparent = m.transparent || mu.base_color[3] < 1.0;
-            let pipeline = self.mesh_pipeline(PipeKey { hook, lines: m.wireframe, side: m.side, transparent });
-            let center = camera::transform_point(&model, [0.0; 3]);
-            let d = sub3(center, scene.camera.position);
-            if !m.wireframe {
-                stats.triangles += indices.len() as u64 / 3 * inst_count as u64;
+                let blend = part.material.as_ref().is_some_and(|mm| mm.blend);
+                let transparent = m.transparent || blend || mu.base_color[3] < 1.0;
+                let side = if part.material.as_ref().is_some_and(|mm| mm.double_sided) { Side::Double } else { m.side };
+                let pipeline = self.mesh_pipeline(PipeKey { hook: hook.unwrap_or(0), lines: m.wireframe, side, transparent });
+                let center = camera::transform_point(&world, [0.0; 3]);
+                let d = sub3(center, scene.camera.position);
+                if !m.wireframe {
+                    stats.triangles += part.idx_count as u64 / 3 * inst_count as u64;
+                }
+                draws.push(Draw {
+                    pipeline,
+                    vbuf: part.vbuf,
+                    ibuf: part.ibuf,
+                    inst: inst.clone(),
+                    inst_count,
+                    idx_count: part.idx_count,
+                    dyn_offset: offset as u32,
+                    mat_bg,
+                    depth: dot3(d, d),
+                    transparent,
+                    casts: m.cast_shadow && !m.wireframe,
+                    receives: m.receive_shadow,
+                    aabb: part.local_aabb.map(|local| {
+                        if m.instances.is_empty() {
+                            local.transform(&world)
+                        } else {
+                            m.instances
+                                .iter()
+                                .take(MAX_INSTANCES)
+                                .map(|i| local.transform(&camera::mat4_mul(&world, &mat4_trs(i.position, i.rotation_deg, i.scale))))
+                                .filter(|b| b.min.iter().chain(&b.max).all(|v| v.is_finite()))
+                                .reduce(Aabb::union)
+                                .unwrap_or_else(|| local.transform(&world))
+                        }
+                    }),
+                });
             }
-            draws.push(Draw {
-                pipeline,
-                vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mesh_vb"),
-                    contents: bytemuck::cast_slice(&geo.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                ibuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mesh_ib"),
-                    contents: bytemuck::cast_slice(&indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-                inst,
-                inst_count,
-                idx_count: indices.len() as u32,
-                dyn_offset: offset as u32,
-                mat_bg,
-                depth: dot3(d, d),
-                transparent,
-                casts: m.cast_shadow && !m.wireframe,
-                receives: m.receive_shadow,
-                aabb: Aabb::from_points(geo.vertices.iter().map(|v| v.position)).map(|local| {
-                    if m.instances.is_empty() {
-                        local.transform(&model)
-                    } else {
-                        m.instances
-                            .iter()
-                            .take(MAX_INSTANCES)
-                            .map(|i| local.transform(&camera::mat4_mul(&model, &mat4_trs(i.position, i.rotation_deg, i.scale))))
-                            .filter(|b| b.min.iter().chain(&b.max).all(|v| v.is_finite()))
-                            .reduce(Aabb::union)
-                            .unwrap_or_else(|| local.transform(&model))
-                    }
-                }),
-            });
+        }
+        if mesh_bytes.is_empty() {
+            mesh_bytes.resize(self.uniform_stride as usize, 0);
         }
         // Opaque first, then transparent back-to-front.
         draws.sort_by(|a, b| a.transparent.cmp(&b.transparent).then(if a.transparent {
@@ -1661,6 +1727,28 @@ fn pack_mesh_uniforms(m: &Mesh3dSpec, model: &camera::M4, src: &str, diags: &mut
         base_color: [col[0], col[1], col[2], (col[3] * m.opacity).clamp(0.0, 1.0)],
         emissive: [em[0] * ei, em[1] * ei, em[2] * ei, 0.0],
         material: [m.metalness.clamp(0.0, 1.0), m.roughness.clamp(0.0, 1.0), m.normal_scale, 0.0],
+        extra: [0.0; 4],
+        params,
+    }
+}
+
+/// glTF part material (already linear); mesh `opacity` and hook `uniforms` still apply.
+fn pack_model_uniforms(mm: &ModelMaterial, model: &camera::M4, m: &Mesh3dSpec) -> MeshUniforms {
+    let n = normal_matrix(model);
+    let mut params = [[0.0f32; 4]; 4];
+    for (i, v) in m.uniforms.iter().take(16).enumerate() {
+        params[i / 4][i % 4] = *v;
+    }
+    let b = mm.base_color;
+    MeshUniforms {
+        model: *model,
+        normal_c0: n[0],
+        normal_c1: n[1],
+        normal_c2: n[2],
+        base_color: [b[0], b[1], b[2], (b[3] * m.opacity).clamp(0.0, 1.0)],
+        emissive: [mm.emissive[0], mm.emissive[1], mm.emissive[2], 0.0],
+        material: [mm.metalness.clamp(0.0, 1.0), mm.roughness.clamp(0.0, 1.0), mm.normal_scale, 0.0],
+        extra: [0.0; 4],
         params,
     }
 }

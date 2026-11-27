@@ -32,6 +32,7 @@ struct MeshU {
     base_color: vec4<f32>,      // linear rgb, a opacity
     emissive: vec4<f32>,        // linear rgb × intensity
     material: vec4<f32>,        // x metalness, y roughness, z normal scale, w flags
+    extra: vec4<f32>,           // x alpha-mask cutoff
     params: array<vec4<f32>, 4>,
 };
 
@@ -47,6 +48,7 @@ struct MeshU {
 
 const FLAG_NORMAL_MAP: u32 = 1u;
 const FLAG_RECEIVE_SHADOW: u32 = 2u;
+const FLAG_ALPHA_MASK: u32 = 4u;
 
 struct ShadowU {
     vp: array<mat4x4<f32>, 2>,
@@ -244,6 +246,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     instance_color = in.inst_color.rgb;
     standard_surface = sample_standard(si);
     let s = surface(si);
+    let masked = (u32(mesh.material.w) & FLAG_ALPHA_MASK) != 0u;
+    if (masked && s.alpha < mesh.extra.x) {
+        discard;
+    }
 
     let n = normalize(s.normal);
     let metal = saturate(s.metalness);
@@ -318,7 +324,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
         }
         lit = mix(lit, scene.fog_color.rgb, saturate(f));
     }
-    let a = saturate(s.alpha);
+    let a = select(saturate(s.alpha), 1.0, masked);
     return vec4<f32>(lit * a, a);
 }
 

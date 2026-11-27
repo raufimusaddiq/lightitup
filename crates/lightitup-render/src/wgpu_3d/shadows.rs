@@ -180,6 +180,18 @@ mod tests {
     }
 
     #[test]
+    fn normal_mapped_receiver_still_shadowed() {
+        let Some(mut r) = gpu() else { return };
+        let flat = super::super::textures::tests::write_png("shadow_flat_n.png", 1, 1, &[128, 128, 255, 255]);
+        let mut s = ground_scene(true, true);
+        s.meshes[1].normal_map = Some(flat.to_string_lossy().into());
+        let out = r.render_scene(&s, 128, 128).unwrap();
+        let shadowed = px(&out.bgra, 128, 52, 64)[2] as f32;
+        let lit = px(&out.bgra, 128, 99, 64)[2] as f32;
+        assert!(shadowed < lit * 0.6, "normal map must not drop the receive flag: shadowed {shadowed} lit {lit}");
+    }
+
+    #[test]
     fn spot_light_casts_shadow() {
         let Some(mut r) = gpu() else { return };
         let mut s = ground_scene(true, true);

@@ -11,9 +11,12 @@ lightitup-protocol = { path = "../lightitup-protocol" }
 naga = { version = "30.0.2", features = ["wgsl-in"] }
 # Already in the tree via wgpu; used to upload HDR environment maps as Rgba16Float.
 half = "2.7.1"
+# Static glTF 2.0 models; no default features (we read buffers/images ourselves, confined to the bundle).
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
 png.workspace = true
 pollster.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

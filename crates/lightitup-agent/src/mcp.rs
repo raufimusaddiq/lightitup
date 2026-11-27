@@ -9,6 +9,7 @@ use std::sync::Arc;
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
 use lightitup_sources::{
     BuiltinCollector, fetch_http_source, read_fs_source, read_shm_source, run_command_source,
+    test_stream_source,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -207,16 +208,18 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "source_test",
-            "description": "Test a builtin, fs, http, shm, or structured argv command datasource and return its live TopicEnvelope payload",
+            "description": "Test a builtin, fs, http, shm, stream (ws/sse), or structured argv command datasource and return its live TopicEnvelope payload",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["builtin", "fs", "http", "shm", "command"] },
+                    "kind": { "type": "string", "enum": ["builtin", "fs", "http", "shm", "command", "stream"] },
                     "topic": { "type": "string" },
                     "path": { "type": "string" },
                     "parser": { "type": "string" },
                     "url": { "type": "string" },
                     "method": { "type": "string" },
+                    "protocol": { "type": "string" },
+                    "timeoutMs": { "type": "integer" },
                     "name": { "type": "string" },
                     "maxBytes": { "type": "integer" },
                     "cmd": { "type": "array", "items": { "type": "string" } }
@@ -360,6 +363,20 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "policy_control",
+            "description": "Inspect or update daemon security policy mode (`balanced`, `strict`, `dev`) and capability approvals",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["get", "set", "approve"] },
+                    "mode": { "type": "string", "enum": ["balanced", "strict", "dev"] },
+                    "id": { "type": "string" },
+                    "capability": { "type": "string" }
+                },
+                "required": ["op"]
+            }
+        },
+        {
             "name": "execute_code",
             "description": "Run a confined QuickJS-NG Codemode script with access to the Proxy-backed `engine` API",
             "inputSchema": {
@@ -406,6 +423,16 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                         .ok_or("missing string[] `cmd`")?;
                     let parser = args.get("parser").and_then(|v| v.as_str()).unwrap_or("raw");
                     run_command_source("cmd-test", &argv, parser, None, 4000)
+                }
+                "stream" => {
+                    let url = args.get("url").and_then(|v| v.as_str()).ok_or("missing `url`")?;
+                    let protocol = args
+                        .get("protocol")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ws");
+                    let parser = args.get("parser").and_then(|v| v.as_str());
+                    let timeout_ms = args.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(2000);
+                    test_stream_source("stream-test", url, protocol, parser, timeout_ms, None)
                 }
                 _ => {
                     let topic = args
@@ -515,6 +542,19 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                 "toggle" => "group.toggle",
                 "reload" => "group.reload",
                 other => return Err(format!("unsupported group op `{other}`")),
+            };
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking(method, args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
+        "policy_control" => {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("get");
+            let method = match op {
+                "get" => "policy.get",
+                "set" => "policy.set",
+                "approve" => "policy.approve",
+                other => return Err(format!("unsupported policy op `{other}`")),
             };
             let v = PipeClient::new(&cfg.pipe_name)
                 .call_blocking(method, args)

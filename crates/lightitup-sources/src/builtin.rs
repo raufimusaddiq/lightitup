@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
+use crate::audio_fft::read_audio_fft;
 use crate::win_sensors::{
-    read_battery_status, read_foreground_window, read_master_volume, read_media_now_playing,
-    read_recycle_bin,
+    read_battery_status, read_display_brightness, read_foreground_window, read_gpu_status,
+    read_master_volume, read_media_now_playing, read_recycle_bin,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,12 +47,24 @@ pub fn list_builtin_topics() -> Vec<BuiltinTopicMeta> {
             description: "AC power online state, charging status, and battery percentage",
         },
         BuiltinTopicMeta {
+            topic: "system.gpu",
+            description: "Primary DXGI display adapter name and dedicated local VRAM usage/budget",
+        },
+        BuiltinTopicMeta {
             topic: "audio.volume",
             description: "Master Windows CoreAudio volume scalar/percent and mute state",
         },
         BuiltinTopicMeta {
+            topic: "audio.fft",
+            description: "Live 16-band WASAPI loopback audio spectrum energy, peak, and RMS",
+        },
+        BuiltinTopicMeta {
+            topic: "display.brightness",
+            description: "Primary physical monitor DDC/CI brightness percentage",
+        },
+        BuiltinTopicMeta {
             topic: "media.now_playing",
-            description: "Active Windows SMTC media session track title, artist, album, and playback status",
+            description: "Active Windows SMTC media session track title, artist, album, thumbnail, and playback status",
         },
         BuiltinTopicMeta {
             topic: "os.window",
@@ -254,7 +267,10 @@ impl BuiltinCollector {
                 }
             }
             "system.battery" => read_battery_status(),
+            "system.gpu" => read_gpu_status(),
             "audio.volume" => read_master_volume(),
+            "audio.fft" => read_audio_fft(),
+            "display.brightness" => read_display_brightness(),
             "media.now_playing" => read_media_now_playing(),
             "os.window" => read_foreground_window(),
             "os.recycle_bin" => read_recycle_bin(),

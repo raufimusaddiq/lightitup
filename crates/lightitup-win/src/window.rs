@@ -3,23 +3,31 @@ use std::sync::mpsc::Sender;
 use lightitup_protocol::{BackdropMode, ClickThroughMode, Rect};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_MENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, LoadCursorW, MF_SEPARATOR, MF_STRING, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TrackPopupMenu, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, SW_HIDE,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, IDC_ARROW, MA_NOACTIVATE,
+    HTTRANSPARENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TrackPopupMenu, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 use crate::WinError;
 use crate::desktop_layer::{to_wide, wide_ptr};
+use crate::placement::{clamp_to_rect, snap_rect_to_edges};
 
 /// A single node hit region in widget-local DIP coordinates for node-accurate `WM_NCHITTEST`.
 #[derive(Debug, Clone)]
@@ -64,6 +72,15 @@ pub enum WindowEvent {
         node_key: Option<String>,
         delta: i16,
     },
+    HoverChanged {
+        id: String,
+        node_key: Option<String>,
+    },
+    ActiveChanged {
+        id: String,
+        node_key: Option<String>,
+    },
+    DisplayChanged,
     Menu {
         id: Option<String>,
         action: MenuAction,
@@ -79,7 +96,13 @@ struct WindowState {
     id: String,
     click_through: ClickThroughMode,
     edit_mode: bool,
+    snap_edges: bool,
+    keep_on_screen: bool,
     hit_rects: Vec<HitRect>,
+    sibling_rects: Vec<Rect>,
+    hovered_key: Option<String>,
+    active_key: Option<String>,
+    tracking_leave: bool,
     events: Sender<WindowEvent>,
 }
 
@@ -154,7 +177,13 @@ impl WidgetWindow {
                 id,
                 click_through,
                 edit_mode,
+                snap_edges: true,
+                keep_on_screen: true,
                 hit_rects: Vec::new(),
+                sibling_rects: Vec::new(),
+                hovered_key: None,
+                active_key: None,
+                tracking_leave: false,
                 events,
             });
             let state_ptr = Box::into_raw(state);
@@ -189,6 +218,21 @@ impl WidgetWindow {
         // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
         unsafe {
             (*self.state_ptr).edit_mode = enabled;
+        }
+    }
+
+    pub fn set_snap_config(&mut self, snap_edges: bool, keep_on_screen: bool) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).snap_edges = snap_edges;
+            (*self.state_ptr).keep_on_screen = keep_on_screen;
+        }
+    }
+
+    pub fn set_sibling_rects(&mut self, rects: Vec<Rect>) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).sibling_rects = rects;
         }
     }
 
@@ -280,7 +324,7 @@ unsafe extern "system" fn widget_wnd_proc(
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let state = unsafe { &*ptr };
+    let state = unsafe { &mut *ptr };
 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -306,6 +350,95 @@ unsafe extern "system" fn widget_wnd_proc(
                     }
                 }
             }
+        }
+        WM_MOVING => {
+            if lparam.0 != 0 && (state.snap_edges || state.keep_on_screen) {
+                let rc = unsafe { &mut *(lparam.0 as *mut RECT) };
+                let hmon = unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+                    let work = Rect {
+                        x: mi.rcWork.left,
+                        y: mi.rcWork.top,
+                        width: mi.rcWork.right - mi.rcWork.left,
+                        height: mi.rcWork.bottom - mi.rcWork.top,
+                    };
+                    let mut cand = Rect {
+                        x: rc.left,
+                        y: rc.top,
+                        width: (rc.right - rc.left).max(1),
+                        height: (rc.bottom - rc.top).max(1),
+                    };
+                    if state.snap_edges {
+                        cand = snap_rect_to_edges(cand, &work, &state.sibling_rects, 12);
+                    }
+                    if state.keep_on_screen {
+                        cand = clamp_to_rect(cand, &work);
+                    }
+                    rc.left = cand.x;
+                    rc.top = cand.y;
+                    rc.right = cand.x + cand.width;
+                    rc.bottom = cand.y + cand.height;
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !state.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    state.tracking_leave = true;
+                }
+            }
+            let lx = loword(lparam.0) as f32;
+            let ly = hiword(lparam.0) as f32;
+            let (_, key) = state.hit_test_local(lx, ly);
+            if state.hovered_key != key {
+                state.hovered_key = key.clone();
+                let _ = state.events.send(WindowEvent::HoverChanged {
+                    id: state.id.clone(),
+                    node_key: key,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.tracking_leave = false;
+            if state.hovered_key.take().is_some() {
+                let _ = state.events.send(WindowEvent::HoverChanged {
+                    id: state.id.clone(),
+                    node_key: None,
+                });
+            }
+            if state.active_key.take().is_some() {
+                let _ = state.events.send(WindowEvent::ActiveChanged {
+                    id: state.id.clone(),
+                    node_key: None,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let lx = loword(lparam.0) as f32;
+            let ly = hiword(lparam.0) as f32;
+            let (_, key) = state.hit_test_local(lx, ly);
+            if state.active_key != key {
+                state.active_key = key.clone();
+                let _ = state.events.send(WindowEvent::ActiveChanged {
+                    id: state.id.clone(),
+                    node_key: key,
+                });
+            }
+            LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
             let mut rc = RECT::default();
@@ -346,6 +479,12 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if state.active_key.take().is_some() {
+                let _ = state.events.send(WindowEvent::ActiveChanged {
+                    id: state.id.clone(),
+                    node_key: None,
+                });
+            }
             let lx = loword(lparam.0) as f32;
             let ly = hiword(lparam.0) as f32;
             let (_, key) = state.hit_test_local(lx, ly);

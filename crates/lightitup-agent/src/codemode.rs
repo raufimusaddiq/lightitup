@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
+use lightitup_runtime::detect_webview2_runtime;
 use lightitup_sources::{
     BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source, read_shm_source,
-    run_command_source,
+    run_command_source, test_stream_source,
 };
 use lightitup_win::{discover_desktop_icons_host, get_desktop_wallpaper_path, list_monitors};
 use rquickjs::{Context, Function, Runtime};
@@ -56,6 +57,7 @@ const __SCHEMA = {
   sources: ["list", "read", "test", "push"],
   widgets: ["list", "upsert", "move", "reload", "rollback", "remove", "inspect", "previewDraft", "action"],
   groups: ["list", "show", "hide", "toggle", "reload"],
+  policy: ["get", "set", "approve"],
   theme: ["get", "set"],
   daemon: ["status", "editMode"],
 };
@@ -244,6 +246,7 @@ pub fn build_desktop_context(pipe_name: &str) -> Value {
     json!({
         "desktopHost": host,
         "wallpaperPath": wallpaper_path,
+        "webview2": detect_webview2_runtime(),
         "monitors": monitors,
         "activeWidgets": active_widgets,
     })
@@ -316,6 +319,19 @@ fn dispatch_host_call(
                     let parser = args.get("parser").and_then(|v| v.as_str()).unwrap_or("raw");
                     run_command_source("cmd-test", &argv, parser, None, 4000)
                 }
+                "stream" => {
+                    let url = args
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .ok_or("sources.test(stream) requires `url`")?;
+                    let protocol = args
+                        .get("protocol")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ws");
+                    let parser = args.get("parser").and_then(|v| v.as_str());
+                    let timeout_ms = args.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(2000);
+                    test_stream_source("stream-test", url, protocol, parser, timeout_ms, None)
+                }
                 _ => {
                     let topic = args
                         .get("topic")
@@ -374,6 +390,15 @@ fn dispatch_host_call(
             .map_err(|e| e.to_string()),
         ("groups", "reload") => PipeClient::new(pipe_name)
             .call_blocking("group.reload", args)
+            .map_err(|e| e.to_string()),
+        ("policy", "get") => PipeClient::new(pipe_name)
+            .call_blocking("policy.get", json!({}))
+            .map_err(|e| e.to_string()),
+        ("policy", "set") => PipeClient::new(pipe_name)
+            .call_blocking("policy.set", args)
+            .map_err(|e| e.to_string()),
+        ("policy", "approve") => PipeClient::new(pipe_name)
+            .call_blocking("policy.approve", args)
             .map_err(|e| e.to_string()),
         ("theme", "get") => PipeClient::new(pipe_name)
             .call_blocking("theme.get", json!({}))

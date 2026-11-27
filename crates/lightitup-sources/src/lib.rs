@@ -3,16 +3,19 @@
 //! structured `argv` command runners (`command`), and bidirectional custom actions.
 
 pub mod actions;
+pub mod audio_fft;
 pub mod builtin;
 pub mod bus;
 pub mod command_source;
 pub mod fs_source;
 pub mod http_source;
 pub mod shm_source;
+pub mod stream_source;
 pub mod vault;
 pub mod win_sensors;
 
 pub use actions::execute_action;
+pub use audio_fft::{compute_fft_bands, read_audio_fft};
 pub use builtin::{BuiltinCollector, BuiltinTopicMeta, is_builtin_topic, list_builtin_topics};
 pub use bus::TopicBus;
 pub use command_source::run_command_source;
@@ -20,6 +23,7 @@ pub use fs_source::{read_fs_source, resolve_source_path};
 pub use http_source::{fetch_http_source, fetch_http_source_with_vault};
 pub use lightitup_protocol::{decode_b64, encode_b64};
 pub use shm_source::read_shm_source;
+pub use stream_source::{StreamMessage, spawn_stream_task, test_stream_source};
 pub use vault::SecretVault;
 
 use std::path::Path;

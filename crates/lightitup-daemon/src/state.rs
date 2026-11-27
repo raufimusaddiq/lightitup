@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use lightitup_protocol::{BackdropMode, ClickThroughMode, WindowLayer};
 use serde::{Deserialize, Serialize};
+
+use crate::policy::SecurityPolicyMode;
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\lightitup";
 pub const MAX_REVISIONS_PER_WIDGET: usize = 20;
@@ -37,6 +40,10 @@ pub struct DaemonPersistedState {
     pub version: u32,
     #[serde(default)]
     pub theme: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    pub policy_mode: SecurityPolicyMode,
+    #[serde(default)]
+    pub approved_grants: BTreeMap<String, Vec<String>>,
     pub widgets: Vec<PersistedWidget>,
 }
 
@@ -47,12 +54,16 @@ impl DaemonPersistedState {
             return Self {
                 version: 1,
                 theme: serde_json::Map::new(),
+                policy_mode: SecurityPolicyMode::default(),
+                approved_grants: BTreeMap::new(),
                 widgets: Vec::new(),
             };
         };
         serde_json::from_str(&raw).unwrap_or(Self {
             version: 1,
             theme: serde_json::Map::new(),
+            policy_mode: SecurityPolicyMode::default(),
+            approved_grants: BTreeMap::new(),
             widgets: Vec::new(),
         })
     }

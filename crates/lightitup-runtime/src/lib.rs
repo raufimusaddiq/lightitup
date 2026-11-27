@@ -8,6 +8,7 @@ pub mod js_runtime;
 pub mod process_runtime;
 pub mod script_source;
 pub mod transpile;
+pub mod webview_host;
 
 pub use declarative::render_declarative_widget;
 pub use js_runtime::{
@@ -16,6 +17,9 @@ pub use js_runtime::{
 pub use process_runtime::{render_process_widget, resolve_process_command};
 pub use script_source::run_script_transformer;
 pub use transpile::transpile_tsx;
+pub use webview_host::{
+    LazyWebView2Loader, WebView2ProbeReport, build_webview_bridge_html, detect_webview2_runtime,
+};
 
 use thiserror::Error;
 

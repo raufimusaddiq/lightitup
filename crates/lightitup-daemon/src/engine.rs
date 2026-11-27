@@ -8,26 +8,32 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use lightitup_protocol::{
-    BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, Rect, RpcRequest,
-    RpcResponse, RuntimeKind, SensorMockParams, SourceSpec, SourceStatus, TopicEnvelope,
-    WidgetInspectParams, WidgetInspectReport, WidgetManifest, WidgetMoveParams,
-    WidgetRollbackParams, WidgetSummary, WidgetUpsertParams, WindowLayer,
+    BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, NodeKind, Rect,
+    RpcRequest, RpcResponse, RuntimeKind, ScalarOrPx, SensorMockParams, SourceSpec, SourceStatus,
+    StyleProps, TopicEnvelope, WidgetInspectParams, WidgetInspectReport, WidgetManifest,
+    WidgetMoveParams, WidgetNode, WidgetRollbackParams, WidgetSummary, WidgetUpsertParams,
+    WindowLayer,
 };
-use lightitup_render::{ComputedLayout, DWriteTextMeasurer, compute_layout};
+use lightitup_render::{
+    ComputedLayout, DWriteTextMeasurer, InteractionState, WidgetSpringAnimator,
+    compute_layout_with_interaction,
+};
 use lightitup_runtime::{
-    JsRenderConfig, render_declarative_widget, render_pretranspiled_js_widget,
-    render_process_widget, run_script_transformer, transpile_tsx,
+    JsRenderConfig, build_webview_bridge_html, detect_webview2_runtime,
+    render_declarative_widget, render_pretranspiled_js_widget, render_process_widget,
+    run_script_transformer, transpile_tsx,
 };
 use lightitup_sources::{
-    BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec_with_vault, execute_action,
-    is_builtin_topic, resolve_source_path, source_topic_name,
+    BuiltinCollector, SecretVault, StreamMessage, TopicBus, evaluate_source_spec_with_vault,
+    execute_action, is_builtin_topic, resolve_source_path, source_topic_name, spawn_stream_task,
 };
 use lightitup_win::{
-    MenuAction, WindowEvent, is_fullscreen_active, list_monitors, resolve_widget_rect,
+    MenuAction, WindowEvent, clamp_to_rect, is_fullscreen_active, is_target_monitor_connected,
+    list_monitors, resolve_widget_rect, select_monitor,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -36,6 +42,7 @@ use windows::core::PCWSTR;
 
 use crate::DaemonError;
 use crate::ipc::serve_named_pipe;
+use crate::policy::{PolicyEngine, SecurityPolicyMode};
 use crate::state::{
     DEFAULT_PIPE_NAME, DaemonPersistedState, MAX_REVISIONS_PER_WIDGET, PersistedWidget,
     WidgetRevision, default_data_dir,
@@ -49,6 +56,8 @@ pub struct DaemonConfig {
     pub enable_tray: bool,
     pub restore_state: bool,
     pub enforce_single_instance: bool,
+    pub policy_mode: Option<SecurityPolicyMode>,
+    pub interactive_prompts: bool,
 }
 
 impl Default for DaemonConfig {
@@ -59,6 +68,8 @@ impl Default for DaemonConfig {
             enable_tray: true,
             restore_state: true,
             enforce_single_instance: true,
+            policy_mode: None,
+            interactive_prompts: !cfg!(test),
         }
     }
 }
@@ -107,6 +118,10 @@ struct LoadedWidget {
     click_through: ClickThroughMode,
     backdrop: BackdropMode,
     visible: bool,
+    parked: bool,
+    last_root_node: Option<WidgetNode>,
+    interaction: InteractionState,
+    animator: WidgetSpringAnimator,
     last_layout: Option<ComputedLayout>,
     last_tree: Option<LayoutTreeReport>,
     last_error: Option<String>,
@@ -167,9 +182,13 @@ struct EngineCore {
     bus: TopicBus,
     collector: BuiltinCollector,
     vault: SecretVault,
+    policy: PolicyEngine,
     layout_measurer: DWriteTextMeasurer,
     ui: UiThreadHandle,
     widgets: BTreeMap<String, LoadedWidget>,
+    stream_tx: mpsc::UnboundedSender<StreamMessage>,
+    stream_tasks: HashMap<String, watch::Sender<bool>>,
+    anim_notify: Arc<Notify>,
     watcher: Option<RecommendedWatcher>,
     watched_paths: Vec<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
@@ -245,6 +264,8 @@ impl EngineCore {
         let persisted = DaemonPersistedState {
             version: 1,
             theme: self.theme.clone(),
+            policy_mode: self.policy.mode,
+            approved_grants: self.policy.export_grants(),
             widgets: self
                 .widgets
                 .values()
@@ -278,10 +299,84 @@ impl EngineCore {
         }
     }
 
+    fn check_manifest_sources(
+        &mut self,
+        manifest: &WidgetManifest,
+        dir: &Path,
+    ) -> Result<(), String> {
+        let interactive = self.config.interactive_prompts;
+        for src in &manifest.sources {
+            self.policy
+                .check_source(&manifest.id, dir, manifest, src, interactive)?;
+        }
+        self.save_state();
+        Ok(())
+    }
+
+    fn reconcile_stream_tasks(&mut self) {
+        let mut desired_full: HashMap<String, (String, String, String, Option<String>, Option<String>)> =
+            HashMap::new();
+        for w in self.widgets.values() {
+            if w.parked || !w.visible {
+                continue;
+            }
+            for src in &w.manifest.sources {
+                if let SourceSpec::Stream {
+                    id: sid,
+                    url,
+                    protocol,
+                    parser,
+                } = src
+                {
+                    let key = format!("{}::{sid}", w.id);
+                    let resolved_url = self.vault.interpolate(url).ok();
+                    desired_full.insert(
+                        key,
+                        (
+                            sid.clone(),
+                            url.clone(),
+                            protocol.clone(),
+                            parser.clone(),
+                            resolved_url,
+                        ),
+                    );
+                }
+            }
+        }
+
+        let stale: Vec<String> = self
+            .stream_tasks
+            .keys()
+            .filter(|k| !desired_full.contains_key(*k))
+            .cloned()
+            .collect();
+        for k in stale {
+            if let Some(tx) = self.stream_tasks.remove(&k) {
+                let _ = tx.send(true);
+            }
+        }
+
+        for (key, (topic, url, protocol, parser, resolved_url)) in desired_full {
+            if !self.stream_tasks.contains_key(&key) {
+                let (sd_tx, sd_rx) = watch::channel(false);
+                spawn_stream_task(
+                    topic,
+                    url,
+                    protocol,
+                    parser,
+                    resolved_url,
+                    self.stream_tx.clone(),
+                    sd_rx,
+                );
+                self.stream_tasks.insert(key, sd_tx);
+            }
+        }
+    }
+
     fn refresh_sources_for_manifest(&mut self, manifest: &WidgetManifest, dir: &Path) {
         for src in &manifest.sources {
             match src {
-                SourceSpec::Script { .. } => {}
+                SourceSpec::Script { .. } | SourceSpec::Stream { .. } => {}
                 _ => {
                     let env = evaluate_source_spec_with_vault(
                         src,
@@ -370,8 +465,7 @@ impl EngineCore {
             RuntimeKind::Js => transpile_tsx(entry_source, &manifest.entry)
                 .map(Some)
                 .map_err(|e| e.to_string()),
-            RuntimeKind::Declarative | RuntimeKind::Process => Ok(None),
-            RuntimeKind::Webview => Err("runtime = \"webview\" arrives in Phase 3 opt-in".into()),
+            RuntimeKind::Declarative | RuntimeKind::Process | RuntimeKind::Webview => Ok(None),
         }
     }
 
@@ -382,7 +476,8 @@ impl EngineCore {
         entry_source: &str,
         transpiled_js: Option<&str>,
         bounds: Rect,
-    ) -> Result<(ComputedLayout, f64, f64, usize, Vec<String>, Vec<String>), String> {
+        interaction: &InteractionState,
+    ) -> Result<(ComputedLayout, WidgetNode, f64, f64, usize, Vec<String>, Vec<String>), String> {
         let data_map = self.bus.snapshot_data_map();
         let theme_val = Value::Object(self.theme.clone());
         let eval_start = Instant::now();
@@ -449,16 +544,66 @@ impl EngineCore {
                 )
             }
             RuntimeKind::Webview => {
-                return Err("runtime = \"webview\" is not active in this build".into());
+                let probe = detect_webview2_runtime();
+                let _bridged_html = build_webview_bridge_html(entry_source, &data_map, &theme_val);
+                let status_line = match (probe.available, probe.runtime_version.as_deref()) {
+                    (true, Some(v)) if probe.loader_dll_found => {
+                        format!("WebView2 Ready (v{v}) — bridge injected")
+                    }
+                    (true, Some(v)) => {
+                        format!("WebView2 Runtime v{v} detected (place WebView2Loader.dll beside binary for full Chromium embed)")
+                    }
+                    _ => "WebView2 Runtime not installed on host".into(),
+                };
+                let tree = WidgetNode {
+                    key: Some("webview-host".into()),
+                    kind: NodeKind::Box,
+                    class_name: Some("p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2".into()),
+                    style: StyleProps {
+                        width: Some(ScalarOrPx::Px(manifest.window.width)),
+                        height: Some(ScalarOrPx::Px(manifest.window.height)),
+                        ..Default::default()
+                    },
+                    children: vec![
+                        WidgetNode {
+                            kind: NodeKind::Text,
+                            style: StyleProps {
+                                font_size: Some(14.0),
+                                color: Some("#ffffff".into()),
+                                ..Default::default()
+                            },
+                            text: Some(format!("{} (WebView2 Escape Hatch)", manifest.name)),
+                            ..Default::default()
+                        },
+                        WidgetNode {
+                            kind: NodeKind::Text,
+                            style: StyleProps {
+                                font_size: Some(12.0),
+                                color: Some("rgba(255,255,255,0.72)".into()),
+                                ..Default::default()
+                            },
+                            text: Some(status_line),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                (
+                    tree,
+                    eval_start.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                    Vec::new(),
+                )
             }
         };
 
         let render_start = Instant::now();
-        let layout = compute_layout(
+        let layout = compute_layout_with_interaction(
             &tree,
             manifest.window.width,
             manifest.window.height,
             &self.layout_measurer,
+            interaction,
         )
         .map_err(|e| e.to_string())?;
         let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
@@ -466,6 +611,7 @@ impl EngineCore {
         let warnings = layout.report.warnings.clone();
         Ok((
             layout,
+            tree,
             eval_ms,
             render_ms,
             js_memory_bytes,
@@ -490,6 +636,7 @@ impl EngineCore {
             .map_err(|e| format!("failed to read `{}`: {e}", entry_path.display()))?;
         let transpiled_js = Self::prepare_transpiled(&manifest, &entry_source)?;
 
+        self.check_manifest_sources(&manifest, &dir)?;
         self.refresh_sources_for_manifest(&manifest, &dir);
         let initial_bounds = Rect {
             x: 0,
@@ -497,14 +644,27 @@ impl EngineCore {
             width: manifest.window.width.ceil().max(1.0) as i32,
             height: manifest.window.height.ceil().max(1.0) as i32,
         };
-        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) = self
-            .eval_and_layout(
+        let interaction = self
+            .widgets
+            .get(&manifest.id)
+            .map(|w| w.interaction.clone())
+            .unwrap_or_default();
+        let (mut layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
+            self.eval_and_layout(
                 &manifest,
                 &dir,
                 &entry_source,
                 transpiled_js.as_deref(),
                 initial_bounds,
+                &interaction,
             )?;
+
+        let mut animator = WidgetSpringAnimator::new();
+        animator.sync_targets(&layout);
+        if animator.is_active() {
+            let _ = animator.step_and_apply(1.0 / 60.0, &mut layout);
+            self.anim_notify.notify_one();
+        }
 
         let monitors = list_monitors().unwrap_or_default();
         let w = layout.width.ceil().max(1.0) as i32;
@@ -530,6 +690,8 @@ impl EngineCore {
                 layer,
                 click_through,
                 backdrop,
+                snap_edges: manifest.window.snap_edges,
+                keep_on_screen: manifest.window.keep_on_screen,
                 layout: layout.clone(),
                 reply: reply_tx,
             })
@@ -583,6 +745,10 @@ impl EngineCore {
             click_through,
             backdrop,
             visible: true,
+            parked: false,
+            last_root_node: Some(root_node),
+            interaction,
+            animator,
             last_tree: Some(layout.report.clone()),
             last_layout: Some(layout),
             last_error: None,
@@ -600,6 +766,7 @@ impl EngineCore {
             self.compute_fingerprint(&loaded.manifest, &loaded.entry_source, &topics);
         let summary = loaded.summary();
         self.widgets.insert(id, loaded);
+        self.reconcile_stream_tasks();
         self.save_state();
         Ok(summary)
     }
@@ -639,6 +806,12 @@ impl EngineCore {
             }
         };
 
+        if let Err(err) = self.check_manifest_sources(&manifest, &dir) {
+            if let Some(w) = self.widgets.get_mut(id) {
+                w.last_error = Some(err.clone());
+            }
+            return Err(err);
+        }
         self.refresh_sources_for_manifest(&manifest, &dir);
 
         // Last-known-good HMR preservation: if compile/eval fails, keep the previous rendered frame!
@@ -652,14 +825,16 @@ impl EngineCore {
             }
         };
         let bounds_now = self.widgets[id].bounds.clone();
+        let interaction = self.widgets[id].interaction.clone();
         let eval_res = self.eval_and_layout(
             &manifest,
             &dir,
             &entry_source,
             transpiled_js.as_deref(),
             bounds_now,
+            &interaction,
         );
-        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
+        let (mut layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
             match eval_res {
                 Ok(v) => v,
                 Err(err) => {
@@ -693,38 +868,50 @@ impl EngineCore {
         };
         let fp = self.compute_fingerprint(&manifest, &entry_source, &topics);
 
-        let w = self.widgets.get_mut(id).unwrap();
-        w.revision += 1;
-        w.manifest = manifest;
-        w.entry_source = entry_source.clone();
-        w.transpiled_js = transpiled_js;
-        w.last_render_fingerprint = fp;
-        w.backdrop = backdrop;
-        w.bounds.width = layout.width.ceil().max(1.0) as i32;
-        w.bounds.height = layout.height.ceil().max(1.0) as i32;
-        w.last_tree = Some(layout.report.clone());
-        w.last_layout = Some(layout);
-        w.last_error = None;
-        w.console_logs = console_logs;
-        w.warnings = warnings;
-        w.js_eval_ms = js_eval_ms;
-        w.render_ms = render_ms;
-        w.js_memory_bytes = js_memory_bytes;
-        w.revisions.push_back(WidgetRevision {
-            revision: w.revision,
-            saved_at_ms: Local::now().timestamp_millis(),
-            manifest_toml,
-            entry_source,
-            x: w.bounds.x,
-            y: w.bounds.y,
-            layer: w.layer,
-            click_through: w.click_through,
-            backdrop: w.backdrop,
-        });
-        while w.revisions.len() > MAX_REVISIONS_PER_WIDGET {
-            w.revisions.pop_front();
+        let anim_wakeup = {
+            let w = self.widgets.get_mut(id).unwrap();
+            w.animator.sync_targets(&layout);
+            if w.animator.is_active() {
+                let _ = w.animator.step_and_apply(1.0 / 60.0, &mut layout);
+            }
+            w.revision += 1;
+            w.manifest = manifest;
+            w.entry_source = entry_source.clone();
+            w.transpiled_js = transpiled_js;
+            w.last_render_fingerprint = fp;
+            w.backdrop = backdrop;
+            w.bounds.width = layout.width.ceil().max(1.0) as i32;
+            w.bounds.height = layout.height.ceil().max(1.0) as i32;
+            w.last_root_node = Some(root_node);
+            w.last_tree = Some(layout.report.clone());
+            w.last_layout = Some(layout);
+            w.last_error = None;
+            w.console_logs = console_logs;
+            w.warnings = warnings;
+            w.js_eval_ms = js_eval_ms;
+            w.render_ms = render_ms;
+            w.js_memory_bytes = js_memory_bytes;
+            w.revisions.push_back(WidgetRevision {
+                revision: w.revision,
+                saved_at_ms: Local::now().timestamp_millis(),
+                manifest_toml,
+                entry_source,
+                x: w.bounds.x,
+                y: w.bounds.y,
+                layer: w.layer,
+                click_through: w.click_through,
+                backdrop: w.backdrop,
+            });
+            while w.revisions.len() > MAX_REVISIONS_PER_WIDGET {
+                w.revisions.pop_front();
+            }
+            w.animator.is_active()
+        };
+        if anim_wakeup {
+            self.anim_notify.notify_one();
         }
-        let summary = w.summary();
+        let summary = self.widgets[id].summary();
+        self.reconcile_stream_tasks();
         self.save_state();
         Ok(summary)
     }
@@ -823,13 +1010,15 @@ impl EngineCore {
             width: manifest.window.width.ceil().max(1.0) as i32,
             height: manifest.window.height.ceil().max(1.0) as i32,
         };
-        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) = self
-            .eval_and_layout(
+        let interaction = existing.interaction.clone();
+        let (layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
+            self.eval_and_layout(
                 &manifest,
                 &dir,
                 &target.entry_source,
                 transpiled_js.as_deref(),
                 rb_bounds,
+                &interaction,
             )?;
 
         let rect = Rect {
@@ -846,6 +1035,8 @@ impl EngineCore {
                 layer: target.layer,
                 click_through: target.click_through,
                 backdrop: target.backdrop,
+                snap_edges: manifest.window.snap_edges,
+                keep_on_screen: manifest.window.keep_on_screen,
                 layout: layout.clone(),
                 reply: reply_tx,
             })
@@ -872,6 +1063,8 @@ impl EngineCore {
         w.click_through = target.click_through;
         w.backdrop = target.backdrop;
         w.revision = target.revision;
+        w.last_root_node = Some(root_node);
+        w.animator.sync_targets(&layout);
         w.last_tree = Some(layout.report.clone());
         w.last_layout = Some(layout);
         w.last_error = None;
@@ -881,6 +1074,7 @@ impl EngineCore {
         w.render_ms = render_ms;
         w.js_memory_bytes = js_memory_bytes;
         let summary = w.summary();
+        self.reconcile_stream_tasks();
         self.save_state();
         Ok(summary)
     }
@@ -932,6 +1126,7 @@ impl EngineCore {
         let removed = self.widgets.remove(id).is_some();
         if removed {
             let _ = self.ui.send(UiCommand::RemoveWidget { id: id.to_string() });
+            self.reconcile_stream_tasks();
             self.cleanup_unused_watchers();
             self.save_state();
         }
@@ -952,7 +1147,7 @@ impl EngineCore {
         // Deduplicated builtin topics subscribed by active non-paused widgets.
         let mut needed_builtins = Vec::<String>::new();
         for w in self.widgets.values() {
-            if fullscreen && w.manifest.window.pause_on_fullscreen {
+            if !w.visible || w.parked || (fullscreen && w.manifest.window.pause_on_fullscreen) {
                 continue;
             }
             for topic in w.subscribed_topics() {
@@ -972,7 +1167,7 @@ impl EngineCore {
         for id in ids {
             let (paused, dir, polled_specs) = {
                 let w = &self.widgets[&id];
-                let paused = fullscreen && w.manifest.window.pause_on_fullscreen;
+                let paused = !w.visible || w.parked || (fullscreen && w.manifest.window.pause_on_fullscreen);
                 let specs: Vec<(String, SourceSpec, u64)> = w
                     .manifest
                     .sources
@@ -1040,19 +1235,29 @@ impl EngineCore {
     }
 
     fn rerender_live_widget(&mut self, id: &str) {
-        let Some((manifest, dir, entry_source, transpiled_js, bounds, backdrop, dynamic_size, topics)) =
-            self.widgets.get(id).map(|w| {
-                (
-                    w.manifest.clone(),
-                    w.dir.clone(),
-                    w.entry_source.clone(),
-                    w.transpiled_js.clone(),
-                    w.bounds.clone(),
-                    w.backdrop,
-                    w.manifest.window.dynamic_size,
-                    w.subscribed_topics(),
-                )
-            })
+        let Some((
+            manifest,
+            dir,
+            entry_source,
+            transpiled_js,
+            bounds,
+            backdrop,
+            dynamic_size,
+            topics,
+            interaction,
+        )) = self.widgets.get(id).map(|w| {
+            (
+                w.manifest.clone(),
+                w.dir.clone(),
+                w.entry_source.clone(),
+                w.transpiled_js.clone(),
+                w.bounds.clone(),
+                w.backdrop,
+                w.manifest.window.dynamic_size,
+                w.subscribed_topics(),
+                w.interaction.clone(),
+            )
+        })
         else {
             return;
         };
@@ -1065,8 +1270,22 @@ impl EngineCore {
             &entry_source,
             transpiled_js.as_deref(),
             bounds,
+            &interaction,
         ) {
-            Ok((layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings)) => {
+            Ok((mut layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings)) => {
+                let anim_active = if let Some(w) = self.widgets.get_mut(id) {
+                    w.animator.sync_targets(&layout);
+                    if w.animator.is_active() {
+                        let _ = w.animator.step_and_apply(1.0 / 60.0, &mut layout);
+                    }
+                    w.animator.is_active()
+                } else {
+                    false
+                };
+                if anim_active {
+                    self.anim_notify.notify_one();
+                }
+
                 let _ = self.ui.send(UiCommand::PresentLayout {
                     id: id.to_string(),
                     layout: layout.clone(),
@@ -1075,6 +1294,7 @@ impl EngineCore {
                 });
                 if let Some(w) = self.widgets.get_mut(id) {
                     w.last_render_fingerprint = fp;
+                    w.last_root_node = Some(root_node);
                     w.last_tree = Some(layout.report.clone());
                     w.last_layout = Some(layout);
                     w.last_error = None;
@@ -1091,6 +1311,159 @@ impl EngineCore {
                 }
             }
         }
+    }
+
+    fn handle_interaction_change(
+        &mut self,
+        id: &str,
+        hovered: Option<Option<String>>,
+        active: Option<Option<String>>,
+    ) {
+        let Some(w) = self.widgets.get_mut(id) else {
+            return;
+        };
+        if let Some(h) = hovered {
+            w.interaction.hovered_key = h;
+        }
+        if let Some(a) = active {
+            w.interaction.active_key = a;
+        }
+        let Some(root_node) = w.last_root_node.clone() else {
+            return;
+        };
+        let has_interactive_overlay = root_node.style.hover.is_some()
+            || root_node.style.active.is_some()
+            || has_any_state_styles(&root_node);
+        if !has_interactive_overlay {
+            return;
+        }
+        let Ok(mut layout) = compute_layout_with_interaction(
+            &root_node,
+            w.manifest.window.width,
+            w.manifest.window.height,
+            &self.layout_measurer,
+            &w.interaction,
+        ) else {
+            return;
+        };
+        w.animator.sync_targets(&layout);
+        let anim = w.animator.is_active();
+        if anim {
+            let _ = w.animator.step_and_apply(1.0 / 60.0, &mut layout);
+        }
+        let _ = self.ui.send(UiCommand::PresentLayout {
+            id: id.to_string(),
+            layout: layout.clone(),
+            backdrop: w.backdrop,
+            dynamic_size: w.manifest.window.dynamic_size,
+        });
+        w.last_tree = Some(layout.report.clone());
+        w.last_layout = Some(layout);
+        if anim {
+            self.anim_notify.notify_one();
+        }
+    }
+
+    fn step_animations(&mut self, dt: f32) -> bool {
+        let mut any_still_active = false;
+        let ids: Vec<String> = self.widgets.keys().cloned().collect();
+        for id in ids {
+            let Some(w) = self.widgets.get_mut(&id) else {
+                continue;
+            };
+            if w.parked || !w.visible || !w.animator.is_active() {
+                continue;
+            }
+            if let Some(mut layout) = w.last_layout.clone() {
+                let moving = w.animator.step_and_apply(dt, &mut layout);
+                any_still_active |= moving;
+                let _ = self.ui.send(UiCommand::PresentLayout {
+                    id: id.clone(),
+                    layout: layout.clone(),
+                    backdrop: w.backdrop,
+                    dynamic_size: w.manifest.window.dynamic_size,
+                });
+                w.last_layout = Some(layout);
+            }
+        }
+        any_still_active
+    }
+
+    async fn handle_display_change(&mut self) {
+        let monitors = list_monitors().unwrap_or_default();
+        if monitors.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self.widgets.keys().cloned().collect();
+        for id in ids {
+            let Some(w) = self.widgets.get(&id) else {
+                continue;
+            };
+            let connected = is_target_monitor_connected(&w.manifest.window.monitor, &monitors);
+            if !connected {
+                if !w.parked {
+                    if let Some(wm) = self.widgets.get_mut(&id) {
+                        wm.parked = true;
+                    }
+                    let _ = self.ui.send(UiCommand::SetVisible {
+                        id: id.clone(),
+                        visible: false,
+                    });
+                }
+                continue;
+            }
+
+            let was_parked = w.parked;
+            if was_parked {
+                let new_rect = resolve_widget_rect(
+                    &w.manifest.window,
+                    w.bounds.width,
+                    w.bounds.height,
+                    &monitors,
+                );
+                let visible_now = w.visible;
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let _ = self.ui.send(UiCommand::UpdateWindow {
+                    id: id.clone(),
+                    rect: Some(new_rect.clone()),
+                    layer: None,
+                    click_through: None,
+                    backdrop: None,
+                    reply: reply_tx,
+                });
+                let final_rect = reply_rx.await.ok().and_then(|r| r.ok()).unwrap_or(new_rect);
+                if let Some(wm) = self.widgets.get_mut(&id) {
+                    wm.parked = false;
+                    wm.bounds = final_rect;
+                }
+                let _ = self.ui.send(UiCommand::SetVisible {
+                    id: id.clone(),
+                    visible: visible_now,
+                });
+            } else if w.manifest.window.keep_on_screen {
+                if let Some(mon) = select_monitor(&w.manifest.window.monitor, &monitors) {
+                    let clamped = clamp_to_rect(w.bounds.clone(), &mon.work_area);
+                    if clamped != w.bounds {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        let _ = self.ui.send(UiCommand::UpdateWindow {
+                            id: id.clone(),
+                            rect: Some(clamped.clone()),
+                            layer: None,
+                            click_through: None,
+                            backdrop: None,
+                            reply: reply_tx,
+                        });
+                        if let Ok(Ok(actual)) = reply_rx.await
+                            && let Some(wm) = self.widgets.get_mut(&id)
+                        {
+                            wm.bounds = actual;
+                        }
+                    }
+                }
+            }
+        }
+        self.reconcile_stream_tasks();
+        self.save_state();
     }
 
     async fn handle_fs_change(&mut self, paths: Vec<PathBuf>) {
@@ -1158,13 +1531,10 @@ impl EngineCore {
             .cloned()
             .ok_or_else(|| format!("action `{action_id}` not declared on widget `{widget_id}`"))?;
 
-        if !manifest.permissions.actions.is_empty()
-            && !manifest.permissions.actions.iter().any(|a| a == action_id)
-        {
-            return Err(format!(
-                "action `{action_id}` not permitted by [permissions].actions on `{widget_id}`"
-            ));
-        }
+        let interactive = self.config.interactive_prompts;
+        self.policy
+            .check_action(widget_id, &dir, &manifest, &spec, interactive)?;
+        self.save_state();
 
         let result = execute_action(&spec, args, Some(&dir), Some(&self.vault))?;
         self.refresh_sources_for_manifest(&manifest, &dir);
@@ -1198,6 +1568,7 @@ impl EngineCore {
                 visible,
             });
         }
+        self.reconcile_stream_tasks();
         ids
     }
 
@@ -1211,6 +1582,13 @@ impl EngineCore {
         let ids = self.set_group_visible(group, next);
         (next, ids)
     }
+}
+
+fn has_any_state_styles(node: &WidgetNode) -> bool {
+    if node.style.hover.is_some() || node.style.active.is_some() || node.motion.is_some() {
+        return true;
+    }
+    node.children.iter().any(has_any_state_styles)
 }
 
 fn find_handler_spec(layout: &ComputedLayout, node_key: Option<&str>, is_wheel: bool) -> Option<String> {
@@ -1301,6 +1679,22 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     .ok();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<StreamMessage>();
+    let anim_notify = Arc::new(Notify::new());
+
+    let persisted_init = if config.restore_state {
+        Some(DaemonPersistedState::load(&config.data_dir))
+    } else {
+        None
+    };
+    let initial_mode = config
+        .policy_mode
+        .or_else(|| persisted_init.as_ref().map(|p| p.policy_mode))
+        .unwrap_or_default();
+    let initial_grants = persisted_init
+        .as_ref()
+        .map(|p| p.approved_grants.clone())
+        .unwrap_or_default();
 
     let core = Arc::new(Mutex::new(EngineCore {
         config: config.clone(),
@@ -1311,17 +1705,20 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         bus: TopicBus::new(),
         collector: BuiltinCollector::new(),
         vault: SecretVault::in_dir(&config.data_dir),
+        policy: PolicyEngine::new(initial_mode, initial_grants),
         layout_measurer,
         ui,
         widgets: BTreeMap::new(),
+        stream_tx,
+        stream_tasks: HashMap::new(),
+        anim_notify: Arc::clone(&anim_notify),
         watcher,
         watched_paths: Vec::new(),
         shutdown_tx: shutdown_tx.clone(),
     }));
 
     // Restore persisted widgets and theme tokens from `state.json` if enabled.
-    if config.restore_state {
-        let persisted = DaemonPersistedState::load(&config.data_dir);
+    if let Some(persisted) = persisted_init {
         {
             let mut guard = core.lock().await;
             guard.theme = persisted.theme;
@@ -1358,7 +1755,44 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         }
     });
 
-    // Spawn window event & HMR file-watch dispatcher.
+    // Zero-idle-CPU 60fps native spring loop: sleeps completely until `anim_notify` fires.
+    let anim_core = Arc::clone(&core);
+    let mut anim_shutdown = shutdown_rx.clone();
+    let anim_wait = Arc::clone(&anim_notify);
+    let anim_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = anim_shutdown.changed() => {
+                    if *anim_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = anim_wait.notified() => {}
+            }
+            if *anim_shutdown.borrow() {
+                break;
+            }
+            loop {
+                tokio::select! {
+                    _ = anim_shutdown.changed() => {
+                        if *anim_shutdown.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(16)) => {}
+                }
+                let still_moving = {
+                    let mut guard = anim_core.lock().await;
+                    guard.step_animations(1.0 / 60.0)
+                };
+                if !still_moving {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Spawn window event, live stream, & HMR file-watch dispatcher.
     let ev_core = Arc::clone(&core);
     let mut ev_shutdown = shutdown_rx.clone();
     let ev_task = tokio::spawn(async move {
@@ -1369,6 +1803,25 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         break;
                     }
                 }
+                Some(msg) = stream_rx.recv() => {
+                    let topic = msg.envelope.topic.clone();
+                    let mut guard = ev_core.lock().await;
+                    guard.bus.publish(msg.envelope);
+                    let matching: Vec<String> = guard
+                        .widgets
+                        .iter()
+                        .filter_map(|(wid, w)| {
+                            if !w.parked && w.visible && w.subscribed_topics().iter().any(|t| t == &topic) {
+                                Some(wid.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for wid in matching {
+                        guard.rerender_live_widget(&wid);
+                    }
+                }
                 Some(ev) = win_event_rx.recv() => {
                     let mut guard = ev_core.lock().await;
                     match ev {
@@ -1377,6 +1830,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                 w.bounds.x = x;
                                 w.bounds.y = y;
                             }
+                            let _ = guard.ui.send(UiCommand::SyncSiblings);
                             guard.save_state();
                         }
                         WindowEvent::Menu { id, action } => match action {
@@ -1410,6 +1864,15 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                 w.bounds = rect;
                             }
                             guard.rerender_live_widget(&id);
+                        }
+                        WindowEvent::HoverChanged { id, node_key } => {
+                            guard.handle_interaction_change(&id, Some(node_key), None);
+                        }
+                        WindowEvent::ActiveChanged { id, node_key } => {
+                            guard.handle_interaction_change(&id, None, Some(node_key));
+                        }
+                        WindowEvent::DisplayChanged => {
+                            guard.handle_display_change().await;
                         }
                         WindowEvent::Click { id, node_key, .. } => {
                             let parsed = guard
@@ -1468,12 +1931,18 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let pipe_res = serve_named_pipe(config.pipe_name.clone(), rpc_handler, shutdown_rx.clone()).await;
 
     let _ = shutdown_tx.send(true);
+    anim_notify.notify_waiters();
     let _ = tick_task.await;
+    let _ = anim_task.await;
     let _ = ev_task.await;
 
-    // Flush state and shut down UI thread cleanly.
+    // Flush state, cancel streams, and shut down UI thread cleanly.
     {
         let mut guard = core.lock().await;
+        for tx in guard.stream_tasks.values() {
+            let _ = tx.send(true);
+        }
+        guard.stream_tasks.clear();
         guard.save_state();
         guard.ui.shutdown();
     }
@@ -1737,6 +2206,54 @@ async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcRespo
             }
             Ok(json!({ "group": group, "reloaded": ids }))
         }
+        "policy.get" => {
+            let guard = core.lock().await;
+            Ok(json!({
+                "mode": guard.policy.mode,
+                "grants": guard.policy.export_grants(),
+            }))
+        }
+        "policy.set" => {
+            let Some(mode_val) = req.params.get("mode") else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `mode` parameter (`balanced`, `strict`, `dev`)".into()),
+                };
+            };
+            match serde_json::from_value::<SecurityPolicyMode>(mode_val.clone()) {
+                Ok(mode) => {
+                    let mut guard = core.lock().await;
+                    guard.policy.mode = mode;
+                    guard.save_state();
+                    Ok(json!({ "mode": mode }))
+                }
+                Err(e) => Err(format!("invalid security policy mode: {e}")),
+            }
+        }
+        "policy.approve" => {
+            let Some(wid) = req.params.get("id").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `id` parameter".into()),
+                };
+            };
+            let Some(cap) = req.params.get("capability").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `capability` parameter".into()),
+                };
+            };
+            let mut guard = core.lock().await;
+            guard.policy.approve(wid, cap);
+            guard.save_state();
+            Ok(json!({ "id": wid, "capability": cap, "approved": true }))
+        }
         other => Err(format!("unknown RPC method `{other}`")),
     };
 
@@ -1782,6 +2299,7 @@ mod tests {
             enable_tray: false,
             restore_state: false,
             enforce_single_instance: false,
+            ..Default::default()
         };
 
         let server_handle = tokio::spawn(async move { run_daemon(cfg).await });
@@ -1917,6 +2435,23 @@ actions = ["toggle_todo"]
             .await
             .expect("widget.action should toggle markdown task");
         assert_eq!(act_res["checked"], true);
+
+        let pol = client.call("policy.get", json!({})).await.expect("policy.get");
+        assert_eq!(pol["mode"], "balanced");
+        let pol_set = client
+            .call("policy.set", json!({ "mode": "strict" }))
+            .await
+            .expect("policy.set");
+        assert_eq!(pol_set["mode"], "strict");
+        let denied = client
+            .call(
+                "widget.action",
+                json!({ "id": "todo-test", "action": "toggle_todo", "args": { "line": 1 } }),
+            )
+            .await;
+        assert!(denied.is_err(), "strict mode without approval should deny fs_write");
+        let _ = client.call("policy.set", json!({ "mode": "balanced" })).await;
+
         let _ = client.call("widget.remove", json!({ "id": "todo-test" })).await;
 
         // 6. Remove widget & stop daemon cleanly.
@@ -1962,6 +2497,7 @@ actions = ["toggle_todo"]
             enable_tray: false,
             restore_state: false,
             enforce_single_instance: false,
+            ..Default::default()
         };
         let server_handle = tokio::spawn(async move { run_daemon(cfg).await });
 

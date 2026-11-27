@@ -14,7 +14,8 @@ use crate::fs_source::resolve_source_path;
 use crate::http_source::fetch_http_source_with_vault;
 use crate::vault::SecretVault;
 use crate::win_sensors::{
-    adjust_master_volume_delta, control_media, set_master_volume_scalar, toggle_master_mute,
+    adjust_master_volume_delta, control_media, set_display_brightness, set_master_volume_scalar,
+    toggle_master_mute,
 };
 
 /// Executes a declared widget `[[actions]]` entry safely.
@@ -102,6 +103,15 @@ fn execute_builtin_op(op: &str, args: &Value) -> Result<Value, String> {
             adjust_master_volume_delta(delta)
         }
         "audio.toggle_mute" => toggle_master_mute(),
+        "display.set_brightness" => {
+            let pct = args
+                .get("percent")
+                .or_else(|| args.get("value"))
+                .and_then(|v| v.as_u64())
+                .ok_or("display.set_brightness requires integer `percent` (0..100)")?
+                as u32;
+            set_display_brightness(pct)
+        }
         "media.play_pause" | "media.next" | "media.prev" => control_media(op),
         other => Err(format!("unsupported builtin action `{other}`")),
     }

@@ -3,14 +3,16 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use lightitup_protocol::{LayoutTreeReport, Rect, RuntimeKind, WidgetManifest};
+use lightitup_protocol::{LayoutTreeReport, NodeKind, Rect, RuntimeKind, ScalarOrPx, StyleProps, WidgetManifest, WidgetNode};
 use lightitup_render::{D2dHeadlessRenderer, compute_layout};
 use lightitup_runtime::{
-    JsRenderConfig, render_declarative_widget, render_js_widget, render_process_widget,
+    JsRenderConfig, build_webview_bridge_html, detect_webview2_runtime,
+    render_declarative_widget, render_js_widget, render_process_widget,
 };
 use lightitup_sources::{
     BuiltinCollector, TopicBus, encode_b64, evaluate_source_spec, is_builtin_topic,
 };
+use lightitup_win::{get_desktop_wallpaper_path, list_monitors, resolve_widget_rect, select_monitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,6 +37,10 @@ pub struct DraftPreviewRequest {
     pub out_path: Option<String>,
     #[serde(default)]
     pub include_png_base64: bool,
+    #[serde(default)]
+    pub composite_wallpaper: bool,
+    #[serde(default)]
+    pub rect: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,55 +64,65 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
     let mut bus = TopicBus::new();
     let mut collector = BuiltinCollector::new();
 
-    let (widget_id, runtime_kind, base_dir, entry_name, source_code, viewport_w, viewport_h) =
-        if let Some(dir_str) = &req.dir {
-            let dir = Path::new(dir_str);
-            let manifest_str = fs::read_to_string(dir.join("widget.toml"))
-                .map_err(|e| format!("failed to read `{}/widget.toml`: {e}", dir.display()))?;
-            let manifest =
-                WidgetManifest::from_toml_str(&manifest_str).map_err(|e| e.to_string())?;
-            let code = if let Some(inline) = &req.code {
-                inline.clone()
-            } else {
-                fs::read_to_string(dir.join(&manifest.entry))
-                    .map_err(|e| format!("failed to read `{}`: {e}", manifest.entry))?
-            };
-            for src in &manifest.sources {
-                bus.publish(evaluate_source_spec(src, &mut collector, Some(dir)));
-            }
-            for perm in &manifest.permissions.sources {
-                if bus.get_data(perm).is_none() && is_builtin_topic(perm) {
-                    bus.publish(collector.read(perm));
-                }
-            }
-            (
-                manifest.id,
-                manifest.runtime,
-                Some(dir.to_path_buf()),
-                manifest.entry,
-                code,
-                req.width.unwrap_or(manifest.window.width),
-                req.height.unwrap_or(manifest.window.height),
-            )
-        } else if let Some(code) = &req.code {
-            // Pre-populate core builtin sensors for zero-manifest inline drafts.
-            for topic in ["system.time", "system.cpu", "system.memory"] {
-                if !req.mocks.contains_key(topic) {
-                    bus.publish(collector.read(topic));
-                }
-            }
-            (
-                "draft-widget".to_string(),
-                RuntimeKind::Js,
-                None,
-                "draft.tsx".to_string(),
-                code.clone(),
-                req.width.unwrap_or(360.0),
-                req.height.unwrap_or(180.0),
-            )
+    let (
+        widget_id,
+        runtime_kind,
+        base_dir,
+        entry_name,
+        source_code,
+        viewport_w,
+        viewport_h,
+        window_cfg,
+    ) = if let Some(dir_str) = &req.dir {
+        let dir = Path::new(dir_str);
+        let manifest_str = fs::read_to_string(dir.join("widget.toml"))
+            .map_err(|e| format!("failed to read `{}/widget.toml`: {e}", dir.display()))?;
+        let manifest =
+            WidgetManifest::from_toml_str(&manifest_str).map_err(|e| e.to_string())?;
+        let code = if let Some(inline) = &req.code {
+            inline.clone()
         } else {
-            return Err("provide either `dir` or `code` for widget preview".into());
+            fs::read_to_string(dir.join(&manifest.entry))
+                .map_err(|e| format!("failed to read `{}`: {e}", manifest.entry))?
         };
+        for src in &manifest.sources {
+            bus.publish(evaluate_source_spec(src, &mut collector, Some(dir)));
+        }
+        for perm in &manifest.permissions.sources {
+            if bus.get_data(perm).is_none() && is_builtin_topic(perm) {
+                bus.publish(collector.read(perm));
+            }
+        }
+        (
+            manifest.id,
+            manifest.runtime,
+            Some(dir.to_path_buf()),
+            manifest.entry,
+            code,
+            req.width.unwrap_or(manifest.window.width),
+            req.height.unwrap_or(manifest.window.height),
+            manifest.window,
+        )
+    } else if let Some(code) = &req.code {
+        // Pre-populate core builtin sensors for zero-manifest inline drafts.
+        for topic in ["system.time", "system.cpu", "system.memory"] {
+            if !req.mocks.contains_key(topic) {
+                bus.publish(collector.read(topic));
+            }
+        }
+        (
+            "draft-widget".to_string(),
+            RuntimeKind::Js,
+            None,
+            "draft.tsx".to_string(),
+            code.clone(),
+            req.width.unwrap_or(360.0),
+            req.height.unwrap_or(180.0),
+            Default::default(),
+        )
+    } else {
+        return Err("provide either `dir` or `code` for widget preview".into());
+    };
 
     for (topic, val) in &req.mocks {
         bus.set_mock(topic.clone(), val.clone());
@@ -174,7 +190,38 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
             (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
         }
         RuntimeKind::Webview => {
-            return Err("runtime = \"webview\" cannot be headlessly previewed via Direct2D".into());
+            let probe = detect_webview2_runtime();
+            let _bridged = build_webview_bridge_html(&source_code, &data_map, &theme_val);
+            let tree = WidgetNode {
+                kind: NodeKind::Box,
+                class_name: Some("p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2".into()),
+                style: StyleProps {
+                    width: Some(ScalarOrPx::Px(viewport_w)),
+                    height: Some(ScalarOrPx::Px(viewport_h)),
+                    ..Default::default()
+                },
+                children: vec![WidgetNode {
+                    kind: NodeKind::Text,
+                    style: StyleProps {
+                        font_size: Some(13.0),
+                        color: Some("#ffffff".into()),
+                        ..Default::default()
+                    },
+                    text: Some(format!(
+                        "WebView2 ({}) loader={}",
+                        probe.runtime_version.as_deref().unwrap_or("unavailable"),
+                        probe.loader_dll_found
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            (
+                tree,
+                eval_start.elapsed().as_secs_f64() * 1000.0,
+                0,
+                Vec::new(),
+            )
         }
     };
 
@@ -184,9 +231,30 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
         .map_err(|e| e.to_string())?;
     let width = layout.width.ceil().max(1.0) as u32;
     let height = layout.height.ceil().max(1.0) as u32;
-    let png_bytes = renderer
-        .render_to_png(&layout)
-        .map_err(|e| e.to_string())?;
+    let png_bytes = if req.composite_wallpaper
+        && let Some(wp_path) = get_desktop_wallpaper_path()
+    {
+        let monitors = list_monitors().unwrap_or_default();
+        let target_rect = req
+            .rect
+            .clone()
+            .unwrap_or_else(|| resolve_widget_rect(&window_cfg, width as i32, height as i32, &monitors));
+        let mon_bounds = select_monitor(&window_cfg.monitor, &monitors)
+            .map(|m| m.bounds.clone())
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            });
+        renderer
+            .render_to_png_over_wallpaper(&layout, &wp_path, &target_rect, &mon_bounds, true)
+            .unwrap_or_else(|_| renderer.render_to_png(&layout).unwrap_or_default())
+    } else {
+        renderer
+            .render_to_png(&layout)
+            .map_err(|e| e.to_string())?
+    };
     let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
     let saved_path = if let Some(out_str) = &req.out_path {

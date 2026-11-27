@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 use std::mem::ManuallyDrop;
 
 use lightitup_protocol::{
-    CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, StyleProps, decode_b64,
+    CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, Rect, StyleProps, TransformSpec, decode_b64,
 };
 use png::{BitDepth, ColorType, Encoder};
 use windows::Win32::Foundation::{GENERIC_READ, HMODULE, RPC_E_CHANGED_MODE};
@@ -49,7 +49,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows_core::{Interface, PCWSTR};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::RenderError;
 use crate::color::{PaintFill, Rgba, parse_box_shadow, parse_paint};
@@ -163,6 +163,11 @@ impl D2dHeadlessRenderer {
         MultithreadGuard(&self.multithread)
     }
 
+    /// Checks the underlying D3D11/DXGI device status for `DXGI_ERROR_DEVICE_REMOVED`/`RESET`.
+    pub fn check_device_status(&self) -> Result<(), RenderError> {
+        unsafe { self._d3d_device.GetDeviceRemovedReason().map_err(RenderError::Windows) }
+    }
+
     /// Allocates a GPU-resident premultiplied BGRA `ID2D1Bitmap1` target on the shared `ID2D1Device`.
     pub(crate) fn create_gpu_bitmap(
         &self,
@@ -231,6 +236,116 @@ impl D2dHeadlessRenderer {
     pub fn render_to_png(&self, layout: &ComputedLayout) -> Result<Vec<u8>, RenderError> {
         let _guard = self.lock_multithread();
         let (target, width, height) = self.render_to_gpu_bitmap(layout)?;
+        self.encode_target_bitmap_to_png(&target, width, height)
+    }
+
+    /// Renders `layout` composited on top of the cropped real Windows desktop wallpaper slice
+    /// corresponding to `widget_rect` within `monitor_bounds`.
+    pub fn render_to_png_over_wallpaper(
+        &self,
+        layout: &ComputedLayout,
+        wallpaper_path: &str,
+        widget_rect: &Rect,
+        monitor_bounds: &Rect,
+        dim_backdrop: bool,
+    ) -> Result<Vec<u8>, RenderError> {
+        let _guard = self.lock_multithread();
+        let width = layout.width.ceil().max(1.0) as u32;
+        let height = layout.height.ceil().max(1.0) as u32;
+        let target = self.create_gpu_bitmap(width, height)?;
+
+        let loaded_wp = self
+            .wic_factory
+            .as_ref()
+            .and_then(|wic| self.load_wic_bitmap(wic, wallpaper_path).ok());
+
+        unsafe {
+            self.d2d_ctx.SetTarget(&target);
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.08,
+                g: 0.08,
+                b: 0.1,
+                a: 1.0,
+            }));
+
+            if let Some(wp_bmp) = loaded_wp {
+                let wp_sz = wp_bmp.GetSize();
+                let mon_w = monitor_bounds.width.max(1) as f32;
+                let mon_h = monitor_bounds.height.max(1) as f32;
+                let wp_w = wp_sz.width.max(1.0);
+                let wp_h = wp_sz.height.max(1.0);
+                // Match Windows "Fill" wallpaper aspect-cover crop math.
+                let cover_scale = (mon_w / wp_w).max(mon_h / wp_h);
+                let crop_w = mon_w / cover_scale;
+                let crop_h = mon_h / cover_scale;
+                let crop_x0 = (wp_w - crop_w) * 0.5;
+                let crop_y0 = (wp_h - crop_h) * 0.5;
+
+                let rel_x = (widget_rect.x - monitor_bounds.x) as f32;
+                let rel_y = (widget_rect.y - monitor_bounds.y) as f32;
+                let src_rect = D2D_RECT_F {
+                    left: (crop_x0 + rel_x / cover_scale).clamp(0.0, wp_w - 1.0),
+                    top: (crop_y0 + rel_y / cover_scale).clamp(0.0, wp_h - 1.0),
+                    right: (crop_x0 + (rel_x + width as f32) / cover_scale).clamp(1.0, wp_w),
+                    bottom: (crop_y0 + (rel_y + height as f32) / cover_scale).clamp(1.0, wp_h),
+                };
+                let dst_rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: width as f32,
+                    bottom: height as f32,
+                };
+                self.d2d_ctx.DrawBitmap(
+                    &wp_bmp,
+                    Some(&dst_rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&src_rect),
+                    None,
+                );
+            }
+
+            if dim_backdrop {
+                if let Ok(veil) = self.d2d_ctx.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.05,
+                        g: 0.06,
+                        b: 0.08,
+                        a: 0.25,
+                    },
+                    None,
+                ) {
+                    self.d2d_ctx.FillRectangle(
+                        &D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: width as f32,
+                            bottom: height as f32,
+                        },
+                        &veil,
+                    );
+                }
+            }
+        }
+
+        let paint_res = self.paint_node(layout, layout.root_idx, 1.0);
+        let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) };
+        unsafe {
+            self.d2d_ctx.SetTarget(None);
+        }
+        paint_res?;
+        end_res?;
+
+        self.encode_target_bitmap_to_png(&target, width, height)
+    }
+
+    fn encode_target_bitmap_to_png(
+        &self,
+        target: &ID2D1Bitmap1,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, RenderError> {
 
         let pixel_format = D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -250,7 +365,7 @@ impl D2dHeadlessRenderer {
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         // SAFETY: `target` is detached from render context; `staging` is CPU_READ.
         unsafe {
-            staging.CopyFromBitmap(None, &target, None)?;
+            staging.CopyFromBitmap(None, target, None)?;
             let mapped = staging.Map(D2D1_MAP_OPTIONS_READ)?;
             let src_ptr = mapped.bits;
             let pitch = mapped.pitch as usize;
@@ -328,7 +443,20 @@ impl D2dHeadlessRenderer {
             .min(n.height * 0.5)
             .max(0.0);
 
-        match n.node.kind {
+        let prev_transform = if let Some(tf) = &n.style.transform {
+            let mut prev = Matrix3x2::identity();
+            unsafe {
+                self.d2d_ctx.GetTransform(&mut prev);
+                let next = compose_node_transform(tf, n.x + n.width * 0.5, n.y + n.height * 0.5, &prev);
+                self.d2d_ctx.SetTransform(&next);
+            }
+            Some(prev)
+        } else {
+            None
+        };
+
+        let draw_res = (|| -> Result<(), RenderError> {
+            match n.node.kind {
             NodeKind::Box | NodeKind::Slider | NodeKind::TextInput => {
                 if let Some(shadow_str) = &n.style.box_shadow
                     && let Some(shadow) = parse_box_shadow(shadow_str)
@@ -519,7 +647,15 @@ impl D2dHeadlessRenderer {
                 }
             }
         }
+            Ok(())
+        })();
 
+        if let Some(prev) = prev_transform {
+            unsafe {
+                self.d2d_ctx.SetTransform(&prev);
+            }
+        }
+        draw_res?;
         Ok(())
     }
 
@@ -1320,6 +1456,60 @@ fn create_d3d11_device() -> Result<(ID3D11Device, String), RenderError> {
     Err(RenderError::Windows(last_err.unwrap()))
 }
 
+fn compose_node_transform(
+    tf: &TransformSpec,
+    cx: f32,
+    cy: f32,
+    parent: &Matrix3x2,
+) -> Matrix3x2 {
+    let scale = tf.scale.unwrap_or(1.0);
+    let angle = tf.rotate_deg.unwrap_or(0.0).to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let tx = tf.translate_x.unwrap_or(0.0);
+    let ty = tf.translate_y.unwrap_or(0.0);
+
+    // T(-center) * Scale * Rotate * T(+center + offset), then concatenate with `parent`.
+    let m11 = scale * cos;
+    let m12 = scale * sin;
+    let m21 = -scale * sin;
+    let m22 = scale * cos;
+    let m31 = cx + tx - (cx * m11 + cy * m21);
+    let m32 = cy + ty - (cx * m12 + cy * m22);
+
+    let local = Matrix3x2 {
+        M11: m11,
+        M12: m12,
+        M21: m21,
+        M22: m22,
+        M31: m31,
+        M32: m32,
+    };
+    Matrix3x2 {
+        M11: local.M11 * parent.M11 + local.M12 * parent.M21,
+        M12: local.M11 * parent.M12 + local.M12 * parent.M22,
+        M21: local.M21 * parent.M11 + local.M22 * parent.M21,
+        M22: local.M21 * parent.M12 + local.M22 * parent.M22,
+        M31: local.M31 * parent.M11 + local.M32 * parent.M21 + parent.M31,
+        M32: local.M31 * parent.M12 + local.M32 * parent.M22 + parent.M32,
+    }
+}
+
+/// Returns `true` when `err` indicates a lost/reset DXGI or Direct2D device (`DEVICE_REMOVED`/`RESET`).
+pub fn is_device_lost_error(err: &RenderError) -> bool {
+    const DXGI_ERROR_DEVICE_REMOVED_HR: i32 = 0x887A0005u32 as i32;
+    const DXGI_ERROR_DEVICE_RESET_HR: i32 = 0x887A0007u32 as i32;
+    const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899000Cu32 as i32;
+    match err {
+        RenderError::Windows(we) => {
+            let code = we.code().0;
+            code == DXGI_ERROR_DEVICE_REMOVED_HR
+                || code == DXGI_ERROR_DEVICE_RESET_HR
+                || code == D2DERR_RECREATE_TARGET_HR
+        }
+        _ => false,
+    }
+}
+
 fn map_font_weight(spec: Option<&FontWeightSpec>) -> DWRITE_FONT_WEIGHT {
     match spec {
         Some(FontWeightSpec::Numeric(n)) => DWRITE_FONT_WEIGHT(*n as i32),
@@ -1519,5 +1709,64 @@ mod tests {
         reader.next_frame(&mut buf).unwrap();
         let lit = buf.chunks_exact(4).filter(|p| p[3] > 200).count();
         assert!(lit > 1000, "expected SVG + Image pixels, got {lit}");
+    }
+
+    #[test]
+    fn renders_layout_over_cropped_wallpaper_png() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer");
+        let dir = std::env::temp_dir().join("lightitup-wallpaper-crop-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wp_path = dir.join("wall.png");
+
+        let mut wp_png = Vec::new();
+        {
+            let mut enc = Encoder::new(&mut wp_png, 32, 32);
+            enc.set_color(ColorType::Rgba);
+            enc.set_depth(BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let px: Vec<u8> = [34u8, 120, 210, 255].repeat(32 * 32);
+            w.write_image_data(&px).unwrap();
+        }
+        std::fs::write(&wp_path, &wp_png).unwrap();
+
+        let root = WidgetNode {
+            kind: NodeKind::Box,
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(100.0)),
+                height: Some(ScalarOrPx::Px(50.0)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let layout = crate::compute_layout(&root, 100.0, 50.0, &renderer).unwrap();
+        let png_bytes = renderer
+            .render_to_png_over_wallpaper(
+                &layout,
+                &wp_path.to_string_lossy(),
+                &Rect {
+                    x: 10,
+                    y: 10,
+                    width: 100,
+                    height: 50,
+                },
+                &Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                false,
+            )
+            .expect("wallpaper crop render");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let dec = png::Decoder::new(Cursor::new(&png_bytes));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert!(buf[2] > 180, "expected blue wallpaper channel sampled cleanly");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

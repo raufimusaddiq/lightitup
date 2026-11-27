@@ -5,6 +5,7 @@
 pub mod bundle;
 pub mod engine;
 pub mod ipc;
+pub mod policy;
 pub mod state;
 pub mod ui_thread;
 
@@ -14,6 +15,7 @@ pub use bundle::{
 };
 pub use engine::{DaemonConfig, run_daemon};
 pub use ipc::PipeClient;
+pub use policy::SecurityPolicyMode;
 pub use state::{
     DEFAULT_PIPE_NAME, DaemonPersistedState, MAX_REVISIONS_PER_WIDGET, PersistedWidget,
     WidgetRevision, default_data_dir,

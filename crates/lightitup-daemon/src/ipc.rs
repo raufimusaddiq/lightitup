@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,9 +6,18 @@ use std::time::Duration;
 use lightitup_protocol::{RpcRequest, RpcResponse};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 use tokio::sync::watch;
-use windows::Win32::Foundation::ERROR_PIPE_BUSY;
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::DaemonError;
 
@@ -79,6 +89,107 @@ impl PipeClient {
     }
 }
 
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LocalFreeGuard(*mut c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Buffer allocated by Win32 (`ConvertSidToStringSidW` / `ConvertStringSecurityDescriptorToSecurityDescriptorW`).
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0)));
+            }
+        }
+    }
+}
+
+fn current_user_sid_string() -> Option<String> {
+    // SAFETY: Standard read-only token user SID lookup with RAII guards.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let _token_guard = HandleGuard(token);
+
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .ok()?;
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut str_sid = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut str_sid).ok()?;
+        let _sid_guard = LocalFreeGuard(str_sid.0.cast());
+        str_sid.to_string().ok()
+    }
+}
+
+fn build_pipe_security_descriptor() -> Option<LocalFreeGuard> {
+    let sddl = match current_user_sid_string() {
+        Some(sid) => format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"),
+        None => "D:P(A;;GA;;;OW)(A;;GA;;;SY)".to_string(),
+    };
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: SDDL conversion yields a self-contained security descriptor freed via `LocalFreeGuard`.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok()
+            && !sd.0.is_null()
+        {
+            Some(LocalFreeGuard(sd.0))
+        } else {
+            None
+        }
+    }
+}
+
+fn create_hardened_pipe_server(
+    pipe_name: &str,
+    first: bool,
+) -> Result<NamedPipeServer, std::io::Error> {
+    let mut opts = ServerOptions::new();
+    opts.reject_remote_clients(true);
+    if first {
+        opts.first_pipe_instance(true);
+    }
+    if let Some(sd_guard) = build_pipe_security_descriptor() {
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_guard.0,
+            bInheritHandle: BOOL(0),
+        };
+        // SAFETY: `sa` points to a live protected current-user+SYSTEM `SECURITY_DESCRIPTOR`.
+        unsafe { opts.create_with_security_attributes_raw(pipe_name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast()) }
+    } else {
+        opts.create(pipe_name)
+    }
+}
+
 /// Runs the multi-client Named Pipe JSON-RPC accept loop until `shutdown_rx` signals `true`.
 pub async fn serve_named_pipe<F, Fut>(
     pipe_name: String,
@@ -89,9 +200,7 @@ where
     F: Fn(RpcRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = RpcResponse> + Send + 'static,
 {
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&pipe_name)
+    let mut server = create_hardened_pipe_server(&pipe_name, true)
         .map_err(|e| DaemonError::Ipc(format!("failed to create pipe `{pipe_name}`: {e}")))?;
 
     loop {
@@ -106,8 +215,7 @@ where
                 let connected = server;
 
                 // Immediately allocate the next pipe instance so concurrent clients never block.
-                server = ServerOptions::new()
-                    .create(&pipe_name)
+                server = create_hardened_pipe_server(&pipe_name, false)
                     .map_err(|e| DaemonError::Ipc(format!("failed to recreate pipe `{pipe_name}`: {e}")))?;
 
                 let handler_clone = Arc::clone(&handler);
@@ -142,4 +250,17 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_current_user_dacl_security_descriptor_cleanly() {
+        let sid = current_user_sid_string().expect("current user SID should resolve");
+        assert!(sid.starts_with("S-1-"));
+        let sd = build_pipe_security_descriptor().expect("hardened SDDL security descriptor");
+        assert!(!sd.0.is_null());
+    }
 }

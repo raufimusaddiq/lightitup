@@ -123,6 +123,27 @@ pub fn clamp_to_rect(mut rect: Rect, bounds: &Rect) -> Rect {
     rect
 }
 
+/// Returns `true` if `target` refers to an actively connected monitor in `monitors`.
+/// Used during `WM_DISPLAYCHANGE` hotplug handling to park widgets targeting disconnected
+/// secondary displays until those displays return.
+pub fn is_target_monitor_connected(target: &MonitorTarget, monitors: &[MonitorInfo]) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    match target {
+        MonitorTarget::Index(idx) => *idx < monitors.len(),
+        MonitorTarget::Name(name) => {
+            if name.eq_ignore_ascii_case("primary") || name.eq_ignore_ascii_case("all") {
+                true
+            } else {
+                monitors
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(name) || m.name.eq_ignore_ascii_case(name))
+            }
+        }
+    }
+}
+
 /// Magnetically snaps `rect` to monitor work-area edges and sibling widget edges within `threshold` px.
 pub fn snap_rect_to_edges(
     mut rect: Rect,
@@ -240,5 +261,20 @@ mod tests {
         let snapped = snap_rect_to_edges(candidate, &mon.work_area, &[sibling], 12);
         assert_eq!(snapped.x, 600);
         assert_eq!(snapped.y, 100);
+    }
+
+    #[test]
+    fn detects_monitor_disconnect_and_reconnect_for_hotplug_parking() {
+        let mon1 = sample_monitor();
+        let mut mon2 = sample_monitor();
+        mon2.index = 1;
+        mon2.is_primary = false;
+        mon2.id = r"\\.\DISPLAY2".into();
+        mon2.name = r"\\.\DISPLAY2".into();
+
+        let target_sec = MonitorTarget::Name(r"\\.\DISPLAY2".into());
+        assert!(is_target_monitor_connected(&target_sec, &[mon1.clone(), mon2.clone()]));
+        assert!(!is_target_monitor_connected(&target_sec, &[mon1.clone()]));
+        assert!(is_target_monitor_connected(&MonitorTarget::Name("primary".into()), &[mon1]));
     }
 }

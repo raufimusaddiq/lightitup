@@ -1,0 +1,202 @@
+//! Zero-idle-RAM lazy opt-in WebView2 runtime probe and HTML host bridge.
+//! Unless a widget explicitly declares `runtime = "webview"`, `WebView2Loader.dll` is never
+//! loaded into the daemon process (0 MB WebView2 RAM overhead).
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, FreeLibrary, HMODULE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_VALUE_TYPE, RegCloseKey,
+    RegOpenKeyExW, RegQueryValueExW,
+};
+use windows::core::{PCSTR, PCWSTR};
+
+const WEBVIEW2_CLIENT_GUID_SUBKEYS: &[&str] = &[
+    r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+    r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebView2ProbeReport {
+    pub available: bool,
+    pub runtime_version: Option<String>,
+    pub loader_dll_found: bool,
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Dynamically loaded `WebView2Loader.dll` guard (unloaded deterministically on drop).
+pub struct LazyWebView2Loader {
+    hmod: HMODULE,
+}
+
+impl LazyWebView2Loader {
+    pub fn load() -> Result<Self, String> {
+        let wide: Vec<u16> = "WebView2Loader.dll\0".encode_utf16().collect();
+        // SAFETY: Standard Win32 dynamic DLL probe freed on `Drop`.
+        let hmod = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+            .map_err(|e| format!("optional `WebView2Loader.dll` not present beside binary/PATH: {e}"))?;
+        let proc_name = b"CreateCoreWebView2EnvironmentWithOptions\0";
+        let sym = unsafe { GetProcAddress(hmod, PCSTR(proc_name.as_ptr())) };
+        if sym.is_none() {
+            unsafe {
+                let _ = FreeLibrary(hmod);
+            }
+            return Err("WebView2Loader.dll missing CreateCoreWebView2EnvironmentWithOptions".into());
+        }
+        Ok(Self { hmod })
+    }
+}
+
+impl Drop for LazyWebView2Loader {
+    fn drop(&mut self) {
+        if !self.hmod.0.is_null() {
+            // SAFETY: Valid module handle returned by `LoadLibraryW`.
+            unsafe {
+                let _ = FreeLibrary(self.hmod);
+            }
+        }
+    }
+}
+
+/// Probes Windows registry for Evergreen WebView2 Runtime + optional `WebView2Loader.dll`
+/// without allocating a browser process.
+pub fn detect_webview2_runtime() -> WebView2ProbeReport {
+    let runtime_version = query_webview2_version(HKEY_LOCAL_MACHINE)
+        .or_else(|| query_webview2_version(HKEY_CURRENT_USER));
+    let loader_dll_found = find_loader_dll().is_some();
+    WebView2ProbeReport {
+        available: runtime_version.is_some(),
+        runtime_version,
+        loader_dll_found,
+    }
+}
+
+fn find_loader_dll() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("WebView2Loader.dll");
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            let candidate = p.join("WebView2Loader.dll");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn query_webview2_version(root: HKEY) -> Option<String> {
+    let pv_w: Vec<u16> = "pv\0".encode_utf16().collect();
+    for subkey in WEBVIEW2_CLIENT_GUID_SUBKEYS {
+        let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        // SAFETY: Read-only EdgeUpdate client version query with RAII handle cleanup.
+        unsafe {
+            let err = RegOpenKeyExW(
+                root,
+                PCWSTR(sub_w.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            );
+            if err == ERROR_FILE_NOT_FOUND || err.is_err() {
+                continue;
+            }
+            let _guard = RegKeyGuard(hkey);
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut size = 0u32;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(pv_w.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut size),
+            )
+            .is_err()
+                || size == 0
+            {
+                continue;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(pv_w.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+            .is_ok()
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let ver = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                if !ver.is_empty() && ver != "0.0.0.0" {
+                    return Some(ver);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Injects the `window.lightitup` data/theme/action bridge into an HTML widget document.
+pub fn build_webview_bridge_html<T: serde::Serialize>(
+    entry_html: &str,
+    data_map: &T,
+    theme: &Value,
+) -> String {
+    let data_json = serde_json::to_string(data_map).unwrap_or_else(|_| "{}".into());
+    let theme_json = serde_json::to_string(theme).unwrap_or_else(|_| "{}".into());
+    let shim = format!(
+        r#"<script>window.lightitup={{data:{data_json},theme:{theme_json},invokeAction:(id,args)=>window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage(JSON.stringify({{type:"action",id,args:args||{{}}}}))}};</script>"#
+    );
+    if let Some(pos) = entry_html.find("<head>") {
+        let idx = pos + "<head>".len();
+        format!("{}{shim}{}", &entry_html[..idx], &entry_html[idx..])
+    } else if let Some(pos) = entry_html.find("<body>") {
+        format!("{}{shim}{}", &entry_html[..pos], &entry_html[pos..])
+    } else {
+        format!("{shim}{entry_html}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn probes_webview2_and_injects_html_bridge() {
+        let probe = detect_webview2_runtime();
+        // Should return a clean struct whether or not Evergreen WebView2 is installed on CI.
+        let _ = (probe.available, probe.runtime_version, probe.loader_dll_found);
+
+        let html = "<html><head><title>Test</title></head><body>Hi</body></html>";
+        let out = build_webview_bridge_html(html, &json!({"cpu": 42}), &json!({"accent": "#f97316"}));
+        assert!(out.contains("window.lightitup="));
+        assert!(out.contains("\"cpu\":42"));
+        assert!(out.contains("#f97316"));
+    }
+}

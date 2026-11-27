@@ -44,6 +44,13 @@ pub struct NodeHitRegion {
     pub interactive: bool,
 }
 
+/// Active pointer interaction keys for resolving `_hover` and `_active` style overlays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionState {
+    pub hovered_key: Option<String>,
+    pub active_key: Option<String>,
+}
+
 impl ComputedLayout {
     /// Returns the root card's uniform corner radius (if set), used to clip live backdrop blur.
     pub fn root_corner_radius(&self) -> f32 {
@@ -120,8 +127,25 @@ pub fn compute_layout(
     viewport_height: f32,
     measurer: &dyn TextMeasurer,
 ) -> Result<ComputedLayout, RenderError> {
+    compute_layout_with_interaction(
+        root,
+        viewport_width,
+        viewport_height,
+        measurer,
+        &InteractionState::default(),
+    )
+}
+
+/// Computes Taffy Flexbox/Grid layout while merging `_hover` / `_active` styles for `interaction`.
+pub fn compute_layout_with_interaction(
+    root: &WidgetNode,
+    viewport_width: f32,
+    viewport_height: f32,
+    measurer: &dyn TextMeasurer,
+    interaction: &InteractionState,
+) -> Result<ComputedLayout, RenderError> {
     let mut arena: Vec<ArenaNode> = Vec::new();
-    let root_idx = collect_arena(root, &mut arena);
+    let root_idx = collect_arena(root, &mut arena, interaction);
 
     let mut taffy: TaffyTree<MeasureCtx> = TaffyTree::new();
     let mut taffy_ids: Vec<NodeId> = Vec::with_capacity(arena.len());
@@ -288,9 +312,21 @@ pub fn compute_layout(
     })
 }
 
-fn collect_arena(node: &WidgetNode, arena: &mut Vec<ArenaNode>) -> usize {
+fn collect_arena(
+    node: &WidgetNode,
+    arena: &mut Vec<ArenaNode>,
+    interaction: &InteractionState,
+) -> usize {
     let idx = arena.len();
-    let style = resolve_node_style(node, false, false);
+    let hovered = interaction
+        .hovered_key
+        .as_deref()
+        .is_some_and(|k| node.key.as_deref() == Some(k));
+    let active = interaction
+        .active_key
+        .as_deref()
+        .is_some_and(|k| node.key.as_deref() == Some(k));
+    let style = resolve_node_style(node, hovered, active);
     arena.push(ArenaNode {
         node: node.clone(),
         style,
@@ -298,7 +334,7 @@ fn collect_arena(node: &WidgetNode, arena: &mut Vec<ArenaNode>) -> usize {
     });
     let mut child_indices = Vec::with_capacity(node.children.len());
     for ch in &node.children {
-        child_indices.push(collect_arena(ch, arena));
+        child_indices.push(collect_arena(ch, arena, interaction));
     }
     arena[idx].children = child_indices;
     idx

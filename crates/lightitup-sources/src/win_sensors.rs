@@ -4,13 +4,23 @@
 use std::time::Instant;
 
 use chrono::Local;
-use lightitup_protocol::{SourceStatus, TopicEnvelope};
+use lightitup_protocol::{SourceStatus, TopicEnvelope, encode_b64};
 use serde_json::{Value, json};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Storage::Streams::{DataReader, InputStreamOptions};
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
+};
+use windows::Win32::Foundation::{POINT, RPC_E_CHANGED_MODE};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1,
+};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::System::Com::{
@@ -19,7 +29,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 
 fn ensure_com() {
     // SAFETY: Idempotent COM initialization; safely ignores STA already initialized (`RPC_E_CHANGED_MODE`).
@@ -214,6 +224,10 @@ pub fn read_media_now_playing() -> TopicEnvelope {
             GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened => "opened",
             _ => "closed",
         };
+        let thumbnail_uri = props
+            .Thumbnail()
+            .ok()
+            .and_then(|thumb| read_thumbnail_data_uri(&thumb));
         Ok(json!({
             "active": status_str == "playing" || status_str == "paused",
             "status": status_str,
@@ -221,6 +235,7 @@ pub fn read_media_now_playing() -> TopicEnvelope {
             "artist": props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default(),
             "album": props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default(),
             "appId": session.SourceAppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            "thumbnailDataUri": thumbnail_uri,
         }))
     })();
 
@@ -332,4 +347,224 @@ pub fn read_recycle_bin() -> TopicEnvelope {
             error: Some(err.to_string()),
         },
     }
+}
+
+fn read_thumbnail_data_uri(
+    thumb: &windows::Storage::Streams::IRandomAccessStreamReference,
+) -> Option<String> {
+    let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?.min(512 * 1024) as u32;
+    if size == 0 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let _ = reader.SetInputStreamOptions(InputStreamOptions::ReadAhead);
+    let loaded = reader.LoadAsync(size).ok()?.join().ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    let mime = if buf.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if buf.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else {
+        "image/png"
+    };
+    Some(format!("data:{mime};base64,{}", encode_b64(&buf)))
+}
+
+/// Queries primary non-software DXGI adapter name & dedicated local VRAM telemetry (`system.gpu`).
+pub fn read_gpu_status() -> TopicEnvelope {
+    let start = Instant::now();
+    let now_ms = Local::now().timestamp_millis();
+
+    let res = (|| -> Result<Value, String> {
+        // SAFETY: Read-only DXGI adapter enumeration & DXGI 1.4 local video memory query.
+        unsafe {
+            let factory: IDXGIFactory1 =
+                CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+            let mut chosen: Option<IDXGIAdapter1> = None;
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                    chosen = Some(adapter);
+                    break;
+                }
+                if chosen.is_none() {
+                    chosen = Some(adapter);
+                }
+            }
+            let adapter = chosen.ok_or_else(|| "no DXGI display adapter found".to_string())?;
+            let desc = adapter.GetDesc1().map_err(|e| e.to_string())?;
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len])
+                .trim()
+                .to_string();
+            let dedicated_mb = (desc.DedicatedVideoMemory as f64 / (1024.0 * 1024.0)).round();
+
+            let (vram_used_mb, vram_budget_mb, vram_percent) =
+                if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
+                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    if a3
+                        .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                        .is_ok()
+                    {
+                        let used = (info.CurrentUsage as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+                        let budget = if info.Budget > 0 {
+                            (info.Budget as f64 / (1024.0 * 1024.0)).round()
+                        } else {
+                            dedicated_mb
+                        };
+                        let pct = if budget > 0.0 {
+                            ((used / budget) * 1000.0).round() / 10.0
+                        } else {
+                            0.0
+                        };
+                        (used, budget, pct)
+                    } else {
+                        (0.0, dedicated_mb, 0.0)
+                    }
+                } else {
+                    (0.0, dedicated_mb, 0.0)
+                };
+
+            Ok(json!({
+                "name": name,
+                "vendorId": desc.VendorId,
+                "deviceId": desc.DeviceId,
+                "dedicatedVramMb": dedicated_mb,
+                "vramUsedMb": vram_used_mb,
+                "vramBudgetMb": vram_budget_mb,
+                "vramPercent": vram_percent,
+            }))
+        }
+    })();
+
+    match res {
+        Ok(data) => TopicEnvelope {
+            topic: "system.gpu".into(),
+            status: SourceStatus::Ok,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data,
+            error: None,
+        },
+        Err(err) => TopicEnvelope {
+            topic: "system.gpu".into(),
+            status: SourceStatus::Unavailable,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data: Value::Null,
+            error: Some(err),
+        },
+    }
+}
+
+struct PhysicalMonitorsGuard(Vec<PHYSICAL_MONITOR>);
+
+impl Drop for PhysicalMonitorsGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            // SAFETY: Valid `PHYSICAL_MONITOR` slice returned by `GetPhysicalMonitorsFromHMONITOR`.
+            unsafe {
+                let _ = DestroyPhysicalMonitors(&self.0);
+            }
+        }
+    }
+}
+
+fn primary_physical_monitors() -> Result<PhysicalMonitorsGuard, String> {
+    // SAFETY: Standard Win32 monitor + DDC/CI physical monitor enumeration with RAII guard.
+    unsafe {
+        let hmon: HMONITOR = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.0.is_null() {
+            return Err("no primary HMONITOR found".into());
+        }
+        let mut count = 0u32;
+        GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count)
+            .map_err(|e| format!("GetNumberOfPhysicalMonitorsFromHMONITOR failed: {e}"))?;
+        if count == 0 {
+            return Err("no physical monitors exposed".into());
+        }
+        let mut list = vec![PHYSICAL_MONITOR::default(); count as usize];
+        GetPhysicalMonitorsFromHMONITOR(hmon, &mut list)
+            .map_err(|e| format!("GetPhysicalMonitorsFromHMONITOR failed: {e}"))?;
+        Ok(PhysicalMonitorsGuard(list))
+    }
+}
+
+/// Reads DDC/CI physical monitor brightness (`display.brightness`), returning `Unavailable` when unsupported.
+pub fn read_display_brightness() -> TopicEnvelope {
+    let start = Instant::now();
+    let now_ms = Local::now().timestamp_millis();
+
+    let res = (|| -> Result<Value, String> {
+        let guard = primary_physical_monitors()?;
+        let handle = guard.0[0].hPhysicalMonitor;
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        // SAFETY: Valid `hPhysicalMonitor` held by `guard`.
+        let ok = unsafe { GetMonitorBrightness(handle, &mut min, &mut cur, &mut max) };
+        if ok == 0 {
+            return Err("monitor does not support DDC/CI GetMonitorBrightness".into());
+        }
+        let pct = if max > min {
+            (((cur.saturating_sub(min)) as f64 / (max - min) as f64) * 100.0).round() as u32
+        } else {
+            cur.min(100)
+        };
+        Ok(json!({
+            "percent": pct,
+            "current": cur,
+            "min": min,
+            "max": max,
+        }))
+    })();
+
+    match res {
+        Ok(data) => TopicEnvelope {
+            topic: "display.brightness".into(),
+            status: SourceStatus::Ok,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data,
+            error: None,
+        },
+        Err(err) => TopicEnvelope {
+            topic: "display.brightness".into(),
+            status: SourceStatus::Unavailable,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data: Value::Null,
+            error: Some(err),
+        },
+    }
+}
+
+/// Sets primary physical monitor brightness (`0..=100` percent) via DDC/CI `SetMonitorBrightness`.
+pub fn set_display_brightness(percent: u32) -> Result<Value, String> {
+    let pct = percent.min(100);
+    let guard = primary_physical_monitors()?;
+    let handle = guard.0[0].hPhysicalMonitor;
+    let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+    // SAFETY: Valid `hPhysicalMonitor` held by `guard`.
+    unsafe {
+        if GetMonitorBrightness(handle, &mut min, &mut cur, &mut max) == 0 {
+            return Err("monitor does not support DDC/CI brightness control".into());
+        }
+        let target = min + ((max.saturating_sub(min) * pct) + 50) / 100;
+        if SetMonitorBrightness(handle, target) == 0 {
+            return Err("SetMonitorBrightness failed".into());
+        }
+    }
+    Ok(json!({ "percent": pct }))
 }

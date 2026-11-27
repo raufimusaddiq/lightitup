@@ -10,22 +10,28 @@ use lightitup_agent::{
     CodemodeConfig, McpServerConfig, execute_codemode, serve_mcp_http, serve_mcp_stdio,
 };
 use lightitup_daemon::{
-    DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, default_data_dir, export_liup_bundle,
-    import_liup_bundle, run_daemon,
+    DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, SecurityPolicyMode, default_data_dir,
+    export_liup_bundle, import_liup_bundle, run_daemon,
 };
 use lightitup_protocol::{
-    Anchor, BackdropMode, ClickThroughMode, MonitorTarget, Rect, RuntimeKind, SensorMockParams,
-    WidgetInspectParams, WidgetManifest, WidgetMoveParams, WidgetRollbackParams, WindowLayer,
+    Anchor, BackdropMode, ClickThroughMode, MonitorTarget, NodeKind, Rect, RuntimeKind,
+    ScalarOrPx, SensorMockParams, StyleProps, WidgetInspectParams, WidgetManifest, WidgetMoveParams,
+    WidgetNode, WidgetRollbackParams, WindowLayer,
 };
 use lightitup_render::{D2dHeadlessRenderer, compute_layout};
 use lightitup_runtime::{
-    JsRenderConfig, render_declarative_widget, render_js_widget, render_process_widget,
+    JsRenderConfig, detect_webview2_runtime, render_declarative_widget, render_js_widget,
+    render_process_widget,
 };
 use lightitup_sources::{
     BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec, fetch_http_source,
-    list_builtin_topics, read_fs_source, read_shm_source, run_command_source,
+    is_builtin_topic, list_builtin_topics, read_fs_source, read_shm_source, run_command_source,
+    test_stream_source,
 };
-use lightitup_win::{build_doctor_report, list_monitors};
+use lightitup_win::{
+    build_doctor_report, disable_autostart, enable_autostart, get_autostart_status,
+    get_desktop_wallpaper_path, list_monitors, resolve_widget_rect, select_monitor,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -117,6 +123,48 @@ enum Commands {
         #[command(subcommand)]
         cmd: ThemeCmd,
     },
+    /// Inspect or configure daemon security policy mode (`balanced`, `strict`, `dev`) and capability grants
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    Get {
+        #[arg(long)]
+        json: bool,
+    },
+    Set {
+        #[arg(value_enum)]
+        mode: PolicyModeArg,
+        #[arg(long)]
+        json: bool,
+    },
+    Approve {
+        id: String,
+        capability: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum PolicyModeArg {
+    Balanced,
+    Strict,
+    Dev,
+}
+
+impl From<PolicyModeArg> for SecurityPolicyMode {
+    fn from(v: PolicyModeArg) -> Self {
+        match v {
+            PolicyModeArg::Balanced => SecurityPolicyMode::Balanced,
+            PolicyModeArg::Strict => SecurityPolicyMode::Strict,
+            PolicyModeArg::Dev => SecurityPolicyMode::Dev,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -218,6 +266,20 @@ enum SourceTestKind {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Probe a live WebSocket (`ws`/`wss`) or Server-Sent Events (`sse`) stream endpoint
+    Stream {
+        url: String,
+        #[arg(long, default_value = "ws")]
+        protocol: String,
+        #[arg(long)]
+        parser: Option<String>,
+        #[arg(long, default_value_t = 2500)]
+        timeout_ms: u64,
+        #[arg(long, default_value = "stream-test")]
+        topic: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -244,6 +306,13 @@ enum DataCmd {
 }
 
 #[derive(Subcommand)]
+enum AutostartCmd {
+    Status { #[arg(long)] json: bool },
+    Enable { #[arg(long)] json: bool },
+    Disable { #[arg(long)] json: bool },
+}
+
+#[derive(Subcommand)]
 enum DaemonCmd {
     /// Run the desktop daemon in the foreground
     Run {
@@ -253,6 +322,8 @@ enum DaemonCmd {
         no_tray: bool,
         #[arg(long)]
         no_restore: bool,
+        #[arg(long, value_enum)]
+        policy: Option<PolicyModeArg>,
     },
     /// Launch the desktop daemon in the background and wait until its Named Pipe is ready
     Start {
@@ -260,8 +331,15 @@ enum DaemonCmd {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         no_tray: bool,
+        #[arg(long, value_enum)]
+        policy: Option<PolicyModeArg>,
         #[arg(long)]
         json: bool,
+    },
+    /// Manage per-user Windows login auto-start (`HKCU\...\Run\LightItUp`)
+    Autostart {
+        #[command(subcommand)]
+        cmd: AutostartCmd,
     },
     /// Query live daemon status, PID, RAM usage, and active widget count
     Status {
@@ -294,6 +372,9 @@ enum WidgetCmd {
         /// Override a datasource payload: --mock system.cpu='{"usage":99}'
         #[arg(long = "mock")]
         mocks: Vec<String>,
+        /// Composite the real Windows desktop wallpaper behind the rendered widget
+        #[arg(long)]
+        wallpaper: bool,
         #[arg(long)]
         json: bool,
     },
@@ -514,11 +595,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Doctor { json } => {
             let gpu = D2dHeadlessRenderer::probe_gpu();
             let report = build_doctor_report(gpu)?;
+            let webview2 = detect_webview2_runtime();
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                let mut val = serde_json::to_value(&report)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("webview2".into(), serde_json::to_value(&webview2)?);
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 println!(
-                    "Platform: {}\nDesktop Host: {:?} ({}) hwnd={} def_view={}\nMonitors: {}\nGPU Ready: {} ({}, {})",
+                    "Platform: {}\nDesktop Host: {:?} ({}) hwnd={} def_view={}\nMonitors: {}\nGPU Ready: {} ({}, {})\nWebView2: available={} version={} loader_dll={}",
                     report.platform,
                     report.desktop_host.kind,
                     report.desktop_host.class_name,
@@ -527,7 +613,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     report.monitors.len(),
                     report.gpu.ready,
                     report.gpu.driver_kind,
-                    report.gpu.adapter_name.as_deref().unwrap_or("unknown")
+                    report.gpu.adapter_name.as_deref().unwrap_or("unknown"),
+                    webview2.available,
+                    webview2.runtime_version.as_deref().unwrap_or("none"),
+                    webview2.loader_dll_found,
                 );
             }
         }
@@ -670,6 +759,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
+                SourceTestKind::Stream {
+                    url,
+                    protocol,
+                    parser,
+                    timeout_ms,
+                    topic,
+                    json,
+                } => {
+                    let env = test_stream_source(
+                        &topic,
+                        &url,
+                        &protocol,
+                        parser.as_deref(),
+                        timeout_ms,
+                        None,
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&env)?);
+                    } else {
+                        println!(
+                            "{} [{:?}] ({}ms) -> {}",
+                            env.topic, env.status, env.latency_ms, env.data
+                        );
+                    }
+                }
             },
         },
         Commands::Group { cmd } => match cmd {
@@ -719,6 +833,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 data_dir,
                 no_tray,
                 no_restore,
+                policy,
             } => {
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(
@@ -732,6 +847,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     enable_tray: !no_tray,
                     restore_state: !no_restore,
                     enforce_single_instance: true,
+                    policy_mode: policy.map(Into::into),
+                    interactive_prompts: true,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -741,6 +858,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             DaemonCmd::Start {
                 data_dir,
                 no_tray,
+                policy,
                 json,
             } => {
                 let client = PipeClient::new(&pipe);
@@ -757,6 +875,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if no_tray {
                     cmd.arg("--no-tray");
                 }
+                if let Some(pol) = policy {
+                    let s = match pol {
+                        PolicyModeArg::Balanced => "balanced",
+                        PolicyModeArg::Strict => "strict",
+                        PolicyModeArg::Dev => "dev",
+                    };
+                    cmd.arg("--policy").arg(s);
+                }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
@@ -771,6 +897,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return Err("timed out waiting for LightItUp daemon Named Pipe".into());
             }
+            DaemonCmd::Autostart { cmd } => match cmd {
+                AutostartCmd::Status { json } => {
+                    let cmd_str = get_autostart_status()?;
+                    let val = json!({
+                        "enabled": cmd_str.is_some(),
+                        "command": cmd_str,
+                    });
+                    print_value(&val, json)?;
+                }
+                AutostartCmd::Enable { json } => {
+                    let exe = std::env::current_exe()?;
+                    let cmd_str = enable_autostart(&exe)?;
+                    let val = json!({ "enabled": true, "command": cmd_str });
+                    print_value(&val, json)?;
+                }
+                AutostartCmd::Disable { json } => {
+                    let removed = disable_autostart()?;
+                    let val = json!({ "enabled": false, "removed": removed });
+                    print_value(&val, json)?;
+                }
+            },
             DaemonCmd::Status { json } => {
                 let client = PipeClient::new(&pipe);
                 match client.call_blocking("daemon.status", json!({})) {
@@ -805,6 +952,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 out,
                 tree: tree_file,
                 mocks,
+                wallpaper,
                 json,
             } => {
                 let manifest_path = dir.join("widget.toml");
@@ -821,7 +969,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     bus.publish(evaluate_source_spec(src, &mut collector, Some(&dir)));
                 }
                 for perm_topic in &manifest.permissions.sources {
-                    if bus.get_data(perm_topic).is_none() && perm_topic.starts_with("system.") {
+                    if bus.get_data(perm_topic).is_none() && is_builtin_topic(perm_topic) {
                         bus.publish(collector.read(perm_topic));
                     }
                 }
@@ -883,9 +1031,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
                     }
                     RuntimeKind::Webview => {
-                        return Err(
-                            "runtime = \"webview\" cannot be headlessly previewed via Direct2D".into(),
-                        );
+                        let probe = detect_webview2_runtime();
+                        let t = WidgetNode {
+                            kind: NodeKind::Box,
+                            class_name: Some("p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2".into()),
+                            style: StyleProps {
+                                width: Some(ScalarOrPx::Px(manifest.window.width)),
+                                height: Some(ScalarOrPx::Px(manifest.window.height)),
+                                ..Default::default()
+                            },
+                            children: vec![WidgetNode {
+                                kind: NodeKind::Text,
+                                style: StyleProps {
+                                    font_size: Some(13.0),
+                                    color: Some("#ffffff".into()),
+                                    ..Default::default()
+                                },
+                                text: Some(format!(
+                                    "WebView2 ({}) loader={}",
+                                    probe.runtime_version.as_deref().unwrap_or("unavailable"),
+                                    probe.loader_dll_found
+                                )),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        };
+                        (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
                     }
                 };
 
@@ -899,7 +1070,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 let width = layout.width.ceil().max(1.0) as u32;
                 let height = layout.height.ceil().max(1.0) as u32;
-                let png_bytes = renderer.render_to_png(&layout)?;
+                let png_bytes = if wallpaper
+                    && let Some(wp_path) = get_desktop_wallpaper_path()
+                {
+                    let monitors = list_monitors().unwrap_or_default();
+                    let target_rect = resolve_widget_rect(
+                        &manifest.window,
+                        width as i32,
+                        height as i32,
+                        &monitors,
+                    );
+                    let mon_bounds = select_monitor(&manifest.window.monitor, &monitors)
+                        .map(|m| m.bounds.clone())
+                        .unwrap_or(Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        });
+                    renderer
+                        .render_to_png_over_wallpaper(
+                            &layout,
+                            &wp_path,
+                            &target_rect,
+                            &mon_bounds,
+                            true,
+                        )
+                        .unwrap_or_else(|_| renderer.render_to_png(&layout).unwrap_or_default())
+                } else {
+                    renderer.render_to_png(&layout)?
+                };
                 let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
                 if let Some(parent) = out.parent()
@@ -1142,6 +1342,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut map = serde_json::Map::new();
                 map.insert(key, parsed);
                 let res = PipeClient::new(&pipe).call_blocking("theme.set", Value::Object(map))?;
+                print_value(&res, json)?;
+            }
+        },
+        Commands::Policy { cmd } => match cmd {
+            PolicyCmd::Get { json } => {
+                let res = PipeClient::new(&pipe).call_blocking("policy.get", json!({}))?;
+                print_value(&res, json)?;
+            }
+            PolicyCmd::Set { mode, json } => {
+                let m: SecurityPolicyMode = mode.into();
+                let res = PipeClient::new(&pipe)
+                    .call_blocking("policy.set", json!({ "mode": m }))?;
+                print_value(&res, json)?;
+            }
+            PolicyCmd::Approve {
+                id,
+                capability,
+                json,
+            } => {
+                let res = PipeClient::new(&pipe).call_blocking(
+                    "policy.approve",
+                    json!({ "id": id, "capability": capability }),
+                )?;
                 print_value(&res, json)?;
             }
         },

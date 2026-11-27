@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use lightitup_protocol::{BackdropMode, ClickThroughMode, Rect, WindowLayer};
 use lightitup_render::{
     CompositionEngine, ComputedLayout, D2dHeadlessRenderer, WidgetCompositionSurface,
+    is_device_lost_error,
 };
 use lightitup_win::{
     DesktopLayerController, HitRect, TrayIcon, WM_APP_FOREGROUND_CHANGED, WM_APP_TRAY,
@@ -20,7 +21,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, TranslateMessage, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    SetWindowLongPtrW, TranslateMessage, WM_DISPLAYCHANGE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
@@ -36,6 +37,8 @@ pub enum UiCommand {
         layer: WindowLayer,
         click_through: ClickThroughMode,
         backdrop: BackdropMode,
+        snap_edges: bool,
+        keep_on_screen: bool,
         layout: ComputedLayout,
         reply: oneshot::Sender<Result<Rect, String>>,
     },
@@ -53,6 +56,7 @@ pub enum UiCommand {
         backdrop: Option<BackdropMode>,
         reply: oneshot::Sender<Result<Rect, String>>,
     },
+    SyncSiblings,
     RemoveWidget {
         id: String,
     },
@@ -145,6 +149,7 @@ struct LiveUiWidget {
     surface: Option<WidgetCompositionSurface>,
     layer: WindowLayer,
     backdrop: BackdropMode,
+    last_layout: Option<ComputedLayout>,
 }
 
 struct UiHostState {
@@ -185,10 +190,21 @@ impl UiHostState {
                     layer,
                     click_through,
                     backdrop,
+                    snap_edges,
+                    keep_on_screen,
                     layout,
                     reply,
                 } => {
-                    let res = self.handle_upsert(id, rect, layer, click_through, backdrop, layout);
+                    let res = self.handle_upsert(
+                        id,
+                        rect,
+                        layer,
+                        click_through,
+                        backdrop,
+                        snap_edges,
+                        keep_on_screen,
+                        layout,
+                    );
                     let _ = reply.send(res);
                 }
                 UiCommand::PresentLayout {
@@ -210,8 +226,12 @@ impl UiHostState {
                     let res = self.handle_update_window(&id, rect, layer, click_through, backdrop);
                     let _ = reply.send(res);
                 }
+                UiCommand::SyncSiblings => {
+                    self.sync_all_sibling_rects();
+                }
                 UiCommand::RemoveWidget { id } => {
                     self.widgets.remove(&id);
+                    self.sync_all_sibling_rects();
                 }
                 UiCommand::SetEditMode { enabled } => {
                     self.edit_mode = enabled;
@@ -243,6 +263,67 @@ impl UiHostState {
         false
     }
 
+    fn sync_all_sibling_rects(&mut self) {
+        let all_bounds: Vec<(String, Rect)> = self
+            .widgets
+            .iter()
+            .map(|(k, w)| (k.clone(), w.window.current_bounds()))
+            .collect();
+        for (id, widget) in &mut self.widgets {
+            let siblings: Vec<Rect> = all_bounds
+                .iter()
+                .filter(|(other_id, _)| other_id != id)
+                .map(|(_, r)| r.clone())
+                .collect();
+            widget.window.set_sibling_rects(siblings);
+        }
+    }
+
+    fn recover_gpu_device(&mut self) {
+        warn!("attempting Direct2D / Windows.UI.Composition GPU device-loss recovery");
+        for w in self.widgets.values_mut() {
+            w.surface = None;
+        }
+        self.composition = None;
+
+        let new_renderer = match D2dHeadlessRenderer::new() {
+            Ok(r) => r,
+            Err(err) => {
+                warn!("GPU recovery failed creating D2D renderer: {err}");
+                return;
+            }
+        };
+        self.renderer = new_renderer;
+        self.composition = match CompositionEngine::new(&self.renderer) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                warn!("GPU recovery failed recreating CompositionEngine: {err}");
+                None
+            }
+        };
+
+        if let Some(comp) = &self.composition {
+            for (id, w) in &mut self.widgets {
+                let bounds = w.window.current_bounds();
+                match comp.create_surface(
+                    w.window.hwnd(),
+                    bounds.width.max(1) as u32,
+                    bounds.height.max(1) as u32,
+                    w.backdrop,
+                ) {
+                    Ok(mut surf) => {
+                        if let Some(layout) = &w.last_layout {
+                            let _ = comp.present(&mut surf, &self.renderer, layout, w.backdrop);
+                        }
+                        w.surface = Some(surf);
+                    }
+                    Err(err) => warn!("GPU recovery create_surface failed for `{id}`: {err}"),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_upsert(
         &mut self,
         id: String,
@@ -250,6 +331,8 @@ impl UiHostState {
         layer: WindowLayer,
         click_through: ClickThroughMode,
         backdrop: BackdropMode,
+        snap_edges: bool,
+        keep_on_screen: bool,
         layout: ComputedLayout,
     ) -> Result<Rect, String> {
         let hit_rects = layout_to_hit_rects(&layout);
@@ -257,18 +340,27 @@ impl UiHostState {
         if let Some(existing) = self.widgets.get_mut(&id) {
             existing.layer = layer;
             existing.backdrop = backdrop;
+            existing.last_layout = Some(layout.clone());
             existing.window.set_click_through(click_through);
             existing.window.set_backdrop(backdrop);
+            existing.window.set_snap_config(snap_edges, keep_on_screen);
             existing.window.set_bounds(rect.clone());
             existing.window.set_hit_rects(hit_rects);
             self.desktop_layer
                 .apply_window_layer(existing.window.hwnd(), layer);
+            let mut lost = false;
             if let (Some(comp), Some(surface)) = (&self.composition, existing.surface.as_mut()) {
                 if let Err(err) = comp.present(surface, &self.renderer, &layout, backdrop) {
+                    lost = is_device_lost_error(&err);
                     warn!("composition present failed for `{id}`: {err}");
                 }
             }
-            return Ok(existing.window.current_bounds());
+            if lost {
+                self.recover_gpu_device();
+            }
+            let out_bounds = self.widgets[&id].window.current_bounds();
+            self.sync_all_sibling_rects();
+            return Ok(out_bounds);
         }
 
         let mut window = WidgetWindow::create(
@@ -280,6 +372,7 @@ impl UiHostState {
             self.win_event_tx.clone(),
         )
         .map_err(|e| e.to_string())?;
+        window.set_snap_config(snap_edges, keep_on_screen);
         window.set_hit_rects(hit_rects);
         self.desktop_layer.apply_window_layer(window.hwnd(), layer);
 
@@ -313,8 +406,10 @@ impl UiHostState {
                 surface,
                 layer,
                 backdrop,
+                last_layout: Some(layout),
             },
         );
+        self.sync_all_sibling_rects();
 
         let desktop_hwnds = self.desktop_hwnds();
         if !desktop_hwnds.is_empty() {
@@ -331,24 +426,38 @@ impl UiHostState {
         backdrop: BackdropMode,
         dynamic_size: bool,
     ) {
-        let Some(widget) = self.widgets.get_mut(id) else {
-            return;
-        };
-        widget.window.set_hit_rects(layout_to_hit_rects(layout));
-        if dynamic_size {
-            let mut bounds = widget.window.current_bounds();
-            let new_w = layout.width.ceil().max(1.0) as i32;
-            let new_h = layout.height.ceil().max(1.0) as i32;
-            if bounds.width != new_w || bounds.height != new_h {
-                bounds.width = new_w;
-                bounds.height = new_h;
-                widget.window.set_bounds(bounds);
+        let mut size_changed = false;
+        let mut lost = false;
+        {
+            let Some(widget) = self.widgets.get_mut(id) else {
+                return;
+            };
+            widget.backdrop = backdrop;
+            widget.last_layout = Some(layout.clone());
+            widget.window.set_hit_rects(layout_to_hit_rects(layout));
+            if dynamic_size {
+                let mut bounds = widget.window.current_bounds();
+                let new_w = layout.width.ceil().max(1.0) as i32;
+                let new_h = layout.height.ceil().max(1.0) as i32;
+                if bounds.width != new_w || bounds.height != new_h {
+                    bounds.width = new_w;
+                    bounds.height = new_h;
+                    widget.window.set_bounds(bounds);
+                    size_changed = true;
+                }
+            }
+            if let (Some(comp), Some(surf)) = (&self.composition, widget.surface.as_mut()) {
+                if let Err(err) = comp.present(surf, &self.renderer, layout, backdrop) {
+                    lost = is_device_lost_error(&err);
+                    warn!("composition present failed for `{id}`: {err}");
+                }
             }
         }
-        if let (Some(comp), Some(surf)) = (&self.composition, widget.surface.as_mut()) {
-            if let Err(err) = comp.present(surf, &self.renderer, layout, backdrop) {
-                warn!("composition present failed for `{id}`: {err}");
-            }
+        if lost {
+            self.recover_gpu_device();
+        }
+        if size_changed {
+            self.sync_all_sibling_rects();
         }
     }
 
@@ -360,24 +469,28 @@ impl UiHostState {
         click_through: Option<ClickThroughMode>,
         backdrop: Option<BackdropMode>,
     ) -> Result<Rect, String> {
-        let Some(widget) = self.widgets.get_mut(id) else {
-            return Err(format!("widget `{id}` is not active"));
+        let final_bounds = {
+            let Some(widget) = self.widgets.get_mut(id) else {
+                return Err(format!("widget `{id}` is not active"));
+            };
+            if let Some(r) = rect {
+                widget.window.set_bounds(r);
+            }
+            if let Some(ct) = click_through {
+                widget.window.set_click_through(ct);
+            }
+            if let Some(bd) = backdrop {
+                widget.backdrop = bd;
+                widget.window.set_backdrop(bd);
+            }
+            if let Some(ly) = layer {
+                widget.layer = ly;
+                self.desktop_layer.apply_window_layer(widget.window.hwnd(), ly);
+            }
+            widget.window.current_bounds()
         };
-        if let Some(r) = rect {
-            widget.window.set_bounds(r);
-        }
-        if let Some(ct) = click_through {
-            widget.window.set_click_through(ct);
-        }
-        if let Some(bd) = backdrop {
-            widget.backdrop = bd;
-            widget.window.set_backdrop(bd);
-        }
-        if let Some(ly) = layer {
-            widget.layer = ly;
-            self.desktop_layer.apply_window_layer(widget.window.hwnd(), ly);
-        }
-        Ok(widget.window.current_bounds())
+        self.sync_all_sibling_rects();
+        Ok(final_bounds)
     }
 }
 
@@ -569,6 +682,12 @@ unsafe extern "system" fn host_wnd_proc(
         if let Some(tray) = &mut state.tray {
             tray.re_register("LightItUp — Native Desktop Widgets");
         }
+        return LRESULT(0);
+    }
+
+    if msg == WM_DISPLAYCHANGE {
+        let _ = state.win_event_tx.send(WindowEvent::DisplayChanged);
+        state.drain_window_events();
         return LRESULT(0);
     }
 

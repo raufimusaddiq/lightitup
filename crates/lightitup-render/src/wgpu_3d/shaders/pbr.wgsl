@@ -50,6 +50,15 @@ struct VsIn {
     @location(1) norm: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
+    // Per-instance (identity + white for non-instanced meshes).
+    @location(4) i_m0: vec4<f32>,
+    @location(5) i_m1: vec4<f32>,
+    @location(6) i_m2: vec4<f32>,
+    @location(7) i_m3: vec4<f32>,
+    @location(8) i_n0: vec4<f32>,
+    @location(9) i_n1: vec4<f32>,
+    @location(10) i_n2: vec4<f32>,
+    @location(11) i_color: vec4<f32>,
 };
 
 struct VsOut {
@@ -58,19 +67,24 @@ struct VsOut {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
+    @location(4) inst_color: vec4<f32>,
 };
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-    let wp = mesh.model * vec4<f32>(in.pos, 1.0);
-    let nmat = mat3x3<f32>(mesh.normal_c0.xyz, mesh.normal_c1.xyz, mesh.normal_c2.xyz);
-    let mmat = mat3x3<f32>(mesh.model[0].xyz, mesh.model[1].xyz, mesh.model[2].xyz);
+    let imodel = mat4x4<f32>(in.i_m0, in.i_m1, in.i_m2, in.i_m3);
+    let model = mesh.model * imodel;
+    let wp = model * vec4<f32>(in.pos, 1.0);
+    let nmat = mat3x3<f32>(mesh.normal_c0.xyz, mesh.normal_c1.xyz, mesh.normal_c2.xyz)
+        * mat3x3<f32>(in.i_n0.xyz, in.i_n1.xyz, in.i_n2.xyz);
+    let mmat = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
     var out: VsOut;
     out.clip_pos = scene.view_proj * wp;
     out.world_pos = wp.xyz;
     out.normal = normalize(nmat * in.norm);
     out.uv = in.uv;
     out.tangent = vec4<f32>(normalize(mmat * in.tangent.xyz), in.tangent.w);
+    out.inst_color = in.i_color;
     return out;
 }
 
@@ -103,6 +117,7 @@ fn tbn_normal(n: vec3<f32>, tangent: vec4<f32>, ts: vec3<f32>) -> vec3<f32> {
 // Standard material (factors × maps) at this pixel. Sampled once in uniform control flow in
 // `fs_main`, so hooks may call `default_surface` anywhere (even inside branches).
 var<private> standard_surface: Surface;
+var<private> instance_color: vec3<f32>;
 
 fn default_surface(s: SurfaceIn) -> Surface {
     return standard_surface;
@@ -111,7 +126,7 @@ fn default_surface(s: SurfaceIn) -> Surface {
 fn sample_standard(s: SurfaceIn) -> Surface {
     var o: Surface;
     let base = textureSample(map_tex, mat_sampler, s.uv);
-    o.albedo = mesh.base_color.rgb * base.rgb;
+    o.albedo = mesh.base_color.rgb * base.rgb * instance_color;
     o.alpha = mesh.base_color.a * base.a;
     o.roughness = mesh.material.y * textureSample(roughness_tex, mat_sampler, s.uv).g;
     o.metalness = mesh.material.x * textureSample(metalness_tex, mat_sampler, s.uv).b;
@@ -175,6 +190,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     si.view_dir = v;
     si.time = scene.camera_pos.w;
     si.params = mesh.params;
+    instance_color = in.inst_color.rgb;
     standard_surface = sample_standard(si);
     let s = surface(si);
 

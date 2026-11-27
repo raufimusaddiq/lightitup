@@ -11,11 +11,13 @@ use wgpu::util::DeviceExt;
 
 mod camera;
 mod geometry;
+mod hooks;
 mod textures;
 
 pub(crate) use camera::{cross3, dot3, norm3, sub3};
-use camera::{normal_matrix, resolve_camera, world_matrix};
+use camera::{mat4_trs, normal_matrix, resolve_camera, world_matrix};
 use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
+use hooks::{assemble_surface_wgsl, validate_wgsl};
 use textures::{GpuTexture, TextureCache, upload_rgba8};
 
 use crate::RenderError;
@@ -32,6 +34,8 @@ const BG_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const BG_SRGB_VIEW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_CACHED_SHADERS: usize = 16;
+const MAX_HOOK_MODULES: usize = 32;
+const MAX_INSTANCES: usize = 16_384;
 
 const PBR_WGSL: &str = include_str!("shaders/pbr.wgsl");
 const POST_WGSL: &str = include_str!("shaders/post.wgsl");
@@ -149,6 +153,21 @@ struct MeshUniforms {
     params: [[f32; 4]; 4],
 }
 
+/// Per-instance vertex data (step mode Instance): model, normal matrix, linear color.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct InstanceRaw {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 3],
+    color: [f32; 4],
+}
+
+const IDENTITY_INSTANCE: InstanceRaw = InstanceRaw {
+    model: camera::IDENTITY,
+    normal: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+    color: [1.0; 4],
+};
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct ShaderUniforms {
@@ -239,6 +258,8 @@ pub fn probe_3d_gpu() -> Wgpu3dInfo {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipeKey {
+    /// 0 = standard material, otherwise the surface-hook module key.
+    hook: u64,
     lines: bool,
     side: Side,
     transparent: bool,
@@ -274,6 +295,10 @@ pub struct Wgpu3dRenderer {
     mesh_layout: wgpu::PipelineLayout,
     pbr_module: wgpu::ShaderModule,
     mesh_pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
+    hook_modules: HashMap<u64, (wgpu::ShaderModule, u64)>,
+    hook_errors: HashMap<u64, Diagnostic>,
+    hook_clock: u64,
+    identity_instance: wgpu::Buffer,
     bg_composite: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
     shader_cache: HashMap<u64, wgpu::RenderPipeline>,
@@ -450,6 +475,12 @@ impl Wgpu3dRenderer {
         let post_pipeline =
             fullscreen_pipeline(&device, "post", &pl("post_pl", &[Some(&post_bgl)]), &post_module, OUTPUT_FORMAT, None, false);
 
+        let identity_instance = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("identity_instance"),
+            contents: bytemuck::bytes_of(&IDENTITY_INSTANCE),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -466,6 +497,10 @@ impl Wgpu3dRenderer {
             mesh_layout,
             pbr_module,
             mesh_pipelines: HashMap::new(),
+            hook_modules: HashMap::new(),
+            hook_errors: HashMap::new(),
+            hook_clock: 0,
+            identity_instance,
             bg_composite,
             post_pipeline,
             shader_cache: HashMap::new(),
@@ -479,11 +514,23 @@ impl Wgpu3dRenderer {
             return p.clone();
         }
         let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4];
-        let layouts = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex3d>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &attrs,
-        })];
+        let inst_attrs = wgpu::vertex_attr_array![
+            4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
+            8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4
+        ];
+        let layouts = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex3d>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &inst_attrs,
+            }),
+        ];
+        let module = if key.hook == 0 { &self.pbr_module } else { &self.hook_modules[&key.hook].0 };
         let cull_mode = match (key.lines, key.side) {
             (true, _) | (_, Side::Double) => None,
             (_, Side::Front) => Some(wgpu::Face::Back),
@@ -493,13 +540,13 @@ impl Wgpu3dRenderer {
             label: Some("lightitup_pbr"),
             layout: Some(&self.mesh_layout),
             vertex: wgpu::VertexState {
-                module: &self.pbr_module,
+                module,
                 entry_point: Some("vs_main"),
                 buffers: &layouts,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &self.pbr_module,
+                module,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR_FORMAT,
@@ -527,6 +574,55 @@ impl Wgpu3dRenderer {
         });
         self.mesh_pipelines.insert(key, p.clone());
         p
+    }
+
+    /// Compiles (or reuses) an agent surface hook; `None` + diagnostic when it doesn't compile.
+    fn hook_module(&mut self, agent: &str, source: &str, diags: &mut Vec<Diagnostic>) -> Option<u64> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        agent.hash(&mut h);
+        let key = h.finish() | 1;
+        self.hook_clock += 1;
+        if let Some(entry) = self.hook_modules.get_mut(&key) {
+            entry.1 = self.hook_clock;
+            return Some(key);
+        }
+        if let Some(d) = self.hook_errors.get(&key) {
+            diags.push(d.clone().with_source(source));
+            return None;
+        }
+        let (src, prefix) = assemble_surface_wgsl(agent);
+        let checked = validate_wgsl(&src, prefix, agent, source).and_then(|()| {
+            // Backstop: wgpu's own validation (backend limits naga's front end doesn't know).
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("surface_hook"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            match pollster::block_on(scope.pop()) {
+                Some(e) => Err(Diagnostic::error("wgsl_compile_error", e.to_string()).with_source(source)),
+                None => Ok(module),
+            }
+        });
+        match checked {
+            Ok(module) => {
+                self.hook_modules.insert(key, (module, self.hook_clock));
+                if self.hook_modules.len() > MAX_HOOK_MODULES
+                    && let Some(old) = self.hook_modules.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k)
+                {
+                    self.hook_modules.remove(&old);
+                    self.mesh_pipelines.retain(|k, _| k.hook != old);
+                }
+                Some(key)
+            }
+            Err(d) => {
+                if self.hook_errors.len() > 64 {
+                    self.hook_errors.clear();
+                }
+                self.hook_errors.insert(key, d.clone());
+                diags.push(d);
+                None
+            }
+        }
     }
 
     fn get_or_compile_shader(&mut self, wgsl: &str) -> Result<wgpu::RenderPipeline, String> {
@@ -645,6 +741,8 @@ impl Wgpu3dRenderer {
             pipeline: wgpu::RenderPipeline,
             vbuf: wgpu::Buffer,
             ibuf: wgpu::Buffer,
+            inst: Option<wgpu::Buffer>,
+            inst_count: u32,
             idx_count: u32,
             dyn_offset: u32,
             mat_bg: wgpu::BindGroup,
@@ -675,7 +773,22 @@ impl Wgpu3dRenderer {
             if indices.is_empty() {
                 continue;
             }
+            let (inst, inst_count) = match self.instance_buffer(m, &src, &mut diags) {
+                Some(v) => v,
+                None => continue,
+            };
+            let hook = match m.wgsl.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                Some(agent) => self.hook_module(agent, &src, &mut diags).ok_or(()),
+                None => Ok(0),
+            };
             let mut mu = pack_mesh_uniforms(m, &model, &src, &mut diags);
+            if hook.is_err() {
+                // Failed hook: unmistakable magenta debug material for this mesh only.
+                mu.base_color = [0.0, 0.0, 0.0, 1.0];
+                mu.emissive = [1.0, 0.0, 1.0, 0.0];
+                mu.material = [0.0, 1.0, 1.0, 0.0];
+            }
+            let hook = hook.unwrap_or(0);
             let mut tex = |uri: &Option<String>, srgb: bool, field: &str| {
                 uri.as_deref().and_then(|u| self.textures.get(&self.device, &self.queue, u, srgb, &mut diags, &format!("{src}.{field}")))
             };
@@ -702,11 +815,11 @@ impl Wgpu3dRenderer {
             mesh_bytes[offset..offset + raw.len()].copy_from_slice(raw);
 
             let transparent = m.transparent || mu.base_color[3] < 1.0;
-            let pipeline = self.mesh_pipeline(PipeKey { lines: m.wireframe, side: m.side, transparent });
+            let pipeline = self.mesh_pipeline(PipeKey { hook, lines: m.wireframe, side: m.side, transparent });
             let center = camera::transform_point(&model, [0.0; 3]);
             let d = sub3(center, scene.camera.position);
             if !m.wireframe {
-                stats.triangles += indices.len() as u64 / 3;
+                stats.triangles += indices.len() as u64 / 3 * inst_count as u64;
             }
             draws.push(Draw {
                 pipeline,
@@ -720,6 +833,8 @@ impl Wgpu3dRenderer {
                     contents: bytemuck::cast_slice(&indices),
                     usage: wgpu::BufferUsages::INDEX,
                 }),
+                inst,
+                inst_count,
                 idx_count: indices.len() as u32,
                 dyn_offset: offset as u32,
                 mat_bg,
@@ -852,8 +967,9 @@ impl Wgpu3dRenderer {
                 pass.set_bind_group(1, &mesh_bg, &[d.dyn_offset]);
                 pass.set_bind_group(2, &d.mat_bg, &[]);
                 pass.set_vertex_buffer(0, d.vbuf.slice(..));
+                pass.set_vertex_buffer(1, d.inst.as_ref().unwrap_or(&self.identity_instance).slice(..));
                 pass.set_index_buffer(d.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..d.idx_count, 0, 0..1);
+                pass.draw_indexed(0..d.idx_count, 0, 0..d.inst_count);
             }
         }
         {
@@ -878,6 +994,60 @@ impl Wgpu3dRenderer {
         let bgra = self.read_back(encoder, w, h)?;
         stats.render3d_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Rendered3d { bgra, diagnostics: diags, stats })
+    }
+
+    /// Instance buffer for `m` (`None` buffer = shared identity). `None` result = nothing to draw.
+    fn instance_buffer(&self, m: &Mesh3dSpec, src: &str, diags: &mut Vec<Diagnostic>) -> Option<(Option<wgpu::Buffer>, u32)> {
+        if m.instances.is_empty() {
+            return Some((None, 1));
+        }
+        if m.instances.len() > MAX_INSTANCES {
+            diags.push(
+                Diagnostic::warning(
+                    "too_many_instances",
+                    format!("{} instances exceed the {MAX_INSTANCES} limit; extra ones were dropped", m.instances.len()),
+                )
+                .with_source(src),
+            );
+        }
+        let mut bad = 0usize;
+        let raw: Vec<InstanceRaw> = m
+            .instances
+            .iter()
+            .take(MAX_INSTANCES)
+            .enumerate()
+            .filter_map(|(i, inst)| {
+                let model = mat4_trs(inst.position, inst.rotation_deg, inst.scale);
+                if !camera::is_finite_m4(&model) {
+                    bad += 1;
+                    return None;
+                }
+                let c = inst
+                    .color
+                    .as_deref()
+                    .map(|c| parse_color_linear(c, &format!("{src}.instances[{i}].color"), diags))
+                    .unwrap_or([1.0; 4]);
+                Some(InstanceRaw { model, normal: normal_matrix(&model), color: [c[0], c[1], c[2], 1.0] })
+            })
+            .collect();
+        if bad > 0 {
+            diags.push(
+                Diagnostic::error(
+                    "non_finite_value",
+                    format!("{bad} instance(s) have NaN or Infinity in position/rotation/scale and were skipped"),
+                )
+                .with_source(src),
+            );
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("instances"),
+            contents: bytemuck::cast_slice(&raw),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        Some((Some(buf), raw.len() as u32))
     }
 
     fn read_back(&self, mut encoder: wgpu::CommandEncoder, w: u32, h: u32) -> Result<Vec<u8>, RenderError> {
@@ -1218,5 +1388,83 @@ mod tests {
         let out = r.render_scene(&scene, 16, 16).unwrap();
         assert_eq!(out.stats.draw_calls, 2);
         assert_eq!(out.stats.triangles, 24);
+    }
+
+    fn flat_scene(meshes: Vec<Mesh3dSpec>) -> Scene3dSpec {
+        Scene3dSpec {
+            camera: Camera3dSpec { position: [0.0, 0.0, 8.0], fov_deg: 40.0, ..Default::default() },
+            ambient_intensity: std::f32::consts::PI,
+            meshes,
+            tone_mapping: ToneMapping::None,
+            ..Default::default()
+        }
+    }
+
+    fn lit_columns(bgra: &[u8], w: u32, h: u32) -> Vec<u32> {
+        let row = h / 2;
+        (0..w).filter(|&x| px(bgra, w, x, row)[3] > 128).collect()
+    }
+
+    #[test]
+    fn group_transform_composes() {
+        let Some(mut r) = gpu() else { return };
+        let nested = Mesh3dSpec {
+            position: [1.0, 0.0, 0.0],
+            parents: vec![lightitup_protocol::Transform3dSpec { position: [1.0, 0.0, 0.0], ..Default::default() }],
+            ..Default::default()
+        };
+        let lone = Mesh3dSpec { position: [2.0, 0.0, 0.0], ..Default::default() };
+        let a = r.render_scene(&flat_scene(vec![nested]), 64, 64).unwrap();
+        let b = r.render_scene(&flat_scene(vec![lone]), 64, 64).unwrap();
+        assert!(!lit_columns(&a.bgra, 64, 64).is_empty());
+        assert_eq!(lit_columns(&a.bgra, 64, 64), lit_columns(&b.bgra, 64, 64));
+    }
+
+    #[test]
+    fn instances_draw_n_copies() {
+        let Some(mut r) = gpu() else { return };
+        let inst = |x: f32| lightitup_protocol::Instance3dSpec { position: [x, 0.0, 0.0], ..Default::default() };
+        let m = Mesh3dSpec { scale: [0.5; 3], instances: vec![inst(-2.0), inst(0.0), inst(2.0)], ..Default::default() };
+        let out = r.render_scene(&flat_scene(vec![m]), 96, 48).unwrap();
+        let cols = lit_columns(&out.bgra, 96, 48);
+        let blobs = cols.windows(2).filter(|w| w[1] != w[0] + 1).count() + usize::from(!cols.is_empty());
+        assert_eq!(blobs, 3, "columns {cols:?}");
+        assert_eq!(out.stats.triangles, 36);
+    }
+
+    #[test]
+    fn instance_color_tints_albedo() {
+        let Some(mut r) = gpu() else { return };
+        let m = Mesh3dSpec {
+            instances: vec![lightitup_protocol::Instance3dSpec { color: Some("#ff0000".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let out = r.render_scene(&flat_scene(vec![m]), 32, 32).unwrap();
+        let c = px(&out.bgra, 32, 16, 16);
+        assert!(c[2] > 200 && c[1] < 20 && c[0] < 20, "{c:?}");
+    }
+
+    #[test]
+    fn too_many_instances_truncates_with_warning() {
+        let Some(mut r) = gpu() else { return };
+        let m = Mesh3dSpec { instances: vec![Default::default(); 16_385], ..Default::default() };
+        let out = r.render_scene(&flat_scene(vec![m]), 8, 8).unwrap();
+        assert!(out.diagnostics.iter().any(|d| d.code == "too_many_instances"));
+        assert_eq!(out.stats.triangles, 12 * 16_384);
+    }
+
+    #[test]
+    fn nan_transform_skips_mesh_with_error() {
+        let Some(mut r) = gpu() else { return };
+        let bad = Mesh3dSpec { key: Some("bad".into()), position: [f32::NAN, 0.0, 0.0], ..Default::default() };
+        let bad_inst = Mesh3dSpec {
+            instances: vec![lightitup_protocol::Instance3dSpec { scale: [f32::INFINITY; 3], ..Default::default() }],
+            ..Default::default()
+        };
+        let out = r.render_scene(&flat_scene(vec![bad, bad_inst]), 16, 16).unwrap();
+        let errs: Vec<_> = out.diagnostics.iter().filter(|d| d.code == "non_finite_value").collect();
+        assert_eq!(errs.len(), 2, "{:?}", out.diagnostics);
+        assert_eq!(errs[0].source.as_deref(), Some("mesh:bad"));
+        assert_eq!(out.stats.draw_calls, 0);
     }
 }

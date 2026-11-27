@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 bytemuck.workspace = true
 lightitup-protocol = { path = "../lightitup-protocol" }
+# Same version wgpu 30.0.2 pulls in; used to validate agent WGSL hooks with line-accurate errors.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 png.workspace = true
 pollster.workspace = true
 serde.workspace = true

@@ -254,7 +254,7 @@ pub(crate) mod tests {
         let out = r
             .render_scene(&plane_scene(Mesh3dSpec { map: Some(p.to_string_lossy().into()), ..Default::default() }), 64, 64)
             .unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         // Plane spans the view; quadrant centers sit on texel centers.
         let tl = px(&out.bgra, 64, 16, 16)[2];
         let tr = px(&out.bgra, 64, 47, 16)[2];
@@ -270,7 +270,7 @@ pub(crate) mod tests {
             s.ambient_intensity = 0.0;
             s.lights = vec![Light3dSpec { kind: LightKind::Directional, position: [0.0, 0.0, 1.0], intensity: 3.0, ..Default::default() }];
             let out = r.render_scene(&s, 32, 32).unwrap();
-            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
             px(&out.bgra, 32, 16, 16)[2] as i32
         };
         let flat = write_png("flat_n.png", 1, 1, &[128, 128, 255, 255]);

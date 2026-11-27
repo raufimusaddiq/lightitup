@@ -745,7 +745,7 @@ mod tests {
         let out = r
             .render_scene(&env_scene(sky("fn sky(dir: vec3f) -> vec3f { return vec3f(1.0); }"), Mesh3dSpec::default()), 64, 64)
             .unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         let c = px(&out.bgra, 64, 32, 32);
         assert!(c[2] >= 180 && c[1] >= 180 && c[0] >= 180, "white sky should light a white sphere: {c:?}");
         assert_eq!(px(&out.bgra, 64, 0, 0)[3], 0, "no background unless asked");
@@ -756,7 +756,7 @@ mod tests {
         let Some(mut r) = gpu() else { return };
         let env = sky("fn sky(d: vec3f) -> vec3f { if (d.y > 0.0) { return vec3f(1.0, 0.0, 0.0); } if (d.x > 0.0) { return vec3f(0.0, 1.0, 0.0); } return vec3f(0.0, 0.0, 1.0); }");
         let out = r.render_scene(&env_scene(env, Mesh3dSpec { metalness: 1.0, roughness: 0.05, ..Default::default() }), 96, 96).unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         let top = px(&out.bgra, 96, 48, 24);
         assert!(top[2] > top[1] && top[2] > top[0] && top[2] > 100, "top reflects the red sky: {top:?}");
         let lower_right = px(&out.bgra, 96, 66, 66);
@@ -794,7 +794,7 @@ mod tests {
         for map in [png, hdr] {
             let env = Environment3dSpec { map: Some(map.to_string_lossy().into()), ..Default::default() };
             let out = r.render_scene(&env_scene(env, Mesh3dSpec::default()), 32, 32).unwrap();
-            assert!(out.diagnostics.is_empty(), "{map:?}: {:?}", out.diagnostics);
+            assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{map:?}: {:?}", out.diagnostics);
             assert!(px(&out.bgra, 32, 16, 16)[2] > 150, "{map:?}");
         }
         let bad = dir.join("bad.hdr");

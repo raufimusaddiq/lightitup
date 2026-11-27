@@ -305,7 +305,7 @@ mod tests {
         let plain = r.render_scene(&glow_scene(6.0, None), 64, 64).unwrap();
         assert_eq!(px(&plain.bgra, 64, 47, 32)[3], 0);
         let glow = r.render_scene(&glow_scene(6.0, Some(Bloom3dSpec::default())), 64, 64).unwrap();
-        assert!(glow.diagnostics.is_empty(), "{:?}", glow.diagnostics);
+        assert!(super::super::tests::noisy(&glow.diagnostics).is_empty(), "{:?}", glow.diagnostics);
         let halo = px(&glow.bgra, 64, 47, 32);
         assert!(halo[3] > 0 && halo[2] > 0, "glow should reach past the silhouette over transparency: {halo:?}");
         assert!(glow.bgra.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "stays premultiplied");

@@ -146,7 +146,7 @@ mod tests {
         let out = r
             .render_scene(&plane_scene(vec![Mesh3dSpec { primitive: "plane".into(), wgsl: Some(hook.into()), ..Default::default() }]), 64, 64)
             .unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         let (l, rr) = (px(&out.bgra, 64, 16, 32), px(&out.bgra, 64, 48, 32));
         assert!(l[2] > 200 && l[1] < 30, "left should be red: {l:?}");
         assert!(rr[1] > 200 && rr[2] < 30, "right should be green: {rr:?}");

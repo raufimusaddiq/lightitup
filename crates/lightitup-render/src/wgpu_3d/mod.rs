@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 mod camera;
+mod diagnose;
 mod geometry;
 mod gltf_load;
 mod hooks;
@@ -19,7 +20,8 @@ mod shadows;
 mod textures;
 
 pub(crate) use camera::{cross3, dot3, norm3, sub3};
-use camera::{Aabb, mat4_inverse, mat4_trs, normal_matrix, resolve_camera, world_matrix};
+use camera::{Aabb, ResolvedCamera, mat4_inverse, mat4_trs, normal_matrix, resolve_camera, world_matrix};
+use diagnose::{DiagItem, frame_diagnostics};
 use geometry::{Geometry, Vertex3d, build_custom, build_primitive, wireframe_indices};
 use gltf_load::{ModelCache, ModelMaterial};
 use hooks::{assemble_surface_wgsl, validate_wgsl};
@@ -984,29 +986,6 @@ impl Wgpu3dRenderer {
             _ => None,
         };
 
-        let (su, casters) = pack_scene_uniforms(scene, w as f32 / h as f32, &mut diags);
-        let map_size = casters.first().map(|l| l.shadow_map_size.clamp(256, 4096)).unwrap_or(1);
-        self.ensure_shadow_maps(map_size);
-        let env_maps = scene.environment.as_ref().and_then(|e| self.ibl.get(&self.device, &self.queue, e, &mut diags));
-        let env_u = EnvUniforms {
-            inv_view_proj: mat4_inverse(&su.view_proj),
-            intensity: scene.environment.as_ref().map(|e| e.intensity.max(0.0)).unwrap_or(0.0),
-            has_env: u32::from(env_maps.is_some()),
-            background: u32::from(env_maps.is_some() && scene.environment.as_ref().is_some_and(|e| e.background)),
-            max_lod: (SPEC_MIPS - 1) as f32,
-        };
-        let env = env_maps.unwrap_or_else(|| self.ibl.dummy.clone());
-        let scene_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scene_u"),
-            contents: bytemuck::bytes_of(&su),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene_bg"),
-            layout: &self.scene_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buf.as_entire_binding() }],
-        });
-
         struct Draw {
             pipeline: wgpu::RenderPipeline,
             vbuf: wgpu::Buffer,
@@ -1021,6 +1000,10 @@ impl Wgpu3dRenderer {
             casts: bool,
             receives: bool,
             aabb: Option<Aabb>,
+            key: Option<String>,
+            src: String,
+            flat: bool,
+            center: [f32; 3],
         }
         let mut draws: Vec<Draw> = Vec::with_capacity(scene.meshes.len());
         let mut mesh_bytes: Vec<u8> = Vec::new();
@@ -1157,7 +1140,6 @@ impl Wgpu3dRenderer {
                 let side = if part.material.as_ref().is_some_and(|mm| mm.double_sided) { Side::Double } else { m.side };
                 let pipeline = self.mesh_pipeline(PipeKey { hook: hook.unwrap_or(0), lines: m.wireframe, side, transparent });
                 let center = camera::transform_point(&world, [0.0; 3]);
-                let d = sub3(center, scene.camera.position);
                 if !m.wireframe {
                     stats.triangles += part.idx_count as u64 / 3 * inst_count as u64;
                 }
@@ -1170,7 +1152,11 @@ impl Wgpu3dRenderer {
                     idx_count: part.idx_count,
                     dyn_offset: offset as u32,
                     mat_bg,
-                    depth: dot3(d, d),
+                    depth: 0.0,
+                    key: m.key.clone(),
+                    src: src.clone(),
+                    flat: matches!(m.primitive.to_ascii_lowercase().as_str(), "plane" | "ring"),
+                    center,
                     transparent,
                     casts: m.cast_shadow && !m.wireframe,
                     receives: m.receive_shadow,
@@ -1193,6 +1179,35 @@ impl Wgpu3dRenderer {
         if mesh_bytes.is_empty() {
             mesh_bytes.resize(self.uniform_stride as usize, 0);
         }
+        let fit_bounds: Vec<(Option<&str>, Aabb)> = draws.iter().filter_map(|d| d.aabb.map(|b| (d.key.as_deref(), b))).collect();
+        let cam = resolve_camera(&scene.camera, w as f32 / h as f32, &fit_bounds, &mut diags);
+        for d in &mut draws {
+            let v = sub3(d.center, cam.position);
+            d.depth = dot3(v, v);
+        }
+        let (su, casters) = pack_scene_uniforms(scene, &cam, &mut diags);
+        let map_size = casters.first().map(|l| l.shadow_map_size.clamp(256, 4096)).unwrap_or(1);
+        self.ensure_shadow_maps(map_size);
+        let env_maps = scene.environment.as_ref().and_then(|e| self.ibl.get(&self.device, &self.queue, e, &mut diags));
+        let env_u = EnvUniforms {
+            inv_view_proj: mat4_inverse(&su.view_proj),
+            intensity: scene.environment.as_ref().map(|e| e.intensity.max(0.0)).unwrap_or(0.0),
+            has_env: u32::from(env_maps.is_some()),
+            background: u32::from(env_maps.is_some() && scene.environment.as_ref().is_some_and(|e| e.background)),
+            max_lod: (SPEC_MIPS - 1) as f32,
+        };
+        let env = env_maps.unwrap_or_else(|| self.ibl.dummy.clone());
+        let scene_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_u"),
+            contents: bytemuck::bytes_of(&su),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_bg"),
+            layout: &self.scene_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buf.as_entire_binding() }],
+        });
+
         // Opaque first, then transparent back-to-front.
         draws.sort_by(|a, b| a.transparent.cmp(&b.transparent).then(if a.transparent {
             b.depth.total_cmp(&a.depth)
@@ -1431,6 +1446,9 @@ impl Wgpu3dRenderer {
         }
 
         let bgra = self.read_back(encoder, w, h)?;
+        let items: Vec<DiagItem> =
+            draws.iter().filter_map(|d| d.aabb.map(|aabb| DiagItem { source: d.src.clone(), aabb, flat: d.flat })).collect();
+        diags.extend(frame_diagnostics(&bgra, scene, &cam, &items));
         stats.render3d_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Rendered3d { bgra, diagnostics: diags, stats })
     }
@@ -1596,8 +1614,7 @@ fn hook_time() -> f32 {
     (now.as_secs_f64() % 86400.0) as f32
 }
 
-fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnostic>) -> (SceneUniforms, Vec<lightitup_protocol::Light3dSpec>) {
-    let cam = resolve_camera(&scene.camera, aspect);
+fn pack_scene_uniforms(scene: &Scene3dSpec, cam: &ResolvedCamera, diags: &mut Vec<Diagnostic>) -> (SceneUniforms, Vec<lightitup_protocol::Light3dSpec>) {
     let mut ambient = [0.0f32; 3];
     if let Some(c) = scene.ambient_color.as_deref() {
         let c = parse_color_linear(c, "ambientColor", diags);
@@ -1772,6 +1789,12 @@ mod tests {
         [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]]
     }
 
+    /// Diagnostics a test fixture should not produce. Bright test fixtures (tone mapping off,
+    /// white emissive) legitimately trigger the factual `frame_blown_out` warning, so it is ignored.
+    pub(crate) fn noisy(d: &[lightitup_protocol::Diagnostic]) -> Vec<&lightitup_protocol::Diagnostic> {
+        d.iter().filter(|d| d.code != "frame_blown_out").collect()
+    }
+
     pub(crate) fn srgb_byte_to_linear(b: u8) -> f32 {
         let c = b as f32 / 255.0;
         if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -1800,7 +1823,7 @@ mod tests {
             ..Default::default()
         };
         let out = r.render_scene(&scene, 128, 128).unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         let c = px(&out.bgra, 128, 64, 64);
         // Lambert: lin(#80)=0.216 × 3/π = 0.206, + GGX(F0 0.04, rough 1) ≈ 0.0095 → sRGB ≈ 127.
         assert!((c[2] as i32 - 127).abs() <= 6, "center {c:?}");

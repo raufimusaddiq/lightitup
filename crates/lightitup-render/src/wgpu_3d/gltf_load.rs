@@ -422,7 +422,7 @@ pub(crate) mod tests {
         let p = dir.join("tri.glb");
         std::fs::write(&p, glb(&doc, &bin)).unwrap();
         let out = r.render_scene(&scene_with(&p), 64, 64).unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         assert!(is_red(px(&out.bgra, 64, 32, 36)), "{:?}", px(&out.bgra, 64, 32, 36));
     }
 
@@ -435,7 +435,7 @@ pub(crate) mod tests {
         let p = dir.join("models").join("tri.gltf");
         std::fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
         let out = r.render_scene(&scene_with(&p), 64, 64).unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         assert!(is_red(px(&out.bgra, 64, 32, 36)));
     }
 

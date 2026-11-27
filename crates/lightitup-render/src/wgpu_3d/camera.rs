@@ -1,6 +1,6 @@
 //! Column-major matrix math, three.js-compatible transforms (Euler XYZ), camera projection, AABBs.
 
-use lightitup_protocol::{Camera3dSpec, Transform3dSpec};
+use lightitup_protocol::{Camera3dSpec, CameraKind, Diagnostic, Transform3dSpec};
 
 pub(crate) type M4 = [[f32; 4]; 4];
 
@@ -126,38 +126,96 @@ pub(crate) struct ResolvedCamera {
     pub position: [f32; 3],
 }
 
-/// Right-handed look-at + WebGPU (0..1 depth) perspective, three.js `PerspectiveCamera` semantics.
-pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32) -> ResolvedCamera {
-    let f = norm3(sub3(cam.target, cam.position));
-    let mut r = cross3(f, cam.up);
+fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> M4 {
+    let f = {
+        let d = sub3(target, eye);
+        if dot3(d, d) < 1e-12 { [0.0, 0.0, -1.0] } else { norm3(d) }
+    };
+    let mut r = cross3(f, up);
     if dot3(r, r) < 1e-6 {
         r = cross3(f, [0.0, 0.0, 1.0]);
     }
     let r = norm3(r);
     let u = cross3(r, f);
-    let view = [
+    [
         [r[0], u[0], -f[0], 0.0],
         [r[1], u[1], -f[1], 0.0],
         [r[2], u[2], -f[2], 0.0],
-        [-dot3(r, cam.position), -dot3(u, cam.position), dot3(f, cam.position), 1.0],
-    ];
-    let fov = cam.fov_deg.clamp(1.0, 170.0).to_radians();
-    let near = cam.near.max(0.001);
-    let far = cam.far.max(near + 0.01);
-    let y = 1.0 / (fov * 0.5).tan();
-    let x = y / aspect.max(0.01);
-    let proj = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, far / (near - far), -1.0], [0.0, 0.0, far * near / (near - far), 0.0]];
-    ResolvedCamera { view_proj: mat4_mul(&proj, &view), position: cam.position }
+        [-dot3(r, eye), -dot3(u, eye), dot3(f, eye), 1.0],
+    ]
 }
 
-#[allow(dead_code)] // fit/glTF use the rest (Tasks 11, 12)
+/// Right-handed look-at + WebGPU (0..1 depth) projection with three.js camera semantics.
+/// `fit` keeps the viewing direction and moves the camera so the selected meshes fill the view.
+pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32, bounds: &[(Option<&str>, Aabb)], diags: &mut Vec<Diagnostic>) -> ResolvedCamera {
+    let aspect = aspect.max(0.01);
+    let (mut position, mut target) = (cam.position, cam.target);
+    let near = cam.near.max(0.001);
+    let mut far = cam.far.max(near + 0.01);
+    let mut ortho_h = cam.ortho_height.max(1e-4);
+    let fov = cam.fov_deg.clamp(1.0, 170.0).to_radians();
+    if let Some(fit) = &cam.fit {
+        let unknown: Vec<&str> = fit
+            .targets
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !bounds.iter().any(|(k, _)| *k == Some(*t)))
+            .collect();
+        if !unknown.is_empty() {
+            diags.push(
+                Diagnostic::warning("unknown_fit_target", format!("camera.fit targets not found: {}", unknown.join(", ")))
+                    .with_hint("fit targets are mesh `key`s; omit targets to frame everything")
+                    .with_source("camera.fit"),
+            );
+        }
+        let sel = bounds
+            .iter()
+            .filter(|(k, _)| fit.targets.is_empty() || k.is_some_and(|k| fit.targets.iter().any(|t| t == k)))
+            .map(|(_, b)| *b)
+            .reduce(Aabb::union);
+        if let Some(b) = sel {
+            let center = [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, (b.min[2] + b.max[2]) * 0.5];
+            let r = (dot3(sub3(b.max, b.min), sub3(b.max, b.min))).sqrt().max(2e-3) * 0.5;
+            let f = {
+                let d = sub3(cam.target, cam.position);
+                if dot3(d, d) < 1e-12 { [0.0, 0.0, -1.0] } else { norm3(d) }
+            };
+            let pad = 1.0 + fit.padding.max(0.0);
+            let dist = match cam.kind {
+                CameraKind::Perspective => {
+                    let hfov = 2.0 * ((fov * 0.5).tan() * aspect).atan();
+                    r * pad / (fov.min(hfov) * 0.5).sin()
+                }
+                CameraKind::Orthographic => {
+                    ortho_h = 2.0 * r * pad * (1.0 / aspect).max(1.0);
+                    r * 2.0 + near + 1.0
+                }
+            };
+            position = [center[0] - f[0] * dist, center[1] - f[1] * dist, center[2] - f[2] * dist];
+            target = center;
+            far = far.max(dist + r * 2.0 + 1.0);
+        }
+    }
+    let view = look_at(position, target, cam.up);
+    let proj = match cam.kind {
+        CameraKind::Perspective => {
+            let y = 1.0 / (fov * 0.5).tan();
+            [[y / aspect, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, far / (near - far), -1.0], [0.0, 0.0, far * near / (near - far), 0.0]]
+        }
+        CameraKind::Orthographic => {
+            let (hh, hw) = (ortho_h * 0.5, ortho_h * 0.5 * aspect);
+            [[1.0 / hw, 0.0, 0.0, 0.0], [0.0, 1.0 / hh, 0.0, 0.0], [0.0, 0.0, 1.0 / (near - far), 0.0], [0.0, 0.0, near / (near - far), 1.0]]
+        }
+    };
+    ResolvedCamera { view_proj: mat4_mul(&proj, &view), position }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Aabb {
     pub min: [f32; 3],
     pub max: [f32; 3],
 }
 
-#[allow(dead_code)]
 impl Aabb {
     pub fn from_points(pts: impl IntoIterator<Item = [f32; 3]>) -> Option<Aabb> {
         let mut it = pts.into_iter();

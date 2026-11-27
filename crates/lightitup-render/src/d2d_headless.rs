@@ -73,6 +73,7 @@ pub struct D2dHeadlessRenderer {
     wgpu_3d: std::sync::Mutex<Option<crate::wgpu_3d::Wgpu3dRenderer>>,
     diagnostics: std::sync::Mutex<Vec<lightitup_protocol::Diagnostic>>,
     stats3d: std::sync::Mutex<Option<lightitup_protocol::Render3dStats>>,
+    gpu3d_disabled: bool,
     driver_kind: String,
     adapter_name: Option<String>,
 }
@@ -138,9 +139,56 @@ impl D2dHeadlessRenderer {
             wgpu_3d: std::sync::Mutex::new(None),
             diagnostics: std::sync::Mutex::new(Vec::new()),
             stats3d: std::sync::Mutex::new(None),
+            gpu3d_disabled: false,
             driver_kind,
             adapter_name,
         })
+    }
+
+    /// Renders one `Canvas3d` scene. A missing/lost GPU becomes a `gpu_unavailable` diagnostic and
+    /// `None` (the node draws nothing) so the rest of the 2D widget still renders.
+    fn render_3d_node(&self, scene: &lightitup_protocol::Scene3dSpec, w: u32, h: u32) -> Result<Option<Vec<u8>>, RenderError> {
+        let unavailable = |why: String| {
+            if let Ok(mut d) = self.diagnostics.lock() {
+                d.push(
+                    lightitup_protocol::Diagnostic::error("gpu_unavailable", format!("3D rendering is unavailable: {why}"))
+                        .with_hint("check `lightitup doctor` (gpu3d); the rest of the widget still renders"),
+                );
+            }
+            Ok(None)
+        };
+        if self.gpu3d_disabled {
+            return unavailable("disabled".into());
+        }
+        let mut slot = self.wgpu_3d.lock().map_err(|_| RenderError::Message("wgpu_3d mutex poisoned".into()))?;
+        if slot.is_none() {
+            match crate::wgpu_3d::Wgpu3dRenderer::new() {
+                Ok(r) => *slot = Some(r),
+                Err(e) => return unavailable(e.to_string()),
+            }
+        }
+        match slot.as_mut().expect("3d renderer").render_scene(scene, w, h) {
+            Ok(out) => {
+                self.record_stats3d(out.stats);
+                if let Ok(mut d) = self.diagnostics.lock() {
+                    d.extend(out.diagnostics);
+                }
+                Ok(Some(out.bgra))
+            }
+            Err(e) => {
+                // Device lost or similar: drop the renderer so the next frame recreates it.
+                *slot = None;
+                unavailable(e.to_string())
+            }
+        }
+    }
+
+    /// A renderer whose 3D path always reports `gpu_unavailable` (tests only).
+    #[cfg(test)]
+    pub fn unavailable_for_test() -> Self {
+        let mut r = Self::new().expect("renderer");
+        r.gpu3d_disabled = true;
+        r
     }
 
     /// Drains diagnostics produced by 3D rendering since the last call.
@@ -939,23 +987,14 @@ impl D2dHeadlessRenderer {
                 if let Some(scene) = &n.node.scene3d
                     && n.width >= 1.0
                     && n.height >= 1.0
+                    && let Some(bgra) = self.render_3d_node(
+                        scene,
+                        n.width.ceil().clamp(1.0, 4096.0) as u32,
+                        n.height.ceil().clamp(1.0, 4096.0) as u32,
+                    )?
                 {
                     let w_px = n.width.ceil().clamp(1.0, 4096.0) as u32;
                     let h_px = n.height.ceil().clamp(1.0, 4096.0) as u32;
-                    let bgra = {
-                        let mut slot = self.wgpu_3d.lock().map_err(|_| {
-                            RenderError::Message("wgpu_3d mutex poisoned".into())
-                        })?;
-                        if slot.is_none() {
-                            *slot = Some(crate::wgpu_3d::Wgpu3dRenderer::new()?);
-                        }
-                        let out = slot.as_mut().unwrap().render_scene(scene, w_px, h_px)?;
-                        self.record_stats3d(out.stats);
-                        if let Ok(mut d) = self.diagnostics.lock() {
-                            d.extend(out.diagnostics);
-                        }
-                        out.bgra
-                    };
                     let props = D2D1_BITMAP_PROPERTIES1 {
                         pixelFormat: D2D1_PIXEL_FORMAT {
                             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2315,6 +2354,7 @@ mod tests {
                 ..Default::default()
             },
             scene3d: Some(lightitup_protocol::Scene3dSpec {
+                lights: vec![lightitup_protocol::Light3dSpec { intensity: 3.0, ..Default::default() }],
                 meshes: vec![lightitup_protocol::Mesh3dSpec {
                     primitive: "icosphere".into(),
                     color: "#7aa2f7".into(),
@@ -2338,6 +2378,51 @@ mod tests {
         let stats = renderer.take_stats3d().expect("3d stats recorded");
         assert!(stats.draw_calls >= 1 && stats.render3d_ms > 0.0, "{stats:?}");
         assert!(renderer.take_stats3d().is_none(), "take_stats3d drains");
-        assert!(renderer.take_diagnostics().is_empty());
+        let d = renderer.take_diagnostics();
+        assert!(d.iter().all(|d| d.code == "frame_blown_out"), "{d:?}");
+    }
+
+    fn canvas3d_with_text(w: f32, h: f32) -> WidgetNode {
+        WidgetNode {
+            kind: NodeKind::Box,
+            style: StyleProps { width: Some(ScalarOrPx::Px(120.0)), height: Some(ScalarOrPx::Px(60.0)), ..Default::default() },
+            children: vec![
+                WidgetNode {
+                    kind: NodeKind::Text,
+                    text: Some("HELLO".into()),
+                    style: StyleProps { color: Some("#ffffff".into()), font_size: Some(24.0), ..Default::default() },
+                    ..Default::default()
+                },
+                WidgetNode {
+                    kind: NodeKind::Canvas3d,
+                    width: Some(w),
+                    height: Some(h),
+                    scene3d: Some(lightitup_protocol::Scene3dSpec { meshes: vec![Default::default()], ..Default::default() }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn zero_size_canvas_renders_nothing_without_panic() {
+        let renderer = D2dHeadlessRenderer::new().expect("renderer");
+        let layout = crate::compute_layout(&canvas3d_with_text(0.0, 0.0), 120.0, 60.0, &renderer).unwrap();
+        assert!(renderer.render_to_png(&layout).is_ok());
+    }
+
+    #[test]
+    fn canvas3d_without_gpu_still_renders_2d_text() {
+        let renderer = D2dHeadlessRenderer::unavailable_for_test();
+        let layout = crate::compute_layout(&canvas3d_with_text(40.0, 40.0), 120.0, 60.0, &renderer).unwrap();
+        let png = renderer.render_to_png(&layout).expect("2D still renders");
+        let dec = png::Decoder::new(Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert!(buf.chunks_exact(4).filter(|p| p[3] > 200).count() > 20, "text pixels present");
+        let d = renderer.take_diagnostics();
+        assert!(d.iter().any(|d| d.code == "gpu_unavailable"), "{d:?}");
     }
 }

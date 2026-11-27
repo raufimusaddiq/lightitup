@@ -139,7 +139,7 @@ mod tests {
     fn box_casts_shadow_on_ground() {
         let Some(mut r) = gpu() else { return };
         let out = r.render_scene(&ground_scene(true, true), 128, 128).unwrap();
-        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
         // World x = −0.4 lies in the shadow beside the box; x = +1.2 is open ground.
         let shadowed = px(&out.bgra, 128, 52, 64)[2] as f32;
         let lit = px(&out.bgra, 128, 99, 64)[2] as f32;

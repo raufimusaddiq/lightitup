@@ -1,16 +1,62 @@
 # LightItUp Agent Co-Design Guide
 
-1. **Zero Aesthetic Lock-In:** Widgets start completely transparent (`background` unset unless specified). Design minimal floating typography, frosted glass cards, terminal HUDs, or `<canvas>` vector gauges freely.
-2. **Authoring:** Export a default function component in `.tsx`/`.jsx`/`.js`:
+1. **Zero Aesthetic or Aspect-Ratio Lock-In:** Widgets start completely transparent (`background` unset unless specified). Never default blindly to a landscape card — pick whatever silhouette fits the idea:
+   - **Cardless floating 3D object** directly on the desktop wallpaper (`backdrop = "none"`, `click_through = "transparent"`, `ctx.clear(null)`, no root `background` or border — e.g. a `260×260` sculpture, dial, or diorama floating in open air).
+   - **Tall vertical wallpaper rail** (e.g. `320×780` zero-card Rainmeter-style weather/calendar/system column using `textShadow`).
+   - **Ultra-wide dock / ticker strip** (e.g. `640×88`), **compact square badge** (`180×180`), or **frosted split card** (`backdrop = "frosted"`).
+2. **Widget Bundle Layout & `widget.toml` Manifest Schema** (self-contained — no need to inspect external examples):
+   Each widget is a folder with `widget.toml` + its entry file (default `src/widget.tsx`), plus optional `assets/` (for `asset://` images/HDRIs/glTF) and `fonts/` (private `.ttf`/`.otf` fonts auto-loaded for the widget).
+
+```toml
+id = "my-widget"                  # required, unique slug (a-z, 0-9, -, _)
+name = "My Widget"                # required display name
+version = "0.2.0"                 # optional (default "0.1.0")
+runtime = "js"                    # "js" (default) | "process" | "declarative" | "webview"
+entry = "src/widget.tsx"          # required relative path
+groups = ["desktop"]              # optional group tags for batch show/hide/toggle
+
+[window]
+width = 280                       # required > 0 (any shape: square, tall, wide, or card)
+height = 280                      # required > 0
+dynamic_size = false              # true auto-fits content; false locks to width x height
+monitor = "primary"               # "primary" or 0-based monitor index
+anchor = "top-right"              # top-left|top|top-right|left|center|right|bottom-left|bottom|bottom-right
+self_anchor = ["100%", "0%"]      # ["0%"|"50%"|"100%"|px, ...]
+offset = [-24, 24]                # [dx, dy] in px
+layer = "desktop"                 # "desktop" | "normal" | "topmost" | "stay_topmost"
+click_through = "transparent"     # "transparent" (default) | "never" | "always"
+backdrop = "none"                 # "none" (default, transparent) | "frosted" | "acrylic" | "mica"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+# Optional datasources (`useSource(topic)` reads them):
+[[sources]]
+id = "time"
+kind = "builtin"                  # builtin | http | fs | stream | shm | command | script
+topic = "system.time"             # builtin topics listed in SourceTopic (widget.d.ts)
+interval_ms = 1000                # poll interval; e.g. 100-500 for smooth 3D motion
+
+# Optional actions (`useAction(id)` invokes them):
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"                  # builtin | fs | http | command | emit | process
+op = "audio.toggle_mute"
+
+[permissions]
+sources = ["system.time"]         # declare subscribed topics; add network/fs_read/fs_write/actions as needed
+```
+
+3. **Authoring (`src/widget.tsx`):** Export a default function component in `.tsx`/`.jsx`/`.js`:
    - 2D Elements: `<div>`, `<span>`, `<p>`, `<canvas>`, `<svg>`, `<img />`, `<slider />`, `<input />`.
    - 3D (`wgpu` DX12): `<canvas3d width={W} height={H} draw={(ctx) => ...} />` (see **3D** below), plus `<shader wgsl="..." time={...} uniforms={[...]} audioBands={[...]} />` for fullscreen WGSL backgrounds.
-   - Styling: Mix utility classes (`className="flex flex-col gap-2 p-4 rounded-2xl bg-black/60"`) and CSS-like `style={{ ... }}` (gradients, `_hover`, springs). Inline `style` overrides `className`.
-   - Data: Read live or mocked topics with `useSource("system.time")`, `useSource("system.cpu")`, etc.
-3. **Closed-Loop Verification:** Always run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (with `--mock` overrides for edge cases) and inspect the PNG + `clippedNodes` before presenting to the user.
-4. **Compositing & 2D-over-3D Cohesion:**
+   - Styling: Mix utility classes (`className="flex flex-col gap-2 p-4"`) and CSS-like `style={{ ... }}` (gradients, `textShadow`, `_hover`, springs). Inline `style` overrides `className`.
+   - Data & State: `useSource(topic)`, `useState(init)`, `usePersistedState(key, init)`, `useAction(id)`, `useTheme()`.
+4. **Closed-Loop Verification:** Always run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (add `--wallpaper` when designing transparent wallpaper overlays; use `--mock` for edge cases) and inspect the PNG + `clippedNodes` + `diagnostics` before finishing.
+5. **Compositing & 2D-over-3D Cohesion:**
    - `backdropBlur: "frosted"` blurs the **Windows desktop wallpaper behind the window** (`HostBackdropBrush`), *not* sibling `<canvas3d>` or `<shader>` layers inside the same widget.
    - When overlaying 2D readouts on a full-bleed `<canvas3d>`/`<shader>` scene or directly on a transparent wallpaper (`backdrop = "none"`), avoid slapping a hard-bordered dark box on top of the 3D subject. Prefer **frameless borderless typography with `textShadow`** (e.g. `textShadow: "0 1px 3px rgba(0,0,0,0.8)"`, rendered natively in Direct2D) placed in open negative space or over a subtle edge scrim — or use a clean side-by-side split layout (`flexDirection: "row"`) when framing inside a frosted card.
-5. **Built-in OS Actions (`[[actions]]` `kind = "builtin"`):** Prefer native ops over shelling out: `audio.set_volume`, `audio.adjust_volume`, `audio.toggle_mute`, `display.set_brightness`, `display.adjust_brightness`, `media.play_pause`, `media.next`, `media.prev`, `os.wifi_toggle`, `os.wifi_set`, `os.bluetooth_toggle`, `os.bluetooth_set`, `os.clipboard_set`, `os.launch`, `os.empty_recycle_bin`, `os.lock`.
+6. **Built-in OS Actions (`[[actions]]` `kind = "builtin"`):** Prefer native ops over shelling out: `audio.set_volume`, `audio.adjust_volume`, `audio.toggle_mute`, `display.set_brightness`, `display.adjust_brightness`, `media.play_pause`, `media.next`, `media.prev`, `os.wifi_toggle`, `os.wifi_set`, `os.bluetooth_toggle`, `os.bluetooth_set`, `os.clipboard_set`, `os.launch`, `os.empty_recycle_bin`, `os.lock`.
 
 ## 3D (`<canvas3d>`, native wgpu)
 

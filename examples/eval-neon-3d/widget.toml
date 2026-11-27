@@ -1,0 +1,48 @@
+id = "eval-neon-3d"
+name = "Aether Neon Chronograph 3D"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "3d", "neon"]
+
+[window]
+width = 480
+height = 270
+dynamic_size = false
+monitor = "primary"
+anchor = "center"
+self_anchor = ["50%", "50%"]
+offset = [0, 0]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "frosted"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1000
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 2000
+
+[[sources]]
+id = "gpu"
+kind = "builtin"
+topic = "system.gpu"
+interval_ms = 2000
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory", "system.gpu"]

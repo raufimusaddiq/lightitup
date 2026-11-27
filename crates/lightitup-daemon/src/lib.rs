@@ -11,6 +11,11 @@ pub mod state;
 pub mod ui_thread;
 pub mod webhook;
 
+/// Serializes tests that measure process-wide memory or spin up GPU/daemon state,
+/// so one test's device init can't inflate another's working-set window.
+#[cfg(test)]
+pub(crate) static HEAVY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use bundle::{
     BUNDLE_FORMAT, BundleFileEntry, BundleReport, LiupBundleArchive, export_liup_bundle,
     import_liup_bundle,

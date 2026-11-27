@@ -3156,6 +3156,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_named_pipe_lifecycle_upsert_move_inspect_rollback_stop() {
+        let _heavy = crate::HEAVY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let nonce = Local::now().timestamp_nanos_opt().unwrap_or(1);
         let pipe_name = format!(r"\\.\pipe\lightitup_test_{nonce}");
         let temp_dir = std::env::temp_dir().join(format!("lightitup-daemon-test-{nonce}"));
@@ -3375,6 +3376,7 @@ actions = ["toggle_todo"]
 
     #[tokio::test]
     async fn soak_test_daemon_upsert_remove_cycles_bound_working_set() {
+        let _heavy = crate::HEAVY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let nonce = Local::now().timestamp_nanos_opt().unwrap_or(2);
         let pipe_name = format!(r"\\.\pipe\lightitup_soak_{nonce}");
         let temp_dir = std::env::temp_dir().join(format!("lightitup-daemon-soak-{nonce}"));

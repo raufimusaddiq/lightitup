@@ -619,6 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn showcase_draft_endpoint_renders_2d_and_3d_canvas_and_blocks_external_origin() {
+        let _heavy = crate::HEAVY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!origin_is_loopback(Some("https://evil.example")));
         assert!(origin_is_loopback(Some("http://127.0.0.1:7780")));
         assert!(origin_is_loopback(None));

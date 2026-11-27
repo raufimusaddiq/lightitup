@@ -2292,7 +2292,7 @@ mod tests {
                 meshes: vec![lightitup_protocol::Mesh3dSpec {
                     primitive: "icosphere".into(),
                     color: "#7aa2f7".into(),
-                    metallic: 0.6,
+                    metalness: 0.6,
                     roughness: 0.3,
                     ..Default::default()
                 }],

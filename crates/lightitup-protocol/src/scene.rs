@@ -327,64 +327,106 @@ fn default_canvas_font_size() -> f32 {
     12.0
 }
 
-fn default_ambient_intensity() -> f32 {
-    0.35
+/// Severity of an agent-facing diagnostic.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    #[default]
+    Warning,
 }
 
-fn default_cam_pos() -> [f32; 3] {
-    [0.0, 1.6, 4.2]
+/// Factual, actionable problem report surfaced to authoring agents (preview, MCP, showcase).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub hint: Option<String>,
+    pub source: Option<String>,
 }
 
-fn default_cam_up() -> [f32; 3] {
-    [0.0, 1.0, 0.0]
+impl Diagnostic {
+    pub fn error(code: &str, message: impl Into<String>) -> Self {
+        Self { severity: Severity::Error, code: code.into(), message: message.into(), ..Default::default() }
+    }
+    pub fn warning(code: &str, message: impl Into<String>) -> Self {
+        Self { severity: Severity::Warning, code: code.into(), message: message.into(), ..Default::default() }
+    }
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
 }
 
-fn default_fov_deg() -> f32 {
-    42.0
+/// Per-frame 3D render statistics reported by previews.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Render3dStats {
+    pub triangles: u64,
+    pub draw_calls: u32,
+    pub render3d_ms: f64,
 }
 
-fn default_near() -> f32 {
-    0.05
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToneMapping {
+    None,
+    #[default]
+    Neutral,
+    Aces,
+    Agx,
+    Reinhard,
 }
 
-fn default_far() -> f32 {
-    100.0
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Environment3dSpec {
+    pub map: Option<String>,
+    pub wgsl: Option<String>,
+    pub intensity: f32,
+    pub background: bool,
+    pub rotation_deg: f32,
 }
 
-fn default_light_pos() -> [f32; 3] {
-    [3.0, 5.0, 4.0]
+impl Default for Environment3dSpec {
+    fn default() -> Self {
+        Self { map: None, wgsl: None, intensity: 1.0, background: false, rotation_deg: 0.0 }
+    }
 }
 
-fn default_white() -> String {
-    "#ffffff".to_string()
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Bloom3dSpec {
+    pub threshold: f32,
+    pub strength: f32,
+    pub radius: f32,
 }
 
-fn default_one() -> f32 {
-    1.0
+impl Default for Bloom3dSpec {
+    fn default() -> Self {
+        Self { threshold: 1.0, strength: 0.5, radius: 0.5 }
+    }
 }
 
-fn default_light_kind() -> String {
-    "directional".to_string()
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Fog3dSpec {
+    pub color: String,
+    pub density: Option<f32>,
+    pub near: Option<f32>,
+    pub far: Option<f32>,
 }
 
-fn default_primitive() -> String {
-    "cube".to_string()
-}
-
-fn default_scale() -> [f32; 3] {
-    [1.0, 1.0, 1.0]
-}
-
-fn default_mesh_color() -> String {
-    "#ff5a36".to_string()
-}
-
-fn default_metallic() -> f32 {
-    0.2
-}
-
-fn default_roughness() -> f32 {
-    0.45
+impl Default for Fog3dSpec {
+    fn default() -> Self {
+        Self { color: "#ffffff".into(), density: None, near: None, far: None }
+    }
 }
 
 /// Hardware-accelerated 3D (`wgpu` DX12 + WGSL) scene description for `<canvas3d>`, `<scene3d>`, and `<shader>`.
@@ -393,12 +435,20 @@ fn default_roughness() -> f32 {
 pub struct Scene3dSpec {
     pub clear_color: Option<String>,
     pub ambient_color: Option<String>,
-    #[serde(default = "default_ambient_intensity")]
     pub ambient_intensity: f32,
     pub camera: Camera3dSpec,
     pub lights: Vec<Light3dSpec>,
     pub meshes: Vec<Mesh3dSpec>,
     pub shader: Option<Shader3dSpec>,
+    pub environment: Option<Environment3dSpec>,
+    pub tone_mapping: ToneMapping,
+    pub exposure: f32,
+    pub bloom: Option<Bloom3dSpec>,
+    pub fog: Option<Fog3dSpec>,
+    /// Diagnostics recorded by the JS recorder; drained into preview reports.
+    pub diagnostics: Vec<Diagnostic>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
 }
 
 impl Default for Scene3dSpec {
@@ -406,107 +456,265 @@ impl Default for Scene3dSpec {
         Self {
             clear_color: None,
             ambient_color: None,
-            ambient_intensity: default_ambient_intensity(),
+            ambient_intensity: 0.0,
             camera: Camera3dSpec::default(),
             lights: Vec::new(),
             meshes: Vec::new(),
             shader: None,
+            environment: None,
+            tone_mapping: ToneMapping::Neutral,
+            exposure: 1.0,
+            bloom: None,
+            fog: None,
+            diagnostics: Vec::new(),
+            width: None,
+            height: None,
         }
     }
 }
 
-/// Perspective camera configuration for a `Scene3dSpec`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraKind {
+    #[default]
+    Perspective,
+    Orthographic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraFit {
+    /// Mesh keys to frame; empty frames every mesh.
+    pub targets: Vec<String>,
+    pub padding: f32,
+}
+
+impl Default for CameraFit {
+    fn default() -> Self {
+        Self { targets: Vec::new(), padding: 0.1 }
+    }
+}
+
+/// Camera configuration for a `Scene3dSpec` (three.js `PerspectiveCamera` defaults).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Camera3dSpec {
-    #[serde(default = "default_cam_pos")]
     pub position: [f32; 3],
     pub target: [f32; 3],
-    #[serde(default = "default_cam_up")]
     pub up: [f32; 3],
-    #[serde(default = "default_fov_deg")]
+    #[serde(alias = "fov")]
     pub fov_deg: f32,
-    #[serde(default = "default_near")]
     pub near: f32,
-    #[serde(default = "default_far")]
     pub far: f32,
+    #[serde(rename = "type")]
+    pub kind: CameraKind,
+    /// Visible world height for orthographic cameras.
+    pub ortho_height: f32,
+    pub fit: Option<CameraFit>,
 }
 
 impl Default for Camera3dSpec {
     fn default() -> Self {
         Self {
-            position: default_cam_pos(),
+            position: [0.0, 0.0, 5.0],
             target: [0.0, 0.0, 0.0],
-            up: default_cam_up(),
-            fov_deg: default_fov_deg(),
-            near: default_near(),
-            far: default_far(),
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 50.0,
+            near: 0.05,
+            far: 100.0,
+            kind: CameraKind::Perspective,
+            ortho_height: 2.0,
+            fit: None,
         }
     }
 }
 
-/// Dynamic directional or point light source for a `Scene3dSpec`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LightKind {
+    #[default]
+    Directional,
+    Point,
+    Spot,
+    Hemisphere,
+    Ambient,
+}
+
+/// Light source for a `Scene3dSpec` (three.js physical units).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Light3dSpec {
-    #[serde(default = "default_light_pos")]
     pub position: [f32; 3],
-    #[serde(default = "default_white")]
     pub color: String,
-    #[serde(default = "default_one")]
     pub intensity: f32,
-    #[serde(default = "default_light_kind")]
-    pub kind: String,
+    pub kind: LightKind,
+    pub target: [f32; 3],
+    /// Point/spot cutoff distance; 0 = infinite.
+    pub distance: f32,
+    pub decay: f32,
+    pub angle_deg: f32,
+    pub penumbra: f32,
+    pub ground_color: Option<String>,
+    pub cast_shadow: bool,
+    pub shadow_bias: f32,
+    pub shadow_normal_bias: f32,
+    pub shadow_radius: f32,
+    pub shadow_map_size: u32,
 }
 
 impl Default for Light3dSpec {
     fn default() -> Self {
         Self {
-            position: default_light_pos(),
-            color: default_white(),
-            intensity: default_one(),
-            kind: default_light_kind(),
+            position: [3.0, 5.0, 4.0],
+            color: "#ffffff".into(),
+            intensity: 1.0,
+            kind: LightKind::Directional,
+            target: [0.0, 0.0, 0.0],
+            distance: 0.0,
+            decay: 2.0,
+            angle_deg: 60.0,
+            penumbra: 0.0,
+            ground_color: None,
+            cast_shadow: false,
+            shadow_bias: -0.0005,
+            shadow_normal_bias: 0.02,
+            shadow_radius: 1.0,
+            shadow_map_size: 2048,
         }
     }
 }
 
-/// Procedural 3D mesh primitive instance inside a `Scene3dSpec`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    #[default]
+    Front,
+    Back,
+    Double,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Geometry3dSpec {
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Transform3dSpec {
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+impl Default for Transform3dSpec {
+    fn default() -> Self {
+        Self { position: [0.0; 3], rotation_deg: [0.0; 3], scale: [1.0; 3] }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Instance3dSpec {
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub color: Option<String>,
+}
+
+impl Default for Instance3dSpec {
+    fn default() -> Self {
+        Self { position: [0.0; 3], rotation_deg: [0.0; 3], scale: [1.0; 3], color: None }
+    }
+}
+
+/// Mesh instance inside a `Scene3dSpec` (three.js `MeshStandardMaterial` semantics).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Mesh3dSpec {
-    #[serde(default = "default_primitive")]
+    pub key: Option<String>,
     pub primitive: String,
     pub position: [f32; 3],
     pub rotation_deg: [f32; 3],
-    #[serde(default = "default_scale")]
     pub scale: [f32; 3],
-    #[serde(default = "default_mesh_color")]
     pub color: String,
     pub emissive: Option<String>,
-    #[serde(default = "default_metallic")]
-    pub metallic: f32,
-    #[serde(default = "default_roughness")]
+    pub emissive_intensity: f32,
+    #[serde(alias = "metallic")]
+    pub metalness: f32,
     pub roughness: f32,
-    #[serde(default = "default_one")]
     pub opacity: f32,
+    pub transparent: bool,
+    pub side: Side,
     pub wireframe: bool,
     pub segments: Option<u32>,
+    pub map: Option<String>,
+    pub normal_map: Option<String>,
+    pub roughness_map: Option<String>,
+    pub metalness_map: Option<String>,
+    pub emissive_map: Option<String>,
+    pub ao_map: Option<String>,
+    pub normal_scale: f32,
+    /// Agent WGSL surface hook (`fn surface(s: SurfaceIn) -> Surface`).
+    pub wgsl: Option<String>,
+    pub uniforms: Vec<f32>,
+    pub radius: Option<f32>,
+    pub height: Option<f32>,
+    pub width: Option<f32>,
+    pub depth: Option<f32>,
+    pub tube: Option<f32>,
+    pub inner_radius: Option<f32>,
+    pub geometry: Option<Geometry3dSpec>,
+    pub model: Option<String>,
+    pub instances: Vec<Instance3dSpec>,
+    /// Group transforms, outermost first.
+    pub parents: Vec<Transform3dSpec>,
+    pub cast_shadow: bool,
+    pub receive_shadow: bool,
 }
 
 impl Default for Mesh3dSpec {
     fn default() -> Self {
         Self {
-            primitive: default_primitive(),
-            position: [0.0, 0.0, 0.0],
-            rotation_deg: [0.0, 0.0, 0.0],
-            scale: default_scale(),
-            color: default_mesh_color(),
+            key: None,
+            primitive: "box".into(),
+            position: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            color: "#ffffff".into(),
             emissive: None,
-            metallic: default_metallic(),
-            roughness: default_roughness(),
-            opacity: default_one(),
+            emissive_intensity: 1.0,
+            metalness: 0.0,
+            roughness: 1.0,
+            opacity: 1.0,
+            transparent: false,
+            side: Side::Front,
             wireframe: false,
             segments: None,
+            map: None,
+            normal_map: None,
+            roughness_map: None,
+            metalness_map: None,
+            emissive_map: None,
+            ao_map: None,
+            normal_scale: 1.0,
+            wgsl: None,
+            uniforms: Vec::new(),
+            radius: None,
+            height: None,
+            width: None,
+            depth: None,
+            tube: None,
+            inner_radius: None,
+            geometry: None,
+            model: None,
+            instances: Vec::new(),
+            parents: Vec::new(),
+            cast_shadow: false,
+            receive_shadow: false,
         }
     }
 }
@@ -594,12 +802,13 @@ mod tests {
                     position: [4.0, 6.0, 3.0],
                     color: "#ff5a36".into(),
                     intensity: 1.4,
-                    kind: "point".into(),
+                    kind: LightKind::Point,
+                    ..Default::default()
                 }],
                 meshes: vec![Mesh3dSpec {
                     primitive: "torus".into(),
                     rotation_deg: [25.0, 45.0, 0.0],
-                    metallic: 0.85,
+                    metalness: 0.85,
                     roughness: 0.2,
                     ..Default::default()
                 }],
@@ -609,6 +818,7 @@ mod tests {
                     uniforms: vec![0.42],
                     audio_bands: vec![0.1, 0.2],
                 }),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -616,5 +826,57 @@ mod tests {
         let raw = serde_json::to_string(&node).expect("serialize 3d");
         let back: WidgetNode = serde_json::from_str(&raw).expect("deserialize 3d");
         assert_eq!(node, back);
+    }
+
+    #[test]
+    fn parses_v010_scene_json_with_aliases() {
+        let raw = r#"{"camera":{"position":[0,0,5],"fov":30},"lights":[{"position":[1,2,3],"kind":"point"}],
+                      "meshes":[{"primitive":"sphere","metallic":0.7}]}"#;
+        let s: Scene3dSpec = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.camera.fov_deg, 30.0);
+        assert_eq!(s.lights[0].kind, LightKind::Point);
+        assert_eq!(s.meshes[0].metalness, 0.7);
+        assert_eq!(s.ambient_intensity, 0.0);
+        assert_eq!(s.tone_mapping, ToneMapping::Neutral);
+    }
+
+    #[test]
+    fn mesh_defaults_match_three_standard_material() {
+        let m = Mesh3dSpec::default();
+        assert_eq!((m.color.as_str(), m.roughness, m.metalness), ("#ffffff", 1.0, 0.0));
+        assert!(!m.cast_shadow && !m.receive_shadow);
+    }
+
+    #[test]
+    fn diagnostic_severity_serializes_lowercase() {
+        let d = Diagnostic {
+            severity: Severity::Error,
+            code: "x".into(),
+            message: "m".into(),
+            hint: None,
+            source: None,
+        };
+        assert!(serde_json::to_string(&d).unwrap().contains(r#""severity":"error""#));
+    }
+
+    #[test]
+    fn parses_new_scene_fields_camelcase() {
+        let raw = r#"{"toneMapping":"agx","exposure":1.5,"camera":{"type":"orthographic","orthoHeight":3,"fit":{"targets":["a"]}},
+                      "environment":{"wgsl":"fn sky(d: vec3f) -> vec3f { return d; }","background":true},
+                      "lights":[{"kind":"spot","angleDeg":30,"castShadow":true}],
+                      "meshes":[{"key":"a","primitive":"model","model":"asset://m.glb","normalMap":"asset://n.png",
+                                 "instances":[{"position":[1,0,0]}],"parents":[{"position":[0,1,0]}],"side":"double"}]}"#;
+        let s: Scene3dSpec = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.tone_mapping, ToneMapping::Agx);
+        assert_eq!(s.camera.kind, CameraKind::Orthographic);
+        assert_eq!(s.camera.fit.as_ref().unwrap().padding, 0.1);
+        assert!(s.environment.as_ref().unwrap().background);
+        assert_eq!(s.lights[0].kind, LightKind::Spot);
+        assert_eq!(s.lights[0].shadow_map_size, 2048);
+        let m = &s.meshes[0];
+        assert_eq!(m.side, Side::Double);
+        assert_eq!(m.instances[0].scale, [1.0, 1.0, 1.0]);
+        assert_eq!(m.parents[0].scale, [1.0, 1.0, 1.0]);
+        assert_eq!(m.normal_map.as_deref(), Some("asset://n.png"));
     }
 }

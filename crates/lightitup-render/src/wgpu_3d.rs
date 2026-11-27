@@ -860,13 +860,15 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32) -> SceneUniforms {
                 position: [4.0, 6.0, 5.0],
                 color: "#ffffff".into(),
                 intensity: 1.25,
-                kind: "directional".into(),
+                kind: lightitup_protocol::LightKind::Directional,
+                ..Default::default()
             },
             lightitup_protocol::Light3dSpec {
                 position: [-4.0, -2.0, -3.0],
                 color: "#89b4fa".into(),
                 intensity: 0.45,
-                kind: "directional".into(),
+                kind: lightitup_protocol::LightKind::Directional,
+                ..Default::default()
             },
         ];
         &default_lights[..]
@@ -878,7 +880,7 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32) -> SceneUniforms {
     let mut light_colors = [[0.0f32; 4]; 4];
     let count = lights.len().min(4);
     for (i, l) in lights.iter().take(4).enumerate() {
-        let is_point = if l.kind.eq_ignore_ascii_case("point") {
+        let is_point = if l.kind == lightitup_protocol::LightKind::Point {
             1.0
         } else {
             0.0
@@ -919,7 +921,7 @@ fn pack_mesh_uniforms(m: &Mesh3dSpec) -> MeshUniforms {
         normal_c2: nc2,
         base_color: [col.r, col.g, col.b, (col.a * m.opacity).clamp(0.0, 1.0)],
         emissive: [em.r, em.g, em.b, em.a],
-        material: [m.metallic, m.roughness, 0.0, 0.0],
+        material: [m.metalness, m.roughness, 0.0, 0.0],
     }
 }
 
@@ -1366,17 +1368,19 @@ mod tests {
                 position: [3.0, 4.0, 3.0],
                 color: "#ffffff".into(),
                 intensity: 1.4,
-                kind: "directional".into(),
+                kind: lightitup_protocol::LightKind::Directional,
+                ..Default::default()
             }],
             meshes: vec![Mesh3dSpec {
                 primitive: "torus".into(),
                 rotation_deg: [28.0, 35.0, 0.0],
                 color: "#ff5a36".into(),
-                metallic: 0.7,
+                metalness: 0.7,
                 roughness: 0.25,
                 ..Default::default()
             }],
             shader: None,
+            ..Default::default()
         };
         let bgra = renderer.render_scene_bgra(&scene, 128, 128).expect("torus render");
         assert_eq!(bgra.len(), 128 * 128 * 4);

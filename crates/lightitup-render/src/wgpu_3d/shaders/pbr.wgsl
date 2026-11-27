@@ -35,6 +35,15 @@ struct MeshU {
 
 @group(0) @binding(0) var<uniform> scene: SceneU;
 @group(1) @binding(0) var<uniform> mesh: MeshU;
+@group(2) @binding(0) var mat_sampler: sampler;
+@group(2) @binding(1) var map_tex: texture_2d<f32>;        // sRGB
+@group(2) @binding(2) var normal_tex: texture_2d<f32>;     // linear, tangent space
+@group(2) @binding(3) var roughness_tex: texture_2d<f32>;  // linear, G channel
+@group(2) @binding(4) var metalness_tex: texture_2d<f32>;  // linear, B channel
+@group(2) @binding(5) var emissive_tex: texture_2d<f32>;   // sRGB
+@group(2) @binding(6) var ao_tex: texture_2d<f32>;         // linear, R channel
+
+const FLAG_NORMAL_MAP: u32 = 1u;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -85,15 +94,35 @@ struct Surface {
     ao: f32,
 };
 
+fn tbn_normal(n: vec3<f32>, tangent: vec4<f32>, ts: vec3<f32>) -> vec3<f32> {
+    let t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
+    let b = cross(n, t) * tangent.w;
+    return normalize(t * ts.x + b * ts.y + n * ts.z);
+}
+
+// Standard material (factors × maps) at this pixel. Sampled once in uniform control flow in
+// `fs_main`, so hooks may call `default_surface` anywhere (even inside branches).
+var<private> standard_surface: Surface;
+
 fn default_surface(s: SurfaceIn) -> Surface {
+    return standard_surface;
+}
+
+fn sample_standard(s: SurfaceIn) -> Surface {
     var o: Surface;
-    o.albedo = mesh.base_color.rgb;
-    o.alpha = mesh.base_color.a;
+    let base = textureSample(map_tex, mat_sampler, s.uv);
+    o.albedo = mesh.base_color.rgb * base.rgb;
+    o.alpha = mesh.base_color.a * base.a;
+    o.roughness = mesh.material.y * textureSample(roughness_tex, mat_sampler, s.uv).g;
+    o.metalness = mesh.material.x * textureSample(metalness_tex, mat_sampler, s.uv).b;
+    o.emissive = mesh.emissive.rgb * textureSample(emissive_tex, mat_sampler, s.uv).rgb;
+    o.ao = textureSample(ao_tex, mat_sampler, s.uv).r;
+    var ts = textureSample(normal_tex, mat_sampler, s.uv).xyz * 2.0 - 1.0;
+    ts = vec3<f32>(ts.xy * mesh.material.z, ts.z);
     o.normal = s.normal;
-    o.roughness = mesh.material.y;
-    o.metalness = mesh.material.x;
-    o.emissive = mesh.emissive.rgb;
-    o.ao = 1.0;
+    if ((u32(mesh.material.w) & FLAG_NORMAL_MAP) != 0u) {
+        o.normal = tbn_normal(s.normal, s.tangent, ts);
+    }
     return o;
 }
 
@@ -146,6 +175,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     si.view_dir = v;
     si.time = scene.camera_pos.w;
     si.params = mesh.params;
+    standard_surface = sample_standard(si);
     let s = surface(si);
 
     let n = normalize(s.normal);

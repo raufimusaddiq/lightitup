@@ -11,10 +11,12 @@ use wgpu::util::DeviceExt;
 
 mod camera;
 mod geometry;
+mod textures;
 
 pub(crate) use camera::{cross3, dot3, norm3, sub3};
 use camera::{normal_matrix, resolve_camera, world_matrix};
 use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
+use textures::{GpuTexture, TextureCache, upload_rgba8};
 
 use crate::RenderError;
 use crate::color::parse_color;
@@ -264,6 +266,11 @@ pub struct Wgpu3dRenderer {
     shader_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
+    mat_bgl: wgpu::BindGroupLayout,
+    mat_sampler: wgpu::Sampler,
+    textures: TextureCache,
+    white_tex: GpuTexture,
+    flat_normal_tex: GpuTexture,
     mesh_layout: wgpu::PipelineLayout,
     pbr_module: wgpu::ShaderModule,
     mesh_pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
@@ -381,6 +388,38 @@ impl Wgpu3dRenderer {
         let shader_bgl = bgl("shader_bgl", &[uniform_entry(0, false, None)]);
         let tex_bgl = bgl("tex_bgl", &[texture_entry(0)]);
         let post_bgl = bgl("post_bgl", &[texture_entry(0), uniform_entry(1, false, None)]);
+        let mut mat_entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        }];
+        for b in 1..=6 {
+            mat_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: b,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        let mat_bgl = bgl("mat_bgl", &mat_entries);
+        let mat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mat_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let white_tex = upload_rgba8(&device, &queue, 1, 1, vec![255; 4], false, "white_1x1");
+        let flat_normal_tex = upload_rgba8(&device, &queue, 1, 1, vec![128, 128, 255, 255], false, "flat_normal_1x1");
 
         let pl = |label: &str, groups: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -389,7 +428,7 @@ impl Wgpu3dRenderer {
                 immediate_size: 0,
             })
         };
-        let mesh_layout = pl("mesh_pl", &[Some(&scene_bgl), Some(&mesh_bgl)]);
+        let mesh_layout = pl("mesh_pl", &[Some(&scene_bgl), Some(&mesh_bgl), Some(&mat_bgl)]);
         let module = |label: &str, src: String| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -419,6 +458,11 @@ impl Wgpu3dRenderer {
             shader_bgl,
             tex_bgl,
             post_bgl,
+            mat_bgl,
+            mat_sampler,
+            textures: TextureCache::default(),
+            white_tex,
+            flat_normal_tex,
             mesh_layout,
             pbr_module,
             mesh_pipelines: HashMap::new(),
@@ -603,6 +647,7 @@ impl Wgpu3dRenderer {
             ibuf: wgpu::Buffer,
             idx_count: u32,
             dyn_offset: u32,
+            mat_bg: wgpu::BindGroup,
             depth: f32,
             transparent: bool,
         }
@@ -630,7 +675,28 @@ impl Wgpu3dRenderer {
             if indices.is_empty() {
                 continue;
             }
-            let mu = pack_mesh_uniforms(m, &model, &src, &mut diags);
+            let mut mu = pack_mesh_uniforms(m, &model, &src, &mut diags);
+            let mut tex = |uri: &Option<String>, srgb: bool, field: &str| {
+                uri.as_deref().and_then(|u| self.textures.get(&self.device, &self.queue, u, srgb, &mut diags, &format!("{src}.{field}")))
+            };
+            let maps = [
+                tex(&m.map, true, "map"),
+                tex(&m.normal_map, false, "normalMap"),
+                tex(&m.roughness_map, false, "roughnessMap"),
+                tex(&m.metalness_map, false, "metalnessMap"),
+                tex(&m.emissive_map, true, "emissiveMap"),
+                tex(&m.ao_map, false, "aoMap"),
+            ];
+            if maps[1].is_some() {
+                mu.material[3] = 1.0; // FLAG_NORMAL_MAP
+            }
+            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.mat_sampler) }];
+            for (i, t) in maps.iter().enumerate() {
+                let fallback = if i == 1 { &self.flat_normal_tex } else { &self.white_tex };
+                let view = t.as_deref().map(|t| &t.view).unwrap_or(&fallback.view);
+                entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) });
+            }
+            let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("mat_bg"), layout: &self.mat_bgl, entries: &entries });
             let offset = (idx as u64 * self.uniform_stride) as usize;
             let raw = bytemuck::bytes_of(&mu);
             mesh_bytes[offset..offset + raw.len()].copy_from_slice(raw);
@@ -656,6 +722,7 @@ impl Wgpu3dRenderer {
                 }),
                 idx_count: indices.len() as u32,
                 dyn_offset: offset as u32,
+                mat_bg,
                 depth: dot3(d, d),
                 transparent,
             });
@@ -783,6 +850,7 @@ impl Wgpu3dRenderer {
             for d in &draws {
                 pass.set_pipeline(&d.pipeline);
                 pass.set_bind_group(1, &mesh_bg, &[d.dyn_offset]);
+                pass.set_bind_group(2, &d.mat_bg, &[]);
                 pass.set_vertex_buffer(0, d.vbuf.slice(..));
                 pass.set_index_buffer(d.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..d.idx_count, 0, 0..1);

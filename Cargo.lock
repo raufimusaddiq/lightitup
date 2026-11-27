@@ -804,6 +804,7 @@ name = "lightitup-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "half",
  "lightitup-protocol",
  "naga",
  "png",

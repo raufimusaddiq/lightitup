@@ -23,6 +23,11 @@ pub(crate) fn assemble_surface_wgsl(agent: &str) -> (String, u32) {
 /// Validates assembled WGSL with naga; errors inside the agent's code are reported with the
 /// agent's own line/column and the offending line quoted in the hint.
 pub(crate) fn validate_wgsl(src: &str, prefix_lines: u32, agent: &str, source: &str) -> Result<(), Diagnostic> {
+    validate_wgsl_contract(src, prefix_lines, agent, source, SURFACE_CONTRACT)
+}
+
+/// Like [`validate_wgsl`] for any hook whose required signature is `contract`.
+pub(crate) fn validate_wgsl_contract(src: &str, prefix_lines: u32, agent: &str, source: &str, contract: &str) -> Result<(), Diagnostic> {
     let (message, location) = match naga::front::wgsl::parse_str(src) {
         Err(e) => (e.message().to_string(), e.location(src)),
         Ok(module) => {
@@ -37,7 +42,14 @@ pub(crate) fn validate_wgsl(src: &str, prefix_lines: u32, agent: &str, source: &
                         msg.push_str(&c.to_string());
                         cause = c.source();
                     }
-                    (msg, e.location(src))
+                    // Prefer the narrowest span (the offending expression, not the whole function).
+                    let loc = e
+                        .spans()
+                        .map(|(span, _)| span.location(src))
+                        .filter(|l| l.line_number > prefix_lines)
+                        .min_by_key(|l| l.length)
+                        .or_else(|| e.location(src));
+                    (msg, loc)
                 }
             }
         }
@@ -53,9 +65,13 @@ pub(crate) fn validate_wgsl(src: &str, prefix_lines: u32, agent: &str, source: &
         }
         None => Diagnostic::error(
             "wgsl_compile_error",
-            format!("{message}; the hook must define `{SURFACE_CONTRACT}` exactly"),
+            format!("{message}; the hook must define `{contract}` exactly"),
         )
-        .with_hint(format!("start from: {SURFACE_CONTRACT} {{ var o = default_surface(s); /* edit o */ return o; }}")),
+        .with_hint(if contract == SURFACE_CONTRACT {
+            format!("start from: {SURFACE_CONTRACT} {{ var o = default_surface(s); /* edit o */ return o; }}")
+        } else {
+            format!("start from: {contract} {{ return vec3f(0.5); }}")
+        }),
     };
     Err(d.with_source(source))
 }

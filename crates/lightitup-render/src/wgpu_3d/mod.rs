@@ -12,13 +12,15 @@ use wgpu::util::DeviceExt;
 mod camera;
 mod geometry;
 mod hooks;
+mod ibl;
 mod shadows;
 mod textures;
 
 pub(crate) use camera::{cross3, dot3, norm3, sub3};
-use camera::{Aabb, mat4_trs, normal_matrix, resolve_camera, world_matrix};
+use camera::{Aabb, mat4_inverse, mat4_trs, normal_matrix, resolve_camera, world_matrix};
 use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
 use hooks::{assemble_surface_wgsl, validate_wgsl};
+use ibl::{Ibl, SPEC_MIPS};
 use shadows::{MAX_SHADOW_CASTERS, light_view_proj};
 use textures::{GpuTexture, TextureCache, upload_rgba8};
 
@@ -199,6 +201,16 @@ struct ShadowUniforms {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
+struct EnvUniforms {
+    inv_view_proj: [[f32; 4]; 4],
+    intensity: f32,
+    has_env: u32,
+    background: u32,
+    max_lod: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 struct ShaderUniforms {
     resolution_time: [f32; 4],
     params0: [f32; 4],
@@ -332,6 +344,10 @@ pub struct Wgpu3dRenderer {
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     shadow_maps: Option<ShadowMaps>,
+    ibl: Ibl,
+    env_sampler: wgpu::Sampler,
+    env_bg_pipeline: wgpu::RenderPipeline,
+    default_mat_bg: wgpu::BindGroup,
     mesh_layout: wgpu::PipelineLayout,
     pbr_module: wgpu::ShaderModule,
     mesh_pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
@@ -354,6 +370,19 @@ fn uniform_entry(binding: u32, dynamic: bool, min: Option<u64>) -> wgpu::BindGro
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: dynamic,
             min_binding_size: min.and_then(wgpu::BufferSize::new),
+        },
+        count: None,
+    }
+}
+
+fn cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::Cube,
+            multisampled: false,
         },
         count: None,
     }
@@ -513,6 +542,26 @@ impl Wgpu3dRenderer {
                     count: None,
                 },
                 uniform_entry(2, false, None),
+                cube_entry(3),
+                cube_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                uniform_entry(7, false, None),
+                cube_entry(8),
             ],
         );
         let shadow_pass_bgl = bgl("shadow_pass_bgl", &[uniform_entry(0, false, None)]);
@@ -592,6 +641,52 @@ impl Wgpu3dRenderer {
         let post_pipeline =
             fullscreen_pipeline(&device, "post", &pl("post_pl", &[Some(&post_bgl)]), &post_module, OUTPUT_FORMAT, None, false);
 
+        let ibl = Ibl::new(&device, &queue);
+        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("env_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let env_bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("env_background"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &pbr_module,
+                entry_point: Some("vs_bg"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &pbr_module,
+                entry_point: Some("fs_bg"),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: MSAA_SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
+        let default_mat_bg = {
+            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&mat_sampler) }];
+            for b in 1..=6u32 {
+                let v = if b == 2 { &flat_normal_tex.view } else { &white_tex.view };
+                entries.push(wgpu::BindGroupEntry { binding: b, resource: wgpu::BindingResource::TextureView(v) });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("default_mat_bg"), layout: &mat_bgl, entries: &entries })
+        };
         let identity_instance = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("identity_instance"),
             contents: bytemuck::bytes_of(&IDENTITY_INSTANCE),
@@ -616,6 +711,10 @@ impl Wgpu3dRenderer {
             shadow_pipeline,
             shadow_sampler,
             shadow_maps: None,
+            ibl,
+            env_sampler,
+            env_bg_pipeline,
+            default_mat_bg,
             mesh_layout,
             pbr_module,
             mesh_pipelines: HashMap::new(),
@@ -850,6 +949,15 @@ impl Wgpu3dRenderer {
         let (su, casters) = pack_scene_uniforms(scene, w as f32 / h as f32, &mut diags);
         let map_size = casters.first().map(|l| l.shadow_map_size.clamp(256, 4096)).unwrap_or(1);
         self.ensure_shadow_maps(map_size);
+        let env_maps = scene.environment.as_ref().and_then(|e| self.ibl.get(&self.device, &self.queue, e, &mut diags));
+        let env_u = EnvUniforms {
+            inv_view_proj: mat4_inverse(&su.view_proj),
+            intensity: scene.environment.as_ref().map(|e| e.intensity.max(0.0)).unwrap_or(0.0),
+            has_env: u32::from(env_maps.is_some()),
+            background: u32::from(env_maps.is_some() && scene.environment.as_ref().is_some_and(|e| e.background)),
+            max_lod: (SPEC_MIPS - 1) as f32,
+        };
+        let env = env_maps.unwrap_or_else(|| self.ibl.dummy.clone());
         let scene_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_u"),
             contents: bytemuck::bytes_of(&su),
@@ -1096,6 +1204,11 @@ impl Wgpu3dRenderer {
             contents: bytemuck::bytes_of(&shadow_u),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let env_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("env_u"),
+            contents: bytemuck::bytes_of(&env_u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow_bg"),
             layout: &self.shadow_bgl,
@@ -1106,6 +1219,12 @@ impl Wgpu3dRenderer {
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: shadow_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&env.specular) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&env.irradiance) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ibl.lut) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: env_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&env.base) },
             ],
         });
         let bg_tex_bg = bg_pipeline.as_ref().map(|(pipe, sh)| {
@@ -1162,6 +1281,14 @@ impl Wgpu3dRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if env_u.background != 0 {
+                pass.set_pipeline(&self.env_bg_pipeline);
+                pass.set_bind_group(0, &scene_bg, &[]);
+                pass.set_bind_group(1, &mesh_bg, &[0]);
+                pass.set_bind_group(2, &self.default_mat_bg, &[]);
+                pass.set_bind_group(3, &shadow_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if let Some(bgb) = &bg_tex_bg {
                 pass.set_pipeline(&self.bg_composite);
                 pass.set_bind_group(0, bgb, &[]);

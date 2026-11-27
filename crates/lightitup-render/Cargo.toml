@@ -9,6 +9,8 @@ bytemuck.workspace = true
 lightitup-protocol = { path = "../lightitup-protocol" }
 # Same version wgpu 30.0.2 pulls in; used to validate agent WGSL hooks with line-accurate errors.
 naga = { version = "30.0.2", features = ["wgsl-in"] }
+# Already in the tree via wgpu; used to upload HDR environment maps as Rgba16Float.
+half = "2.7.1"
 png.workspace = true
 pollster.workspace = true
 serde.workspace = true

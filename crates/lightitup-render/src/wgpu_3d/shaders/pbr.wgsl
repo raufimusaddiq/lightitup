@@ -55,6 +55,20 @@ struct ShadowU {
 @group(3) @binding(1) var shadow_cmp: sampler_comparison;
 @group(3) @binding(2) var<uniform> shadow: ShadowU;
 
+struct EnvU {
+    inv_view_proj: mat4x4<f32>,
+    intensity: f32,
+    has_env: u32,
+    background: u32,
+    max_lod: f32,
+};
+@group(3) @binding(3) var env_specular: texture_cube<f32>;
+@group(3) @binding(4) var env_irradiance: texture_cube<f32>;
+@group(3) @binding(5) var brdf_lut: texture_2d<f32>;
+@group(3) @binding(6) var env_sampler: sampler;
+@group(3) @binding(7) var<uniform> envu: EnvU;
+@group(3) @binding(8) var env_base: texture_cube<f32>;
+
 fn shadow_factor(slot: u32, world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
     let prm = shadow.params[slot];
     let clip = shadow.vp[slot] * vec4<f32>(world_pos + n * prm.y, 1.0);
@@ -281,7 +295,38 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
         diffuse = diffuse + irradiance * brdf_lambert(diffuse_color);
     }
 
+    if (envu.has_env != 0u) {
+        let r = reflect(-v, n);
+        let irr = textureSampleLevel(env_irradiance, env_sampler, n, 0.0).rgb;
+        let pre = textureSampleLevel(env_specular, env_sampler, r, roughness * envu.max_lod).rgb;
+        let ab = textureSampleLevel(brdf_lut, env_sampler, vec2<f32>(max(n_o_v, 1e-3), roughness), 0.0).rg;
+        diffuse = diffuse + diffuse_color * irr * envu.intensity * s.ao;
+        specular = specular + pre * (f0 * ab.x + ab.y) * envu.intensity * s.ao;
+    }
+
     let lit = diffuse + specular + s.emissive;
     let a = saturate(s.alpha);
     return vec4<f32>(lit * a, a);
+}
+
+// ---- environment background (drawn first, behind everything, never fogged) ----
+struct BgOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_bg(@builtin(vertex_index) vid: u32) -> BgOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(3.0, 1.0), vec2<f32>(-1.0, 1.0));
+    var out: BgOut;
+    out.pos = vec4<f32>(p[vid], 0.0, 1.0);
+    out.ndc = p[vid];
+    return out;
+}
+
+@fragment
+fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
+    let far = envu.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let dir = normalize(far.xyz / far.w - scene.camera_pos.xyz);
+    return vec4<f32>(textureSampleLevel(env_base, env_sampler, dir, 0.0).rgb * envu.intensity, 1.0);
 }

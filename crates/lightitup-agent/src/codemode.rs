@@ -272,6 +272,15 @@ fn dispatch_host_call(
         ("desktop", "context") => Ok(build_desktop_context(pipe_name)),
         ("render", "capabilities") => Ok(json!({
             "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
+            "text": { "textShadow": true, "privateFonts": true },
+            "compositing": "backdropBlur blurs the desktop wallpaper behind the window (not sibling <canvas3d> nodes); for 2D readouts over full-bleed 3D or transparent wallpapers, prefer frameless typography with textShadow in open negative space or a side-by-side split card.",
+            "builtinActions": [
+                "audio.set_volume", "audio.adjust_volume", "audio.toggle_mute",
+                "display.set_brightness", "display.adjust_brightness",
+                "media.play_pause", "media.next", "media.prev",
+                "os.wifi_toggle", "os.wifi_set", "os.bluetooth_toggle", "os.bluetooth_set",
+                "os.clipboard_set", "os.launch", "os.empty_recycle_bin", "os.lock"
+            ],
             "canvas3d": canvas3d_capabilities(),
         })),
         ("sources", "list") => {
@@ -462,8 +471,9 @@ pub(crate) fn canvas3d_capabilities() -> Value {
                 "octahedron", "plane", "ring", "geometry", "model", "instances", "group", "environment", "fog", "bloom",
                 "toneMapping", "exposure", "shader", "pixelToWorld", "worldPerPixel"],
         "material": "three.js MeshStandardMaterial names: color, metalness, roughness, emissive, emissiveIntensity, opacity, side, map, normalMap, roughnessMap, metalnessMap, emissiveMap, aoMap, wgsl, uniforms",
+        "segments": "cylinder/cone/torus/ring 3..=256, sphere 4..=256 (low-poly faceted shapes supported), icosphere subdivisions 0..=5",
         "lights": "directional | point | spot | hemisphere | ambient (physical units, three.js r155+); castShadow on <=2 directional/spot",
-        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; }",
+        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; } (fbm2/fbm3/simplex2/3 are in [-1,1]; remap n*0.5+0.5 for [0,1])",
         "skyHook": "fn sky(dir: vec3f) -> vec3f",
         "assets": "asset://... (under assets/) or data: URIs; textures PNG/JPG, environments .hdr/PNG/JPG, models .glb/.gltf (static)",
         "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) } (fullscreen <shader> only)",

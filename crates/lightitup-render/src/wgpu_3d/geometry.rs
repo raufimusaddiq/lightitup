@@ -60,35 +60,35 @@ pub(crate) fn build_primitive(mesh: &Mesh3dSpec, diags: &mut Vec<Diagnostic>) ->
             size(mesh.depth, 1.0, "depth", diags),
         ),
         "sphere" => {
-            let n = segs(mesh.segments, 48, 8, 256, diags);
-            build_sphere(size(mesh.radius, 0.5, "radius", diags), n, (n / 2).max(4))
+            let n = segs(mesh.segments, 48, 4, 256, diags);
+            build_sphere(size(mesh.radius, 0.5, "radius", diags), n, (n / 2).max(2))
         }
         "icosphere" => build_icosphere(size(mesh.radius, 0.5, "radius", diags), segs(mesh.segments, 3, 0, 5, diags)),
         "torus" => {
-            let n = segs(mesh.segments, 64, 12, 256, diags);
+            let n = segs(mesh.segments, 64, 3, 256, diags);
             build_torus(
                 size(mesh.radius, 0.35, "radius", diags),
                 size(mesh.tube, 0.15, "tube", diags),
-                (n / 3).clamp(8, 96),
+                (n / 3).clamp(3, 96),
                 n,
             )
         }
         "cylinder" => {
             let r = size(mesh.radius, 0.5, "radius", diags);
-            build_cylinder(r, r, size(mesh.height, 1.0, "height", diags), segs(mesh.segments, 48, 8, 256, diags))
+            build_cylinder(r, r, size(mesh.height, 1.0, "height", diags), segs(mesh.segments, 48, 3, 256, diags))
         }
         "cone" => build_cylinder(
             0.0,
             size(mesh.radius, 0.5, "radius", diags),
             size(mesh.height, 1.0, "height", diags),
-            segs(mesh.segments, 48, 8, 256, diags),
+            segs(mesh.segments, 48, 3, 256, diags),
         ),
         "octahedron" => build_octahedron(size(mesh.radius, 0.5, "radius", diags)),
         "plane" => build_plane(size(mesh.width, 1.0, "width", diags), size(mesh.height, 1.0, "height", diags)),
         "ring" => build_ring(
             size(mesh.inner_radius, 0.25, "innerRadius", diags),
             size(mesh.radius, 0.5, "radius", diags),
-            segs(mesh.segments, 64, 12, 256, diags),
+            segs(mesh.segments, 64, 3, 256, diags),
         ),
         _ => {
             diags.push(

@@ -14,8 +14,9 @@ use crate::fs_source::resolve_source_path;
 use crate::http_source::fetch_http_source_with_vault;
 use crate::vault::SecretVault;
 use crate::win_sensors::{
-    adjust_master_volume_delta, control_media, empty_recycle_bin, launch_target, lock_workstation,
-    set_clipboard_text, set_display_brightness, set_master_volume_scalar, toggle_master_mute,
+    adjust_display_brightness, adjust_master_volume_delta, control_media, empty_recycle_bin,
+    launch_target, lock_workstation, set_clipboard_text, set_display_brightness,
+    set_master_volume_scalar, set_or_toggle_radio, toggle_master_mute,
 };
 
 /// Executes a declared widget `[[actions]]` entry safely.
@@ -111,6 +112,31 @@ fn execute_builtin_op(op: &str, args: &Value) -> Result<Value, String> {
                 .ok_or("display.set_brightness requires integer `percent` (0..100)")?
                 as u32;
             set_display_brightness(pct)
+        }
+        "display.adjust_brightness" => {
+            let delta = args
+                .get("delta")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(10) as i32;
+            adjust_display_brightness(delta)
+        }
+        "os.wifi_toggle" => set_or_toggle_radio("wifi", None),
+        "os.wifi_set" => {
+            let enabled = args
+                .get("enabled")
+                .or_else(|| args.get("on"))
+                .and_then(|v| v.as_bool())
+                .ok_or("os.wifi_set requires boolean `enabled`")?;
+            set_or_toggle_radio("wifi", Some(enabled))
+        }
+        "os.bluetooth_toggle" => set_or_toggle_radio("bluetooth", None),
+        "os.bluetooth_set" => {
+            let enabled = args
+                .get("enabled")
+                .or_else(|| args.get("on"))
+                .and_then(|v| v.as_bool())
+                .ok_or("os.bluetooth_set requires boolean `enabled`")?;
+            set_or_toggle_radio("bluetooth", Some(enabled))
         }
         "media.play_pause" | "media.next" | "media.prev" => control_media(op),
         "os.clipboard_set" => {

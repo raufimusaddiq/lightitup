@@ -90,14 +90,34 @@ export interface StyleProps {
   borderWidth?: number;
   borderColor?: string;
   boxShadow?: string;
+  /** Native Direct2D text drop shadow (e.g. "0 1px 3px rgba(0,0,0,0.82)") for legibility on transparent wallpapers or over <canvas3d>. */
   textShadow?: string;
   opacity?: number;
+  /** Blurs the Windows desktop behind the widget window (HostBackdropBrush), not sibling <canvas3d> nodes inside the same widget. */
   backdropBlur?: "none" | "acrylic" | "mica" | "frosted";
   overflow?: "visible" | "hidden";
   _hover?: Partial<StyleProps>;
   _active?: Partial<StyleProps>;
   transition?: Record<string, unknown>;
 }
+
+export type BuiltinActionOp =
+  | "audio.set_volume"
+  | "audio.adjust_volume"
+  | "audio.toggle_mute"
+  | "display.set_brightness"
+  | "display.adjust_brightness"
+  | "media.play_pause"
+  | "media.next"
+  | "media.prev"
+  | "os.wifi_toggle"
+  | "os.wifi_set"
+  | "os.bluetooth_toggle"
+  | "os.bluetooth_set"
+  | "os.clipboard_set"
+  | "os.launch"
+  | "os.empty_recycle_bin"
+  | "os.lock";
 
 export interface CanvasContext2D {
   rect(x: number, y: number, w: number, h: number, opts?: { fill?: string; stroke?: string; strokeWidth?: number }): void;
@@ -178,7 +198,7 @@ export interface Mesh3dSpec extends Transform3D, Material3D {
   primitive?: Primitive3D;
   /** Material props may also be grouped here; they are merged onto the mesh. */
   material?: Material3D;
-  /** Curve segments (sphere 48, torus 64, cylinder/cone 48, ring 64; icosphere subdivisions 3). */
+  /** Curve segments (cylinder/cone/torus/ring 3..=256, sphere 4..=256; defaults: sphere/cylinder/cone 48, torus/ring 64; icosphere subdivisions 0..=5, default 3). */
   segments?: number;
   radius?: number;
   height?: number;

@@ -236,9 +236,9 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
                                 "type": "text",
                                 "text": format!(
                                     "Co-design a native Windows 2D + 3D LightItUp widget for: {goal}.\n\
-                                     1. Call `desktop_context` and `render_capabilities` to inspect monitors, DPI, DX12 3D GPU support, and active widgets.\n\
-                                     2. Read `lightitup://sdk/widget.d.ts` for exact 2D (`<canvas>`) and 3D (`CanvasContext3D`) signatures, and the 3D section of `lightitup://sdk/guide.md` for WGSL hook contracts.\n\
-                                     3. Use `widget_preview_draft` to render a headless PNG + layout tree; fix every `error` in `diagnostics` (they name the prop/line/file) and inspect for 0 clipped/zero-sized nodes.\n\
+                                     1. Call `desktop_context` and `render_capabilities` to inspect monitors, DPI, DX12 3D GPU support, compositing rules, builtin OS actions, and active widgets.\n\
+                                     2. Read `lightitup://sdk/widget.d.ts` for exact 2D (`<canvas>`) and 3D (`CanvasContext3D`) signatures, and `lightitup://sdk/guide.md` for compositing cohesion (`textShadow` over 3D/wallpapers vs. split cards) and WGSL hook contracts.\n\
+                                     3. Use `widget_preview_draft` to render a headless PNG + layout tree; fix every `error` in `diagnostics` (they name the prop/line/file), inspect the PNG critically for visual cohesion (no slapped-on dark boxes obscuring a 3D subject), and verify 0 clipped/zero-sized nodes.\n\
                                      4. Deploy with `widget_upsert` only after verifying the rendered PNG."
                                 )
                             }
@@ -542,6 +542,15 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
         "render_capabilities" => {
             let caps = json!({
                 "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
+                "text": { "textShadow": true, "privateFonts": true },
+                "compositing": "backdropBlur blurs the desktop wallpaper behind the window (not sibling <canvas3d> nodes); for 2D readouts over full-bleed 3D or transparent wallpapers, prefer frameless typography with textShadow in open negative space or a side-by-side split card.",
+                "builtinActions": [
+                    "audio.set_volume", "audio.adjust_volume", "audio.toggle_mute",
+                    "display.set_brightness", "display.adjust_brightness",
+                    "media.play_pause", "media.next", "media.prev",
+                    "os.wifi_toggle", "os.wifi_set", "os.bluetooth_toggle", "os.bluetooth_set",
+                    "os.clipboard_set", "os.launch", "os.empty_recycle_bin", "os.lock"
+                ],
                 "canvas3d": crate::codemode::canvas3d_capabilities(),
             });
             Ok(text_tool_result(&caps))

@@ -1,0 +1,139 @@
+id = "mist-suite"
+name = "Mist Desktop Suite"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "minimal"]
+
+[window]
+width = 480
+height = 840
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+self_anchor = ["100%", "0%"]
+offset = [-24, 24]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1000
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 2000
+
+[[sources]]
+id = "gpu"
+kind = "builtin"
+topic = "system.gpu"
+interval_ms = 2000
+
+[[sources]]
+id = "network"
+kind = "builtin"
+topic = "system.network"
+interval_ms = 1000
+
+[[sources]]
+id = "recycle"
+kind = "builtin"
+topic = "os.recycle_bin"
+interval_ms = 5000
+
+[[sources]]
+id = "wifi"
+kind = "builtin"
+topic = "os.wifi"
+interval_ms = 4000
+
+[[sources]]
+id = "bluetooth"
+kind = "builtin"
+topic = "os.bluetooth"
+interval_ms = 4000
+
+[[sources]]
+id = "brightness"
+kind = "builtin"
+topic = "display.brightness"
+interval_ms = 3000
+
+[[sources]]
+id = "volume"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 1000
+
+[[sources]]
+id = "weather"
+kind = "http"
+topic = "weather.forecast"
+url = "https://api.open-meteo.com/v1/forecast?latitude=-6.2088&longitude=106.8456&current=temperature_2m,relative_humidity_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5"
+interval_ms = 900000
+
+[[actions]]
+id = "open_bin"
+kind = "builtin"
+op = "os.launch"
+
+[[actions]]
+id = "toggle_wifi"
+kind = "builtin"
+op = "os.wifi_toggle"
+
+[[actions]]
+id = "toggle_bt"
+kind = "builtin"
+op = "os.bluetooth_toggle"
+
+[[actions]]
+id = "set_brightness"
+kind = "builtin"
+op = "display.set_brightness"
+
+[[actions]]
+id = "adj_brightness"
+kind = "builtin"
+op = "display.adjust_brightness"
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[[actions]]
+id = "adj_vol"
+kind = "builtin"
+op = "audio.adjust_volume"
+
+[permissions]
+sources = [
+  "system.time",
+  "system.cpu",
+  "system.memory",
+  "system.gpu",
+  "system.network",
+  "os.recycle_bin",
+  "os.wifi",
+  "os.bluetooth",
+  "display.brightness",
+  "audio.volume",
+  "weather.forecast",
+]
+network = ["api.open-meteo.com"]

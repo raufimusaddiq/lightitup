@@ -18,6 +18,8 @@ toml.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+    "Devices_Radios",
+    "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
     "Win32_Devices_Bluetooth",

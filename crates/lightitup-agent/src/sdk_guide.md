@@ -7,6 +7,10 @@
    - Styling: Mix utility classes (`className="flex flex-col gap-2 p-4 rounded-2xl bg-black/60"`) and CSS-like `style={{ ... }}` (gradients, `_hover`, springs). Inline `style` overrides `className`.
    - Data: Read live or mocked topics with `useSource("system.time")`, `useSource("system.cpu")`, etc.
 3. **Closed-Loop Verification:** Always run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (with `--mock` overrides for edge cases) and inspect the PNG + `clippedNodes` before presenting to the user.
+4. **Compositing & 2D-over-3D Cohesion:**
+   - `backdropBlur: "frosted"` blurs the **Windows desktop wallpaper behind the window** (`HostBackdropBrush`), *not* sibling `<canvas3d>` or `<shader>` layers inside the same widget.
+   - When overlaying 2D readouts on a full-bleed `<canvas3d>`/`<shader>` scene or directly on a transparent wallpaper (`backdrop = "none"`), avoid slapping a hard-bordered dark box on top of the 3D subject. Prefer **frameless borderless typography with `textShadow`** (e.g. `textShadow: "0 1px 3px rgba(0,0,0,0.8)"`, rendered natively in Direct2D) placed in open negative space or over a subtle edge scrim — or use a clean side-by-side split layout (`flexDirection: "row"`) when framing inside a frosted card.
+5. **Built-in OS Actions (`[[actions]]` `kind = "builtin"`):** Prefer native ops over shelling out: `audio.set_volume`, `audio.adjust_volume`, `audio.toggle_mute`, `display.set_brightness`, `display.adjust_brightness`, `media.play_pause`, `media.next`, `media.prev`, `os.wifi_toggle`, `os.wifi_set`, `os.bluetooth_toggle`, `os.bluetooth_set`, `os.clipboard_set`, `os.launch`, `os.empty_recycle_bin`, `os.lock`.
 
 ## 3D (`<canvas3d>`, native wgpu)
 

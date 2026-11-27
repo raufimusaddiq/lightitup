@@ -873,6 +873,71 @@ impl D2dHeadlessRenderer {
                 if !text.is_empty() && n.width > 0.0 && n.height > 0.0 {
                     let text_layout =
                         self.create_text_layout(text, &n.style, n.width.max(1.0), n.height.max(1.0))?;
+                    if let Some(ts_str) = &n.style.text_shadow
+                        && let Some(shadow) = parse_box_shadow(ts_str)
+                    {
+                        let base_x = n.x + shadow.offset_x;
+                        let base_y = n.y + shadow.offset_y;
+                        let blur = shadow.blur.clamp(0.0, 12.0);
+                        if blur > 0.5 {
+                            let spread = (blur * 0.35).clamp(0.6, 3.2);
+                            let halo_alpha = (shadow.color.a * opacity * 0.32).clamp(0.0, 1.0);
+                            let halo_brush = unsafe {
+                                self.d2d_ctx.CreateSolidColorBrush(
+                                    &D2D1_COLOR_F {
+                                        r: shadow.color.r,
+                                        g: shadow.color.g,
+                                        b: shadow.color.b,
+                                        a: halo_alpha,
+                                    },
+                                    None,
+                                )?
+                            };
+                            for (dx, dy) in [
+                                (-spread, 0.0),
+                                (spread, 0.0),
+                                (0.0, -spread),
+                                (0.0, spread),
+                                (-spread * 0.7, -spread * 0.7),
+                                (spread * 0.7, spread * 0.7),
+                            ] {
+                                unsafe {
+                                    self.d2d_ctx.DrawTextLayout(
+                                        Vector2 {
+                                            X: base_x + dx,
+                                            Y: base_y + dy,
+                                        },
+                                        &text_layout,
+                                        &halo_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                    );
+                                }
+                            }
+                        }
+                        let core_alpha = (shadow.color.a * opacity * 0.72).clamp(0.0, 1.0);
+                        let shadow_brush = unsafe {
+                            self.d2d_ctx.CreateSolidColorBrush(
+                                &D2D1_COLOR_F {
+                                    r: shadow.color.r,
+                                    g: shadow.color.g,
+                                    b: shadow.color.b,
+                                    a: core_alpha,
+                                },
+                                None,
+                            )?
+                        };
+                        unsafe {
+                            self.d2d_ctx.DrawTextLayout(
+                                Vector2 {
+                                    X: base_x,
+                                    Y: base_y,
+                                },
+                                &text_layout,
+                                &shadow_brush,
+                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        }
+                    }
                     let color_str = n.style.color.as_deref().unwrap_or("#ffffff");
                     let fill = parse_paint(color_str).unwrap_or(PaintFill::Solid(Rgba::WHITE));
                     let brush = self.make_brush(&fill, rect, opacity)?;

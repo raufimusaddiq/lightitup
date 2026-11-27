@@ -897,3 +897,86 @@ pub fn lock_workstation() -> Result<Value, String> {
     unsafe { LockWorkStation().map_err(|e| format!("LockWorkStation failed: {e}"))? };
     Ok(json!({ "locked": true }))
 }
+
+/// Adjusts primary display brightness by a signed delta (`-100..=100`).
+pub fn adjust_display_brightness(delta: i32) -> Result<Value, String> {
+    let cur = read_display_brightness()
+        .data
+        .get("percent")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(50) as i32;
+    let next = (cur + delta).clamp(0, 100) as u32;
+    set_display_brightness(next)
+}
+
+/// Silently toggles or sets Windows Wi-Fi or Bluetooth radios via WinRT `Windows.Devices.Radios`.
+pub fn set_or_toggle_radio(kind_str: &str, desired: Option<bool>) -> Result<Value, String> {
+    use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
+
+    let target_kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+        "wifi" | "wi-fi" => RadioKind::WiFi,
+        "bluetooth" | "bt" => RadioKind::Bluetooth,
+        other => return Err(format!("unsupported radio kind `{other}` (expected wifi or bluetooth)")),
+    };
+
+    ensure_com();
+    let access = Radio::RequestAccessAsync()
+        .map_err(|e| format!("Radio::RequestAccessAsync failed: {e}"))?
+        .join()
+        .map_err(|e| format!("Radio::RequestAccessAsync join failed: {e}"))?;
+    if access != RadioAccessStatus::Allowed {
+        return Err(format!(
+            "Windows denied radio control access ({access:?}); check Windows Privacy → Radios settings"
+        ));
+    }
+
+    let radios = Radio::GetRadiosAsync()
+        .map_err(|e| format!("Radio::GetRadiosAsync failed: {e}"))?
+        .join()
+        .map_err(|e| format!("Radio::GetRadiosAsync join failed: {e}"))?;
+
+    let mut matched = Vec::new();
+    let mut any_on = false;
+    for radio in radios {
+        if radio.Kind().ok() == Some(target_kind) {
+            if radio.State().ok() == Some(RadioState::On) {
+                any_on = true;
+            }
+            matched.push(radio);
+        }
+    }
+    if matched.is_empty() {
+        return Err(format!("no `{kind_str}` radio adapter found on this machine"));
+    }
+
+    let target_state = match desired {
+        Some(true) => RadioState::On,
+        Some(false) => RadioState::Off,
+        None => {
+            if any_on {
+                RadioState::Off
+            } else {
+                RadioState::On
+            }
+        }
+    };
+
+    let mut updated = 0usize;
+    for radio in matched {
+        let status = radio
+            .SetStateAsync(target_state)
+            .map_err(|e| format!("Radio::SetStateAsync failed: {e}"))?
+            .join()
+            .map_err(|e| format!("Radio::SetStateAsync join failed: {e}"))?;
+        if status == RadioAccessStatus::Allowed {
+            updated += 1;
+        }
+    }
+
+    Ok(json!({
+        "kind": if target_kind == RadioKind::WiFi { "wifi" } else { "bluetooth" },
+        "state": if target_state == RadioState::On { "on" } else { "off" },
+        "enabled": target_state == RadioState::On,
+        "radiosUpdated": updated,
+    }))
+}

@@ -1,4 +1,4 @@
-// LightItUp Native Widget SDK Type Definitions (v0.1.0)
+// LightItUp Native Widget SDK Type Definitions (v0.2.0)
 
 export type SourceTopic =
   | "system.time"
@@ -111,74 +111,195 @@ export interface CanvasContext2D {
   radialGlow(cx: number, cy: number, rx: number, ry: number, opts?: { inner?: string; outer?: string }): void;
 }
 
-export type Primitive3D =
-  | "cube"
-  | "box"
-  | "sphere"
-  | "icosphere"
-  | "torus"
-  | "cylinder"
-  | "cone"
-  | "octahedron"
-  | "plane"
-  | "ring";
+// ---------------------------------------------------------------------------------------------
+// 3D (native wgpu DX12). Units: world units ("meters-ish"); +Y up, right-handed, camera looks
+// from `position` toward `target`. Every primitive fits a 1×1×1 box centered at the origin.
+// Names and semantics follow three.js r155+ (MeshStandardMaterial, physical light units).
+// Nothing is lit unless you add a light, an environment, ambient, or emissive. No hidden defaults.
+// ---------------------------------------------------------------------------------------------
 
-export interface Camera3dSpec {
-  position?: [number, number, number];
-  target?: [number, number, number];
-  up?: [number, number, number];
-  fovDeg?: number;
-  near?: number;
-  far?: number;
+export type Vec3 = [number, number, number];
+
+/** Unit-sized primitives. Size params override: box(width,height,depth)=1, sphere/icosphere radius .5,
+ *  torus radius .35 + tube .15, cylinder/cone radius .5 height 1, plane 1×1 (XY, faces +Z), ring inner .25 outer .5. */
+export type Primitive3D = "box" | "cube" | "sphere" | "icosphere" | "torus" | "cylinder" | "cone" | "octahedron" | "plane" | "ring";
+
+export interface Transform3D {
+  /** World position. Default [0,0,0]. */
+  position?: Vec3;
+  /** Euler XYZ rotation in RADIANS (three.js). */
+  rotation?: Vec3;
+  /** Euler XYZ rotation in degrees (alternative to `rotation`). */
+  rotationDeg?: Vec3;
+  /** Uniform number or per-axis [x,y,z]. Default 1. */
+  scale?: number | Vec3;
+}
+
+export interface Material3D {
+  /** Base color (sRGB CSS color). Default "#ffffff". Multiplies `map`. */
+  color?: string;
+  /** 0 = dielectric, 1 = metal. Default 0. Metals need an environment or lights to show reflections. */
+  metalness?: number;
+  /** 0 = mirror, 1 = fully matte. Default 1. */
+  roughness?: number;
+  /** Self-illumination color (sRGB). Not affected by lights. */
+  emissive?: string;
+  /** Multiplier for `emissive` (HDR; > 1 glows with bloom). Default 1. */
+  emissiveIntensity?: number;
+  /** 0–1. Values < 1 make the mesh transparent automatically. Default 1. */
+  opacity?: number;
+  transparent?: boolean;
+  /** Which faces render. Default "front". Use "double" for open/thin shapes, "back" for rooms. */
+  side?: "front" | "back" | "double";
+  wireframe?: boolean;
+  /** Texture URIs: "asset://path/under/assets.png" or "data:image/png;base64,...". PNG/JPG. */
+  map?: string;
+  /** Tangent-space normal map (linear). */
+  normalMap?: string;
+  /** Default 1. Scales normal-map strength. */
+  normalScale?: number;
+  /** Roughness from the G channel (glTF/three.js convention). */
+  roughnessMap?: string;
+  /** Metalness from the B channel. */
+  metalnessMap?: string;
+  emissiveMap?: string;
+  /** Ambient occlusion from the R channel. */
+  aoMap?: string;
+  /** WGSL surface hook: `fn surface(s: SurfaceIn) -> Surface { ... }` (see guide). Compile errors come
+   *  back as diagnostics with YOUR line numbers; the mesh renders magenta until fixed. */
+  wgsl?: string;
+  /** Up to 16 floats readable in the hook as s.params[0].x … s.params[3].w. */
+  uniforms?: number[];
+}
+
+export interface Mesh3dSpec extends Transform3D, Material3D {
+  /** Name used by camera.fit and in diagnostics ("mesh:<key>"). */
+  key?: string;
+  primitive?: Primitive3D;
+  /** Material props may also be grouped here; they are merged onto the mesh. */
+  material?: Material3D;
+  /** Curve segments (sphere 48, torus 64, cylinder/cone 48, ring 64; icosphere subdivisions 3). */
+  segments?: number;
+  radius?: number;
+  height?: number;
+  width?: number;
+  depth?: number;
+  /** Torus tube radius. */
+  tube?: number;
+  /** Ring inner radius. */
+  innerRadius?: number;
+  /** Default false (three.js). Needs a light with castShadow. */
+  castShadow?: boolean;
+  /** Default false (three.js). */
+  receiveShadow?: boolean;
 }
 
 export interface Light3dSpec {
-  position?: [number, number, number];
+  /** "directional" (sun, lux), "point"/"spot" (candela, inverse-square falloff), "hemisphere", "ambient".
+   *  Typical: directional 1–5, point/spot 5–50 at a few units away, ambient/hemisphere 0.2–1. */
+  kind?: "directional" | "point" | "spot" | "hemisphere" | "ambient";
+  position?: Vec3;
+  /** Directional/spot lights shine from `position` toward `target`. Default [0,0,0]. */
+  target?: Vec3;
   color?: string;
   intensity?: number;
-  kind?: "directional" | "point";
+  /** Point/spot cutoff distance; 0 = infinite. */
+  distance?: number;
+  /** Default 2 (physical). */
+  decay?: number;
+  /** Spot cone half-angle in RADIANS (three.js). Or use angleDeg. Default 60°. */
+  angle?: number;
+  angleDeg?: number;
+  /** 0–1 soft spot edge. */
+  penumbra?: number;
+  /** Hemisphere light bottom color (top is `color`). */
+  groundColor?: string;
+  /** Directional/spot only; at most 2 casting lights. */
+  castShadow?: boolean;
+  shadowBias?: number;
+  shadowNormalBias?: number;
+  /** Soft shadow blur in texels. Default 1. */
+  shadowRadius?: number;
+  /** 256–4096. Default 2048. */
+  shadowMapSize?: number;
 }
 
-export interface Mesh3dSpec {
-  primitive?: Primitive3D | string;
-  position?: [number, number, number];
-  rotationDeg?: [number, number, number];
-  rotation?: [number, number, number];
-  scale?: [number, number, number] | number;
+export interface Camera3dSpec {
+  position?: Vec3;
+  target?: Vec3;
+  up?: Vec3;
+  /** Vertical field of view in degrees. Default 50. */
+  fov?: number;
+  near?: number;
+  far?: number;
+  type?: "perspective" | "orthographic";
+  /** Visible world height for orthographic cameras. Default 2. */
+  orthoHeight?: number;
+  /** Keep the viewing direction, move the camera so these mesh keys (or everything) fill the view. */
+  fit?: true | { targets?: string[]; padding?: number };
+}
+
+export interface Environment3dSpec {
+  /** Equirectangular image: "asset://studio.hdr" (.hdr/.png/.jpg). */
+  map?: string;
+  /** Or a procedural sky: `fn sky(dir: vec3f) -> vec3f` returning linear HDR radiance. */
+  wgsl?: string;
+  /** Lighting/background multiplier. Default 1. */
+  intensity?: number;
+  /** Also draw the environment behind the scene (opaque). Default false = transparent desktop. */
+  background?: boolean;
+  /** Y rotation in radians (or rotationDeg). */
+  rotation?: number;
+  rotationDeg?: number;
+}
+
+export interface Instance3D extends Transform3D {
+  /** Per-instance tint (multiplies the material color). */
   color?: string;
-  emissive?: string;
-  metallic?: number;
-  roughness?: number;
-  opacity?: number;
-  wireframe?: boolean;
-  segments?: number;
 }
 
-export interface Shader3dSpec {
-  wgsl: string;
-  time?: number;
-  uniforms?: number[];
-  audioBands?: number[];
+export interface Geometry3D {
+  /** xyz triples. */
+  positions: number[] | Float32Array;
+  /** Optional; computed (smooth) when omitted. */
+  normals?: number[] | Float32Array;
+  /** Optional uv pairs (0,0 = top-left of a texture). */
+  uvs?: number[] | Float32Array;
+  /** Optional triangle indices (counter-clockwise = front face). */
+  indices?: number[] | Uint32Array;
 }
 
 export interface Scene3dSpec {
-  clearColor?: string;
+  /** null = transparent desktop behind the scene. */
+  clearColor?: string | null;
   ambientColor?: string;
+  /** Default 0. */
   ambientIntensity?: number;
   camera?: Camera3dSpec;
   lights?: Light3dSpec[];
   meshes?: Mesh3dSpec[];
-  shader?: Shader3dSpec | null;
+  environment?: Environment3dSpec;
+  /** Default "neutral" (keeps authored colors faithful). */
+  toneMapping?: "none" | "neutral" | "aces" | "agx" | "reinhard";
+  /** Default 1. */
+  exposure?: number;
+  /** Off unless set. Defaults: threshold 1, strength 0.5, radius 0.5. */
+  bloom?: { threshold?: number; strength?: number; radius?: number };
+  /** three.js fog: `density` (exp²) or `near`/`far` (linear). */
+  fog?: { color?: string; density?: number; near?: number; far?: number };
 }
 
 export interface CanvasContext3D {
-  clear(color: string | null): void;
+  /** Set the camera FIRST if you use pixelToWorld/worldPerPixel. */
+  camera(position: Vec3, target?: Vec3, opts?: Omit<Camera3dSpec, "position" | "target">): void;
+  light(kind: NonNullable<Light3dSpec["kind"]>, opts?: Omit<Light3dSpec, "kind">): void;
+  /** Legacy form: light(position, { kind, ... }). */
+  light(position: Vec3, opts?: Light3dSpec): void;
   ambient(color?: string, intensity?: number): void;
-  camera(position: [number, number, number], target?: [number, number, number], opts?: Partial<Camera3dSpec>): void;
-  light(position: [number, number, number], opts?: Partial<Light3dSpec>): void;
-  mesh(primitive: Primitive3D | string, opts?: Omit<Mesh3dSpec, "primitive">): void;
-  cube(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  clear(color: string | null): void;
+  mesh(primitive: Primitive3D, opts?: Omit<Mesh3dSpec, "primitive">): void;
   box(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  cube(opts?: Omit<Mesh3dSpec, "primitive">): void;
   sphere(opts?: Omit<Mesh3dSpec, "primitive">): void;
   icosphere(opts?: Omit<Mesh3dSpec, "primitive">): void;
   torus(opts?: Omit<Mesh3dSpec, "primitive">): void;
@@ -187,7 +308,26 @@ export interface CanvasContext3D {
   octahedron(opts?: Omit<Mesh3dSpec, "primitive">): void;
   plane(opts?: Omit<Mesh3dSpec, "primitive">): void;
   ring(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  /** Custom triangle mesh. */
+  geometry(geo: Geometry3D, opts?: Omit<Mesh3dSpec, "primitive">): void;
+  /** Static glTF 2.0 model ("asset://ship.glb"). Its own materials are used; transform/castShadow/opacity/wgsl apply. */
+  model(uri: string, opts?: Omit<Mesh3dSpec, "primitive" | keyof Material3D> & Pick<Material3D, "opacity" | "wgsl" | "uniforms">): void;
+  /** Many copies of one mesh in one draw (stars, particles, grids). Up to 16384. */
+  instances(what: Primitive3D | Geometry3D, transforms: Instance3D[], opts?: Omit<Mesh3dSpec, "primitive">): void;
+  /** Meshes created inside `fn` inherit this transform (nest freely). */
+  group(transform: Transform3D, fn: () => void): void;
+  environment(opts: Environment3dSpec): void;
+  fog(opts: NonNullable<Scene3dSpec["fog"]>): void;
+  bloom(opts?: NonNullable<Scene3dSpec["bloom"]>): void;
+  toneMapping(mode: NonNullable<Scene3dSpec["toneMapping"]>): void;
+  exposure(value: number): void;
+  /** Fullscreen WGSL background layer (same contract as <shader>). */
   shader(wgsl: string, opts?: { time?: number; uniforms?: number[]; audioBands?: number[] }): void;
+  /** Widget pixel (x right, y down, needs width/height props) → world point on the plane through
+   *  camera.target facing the camera, moved `depth` units toward the camera. */
+  pixelToWorld(x: number, y: number, depth?: number): Vec3;
+  /** World units per widget pixel on that plane (e.g. radius = 40 * ctx.worldPerPixel()). */
+  worldPerPixel(depth?: number): number;
 }
 
 export declare function useSource(topic: "system.time"): TimeSourceData;

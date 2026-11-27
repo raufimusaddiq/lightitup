@@ -332,6 +332,38 @@ struct Targets {
     out_view: wgpu::TextureView,
 }
 
+/// GPU geometry for one primitive/custom mesh shape, cached by its parameters.
+#[derive(Clone)]
+struct GeoEntry {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    idx_count: u32,
+    aabb: Option<Aabb>,
+    /// Build-time diagnostics (e.g. clamped segments), replayed on every cache hit.
+    diags: Vec<Diagnostic>,
+    used: u64,
+}
+
+const MAX_CACHED_GEOMETRY: usize = 256;
+
+fn geometry_key(m: &Mesh3dSpec) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    m.primitive.to_ascii_lowercase().hash(&mut h);
+    m.wireframe.hash(&mut h);
+    m.segments.hash(&mut h);
+    for v in [m.radius, m.height, m.width, m.depth, m.tube, m.inner_radius] {
+        v.map(f32::to_bits).hash(&mut h);
+    }
+    if let Some(g) = &m.geometry {
+        for a in [&g.positions, &g.normals, &g.uvs] {
+            a.len().hash(&mut h);
+            a.iter().for_each(|v| v.to_bits().hash(&mut h));
+        }
+        g.indices.hash(&mut h);
+    }
+    h.finish()
+}
+
 struct ShadowMaps {
     size: u32,
     sample_view: wgpu::TextureView,
@@ -351,6 +383,8 @@ pub struct Wgpu3dRenderer {
     mat_sampler: wgpu::Sampler,
     textures: TextureCache,
     models: ModelCache,
+    geometry: HashMap<u64, GeoEntry>,
+    geo_clock: u64,
     white_tex: GpuTexture,
     flat_normal_tex: GpuTexture,
     shadow_bgl: wgpu::BindGroupLayout,
@@ -743,6 +777,8 @@ impl Wgpu3dRenderer {
             mat_sampler,
             textures: TextureCache::default(),
             models: ModelCache::default(),
+            geometry: HashMap::new(),
+            geo_clock: 0,
             white_tex,
             flat_normal_tex,
             shadow_bgl,
@@ -1048,29 +1084,61 @@ impl Wgpu3dRenderer {
                 diags.push(Diagnostic::error("invalid_value", "primitive \"model\" needs a `model` URI").with_hint("use ctx.model(\"asset://file.glb\")").with_source(src));
                 continue;
             } else {
-                let mut gd = Vec::new();
-                let geo = match &m.geometry {
-                    Some(g) => build_custom(g, &mut gd),
-                    None => build_primitive(m, &mut gd),
+                let key = geometry_key(m);
+                self.geo_clock += 1;
+                let entry = match self.geometry.get_mut(&key) {
+                    Some(e) => {
+                        e.used = self.geo_clock;
+                        Some(e.clone())
+                    }
+                    None => {
+                        let mut gd = Vec::new();
+                        let geo = match &m.geometry {
+                            Some(g) => build_custom(g, &mut gd),
+                            None => build_primitive(m, &mut gd),
+                        };
+                        let entry = geo.map(|geo| {
+                            let (ibuf, idx_count) = if m.wireframe {
+                                lines_buf(&self.device, &geo, &m.primitive)
+                            } else {
+                                let n = geo.indices.len() as u32;
+                                (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_ib"), contents: bytemuck::cast_slice(&geo.indices), usage: wgpu::BufferUsages::INDEX }), n)
+                            };
+                            GeoEntry {
+                                vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("mesh_vb"),
+                                    contents: bytemuck::cast_slice(&geo.vertices),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                }),
+                                ibuf,
+                                idx_count,
+                                aabb: Aabb::from_points(geo.vertices.iter().map(|v| v.position)),
+                                diags: gd.clone(),
+                                used: self.geo_clock,
+                            }
+                        });
+                        match &entry {
+                            Some(e) => {
+                                if self.geometry.len() >= MAX_CACHED_GEOMETRY
+                                    && let Some(old) = self.geometry.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k)
+                                {
+                                    self.geometry.remove(&old);
+                                }
+                                self.geometry.insert(key, e.clone());
+                            }
+                            None => diags.extend(gd.into_iter().map(|d| if d.source.is_none() { d.with_source(src.clone()) } else { d })),
+                        }
+                        entry
+                    }
                 };
-                diags.extend(gd.into_iter().map(|d| if d.source.is_none() { d.with_source(src.clone()) } else { d }));
-                let Some(geo) = geo else { continue };
-                let (ibuf, idx_count) = if m.wireframe {
-                    lines_buf(&self.device, &geo, &m.primitive)
-                } else {
-                    let n = geo.indices.len() as u32;
-                    (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_ib"), contents: bytemuck::cast_slice(&geo.indices), usage: wgpu::BufferUsages::INDEX }), n)
-                };
+                let Some(entry) = entry else { continue };
+                diags.extend(entry.diags.iter().cloned().map(|d| if d.source.is_none() { d.with_source(src.clone()) } else { d }));
                 vec![Part {
-                    vbuf: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("mesh_vb"),
-                        contents: bytemuck::cast_slice(&geo.vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-                    ibuf,
-                    idx_count,
+                    vbuf: entry.vbuf,
+                    ibuf: entry.ibuf,
+                    idx_count: entry.idx_count,
                     local: camera::IDENTITY,
-                    local_aabb: Aabb::from_points(geo.vertices.iter().map(|v| v.position)),
+                    local_aabb: entry.aabb,
                     material: None,
                 }]
             };
@@ -2034,5 +2102,92 @@ mod tests {
         assert_eq!(errs.len(), 2, "{:?}", out.diagnostics);
         assert_eq!(errs[0].source.as_deref(), Some("mesh:bad"));
         assert_eq!(out.stats.draw_calls, 0);
+    }
+
+    fn working_set_bytes() -> u64 {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: read-only counters for the current process.
+        unsafe {
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() { pmc.WorkingSetSize as u64 } else { 0 }
+        }
+    }
+
+    const SKY_A: &str = "fn sky(d: vec3f) -> vec3f { return mix(vec3f(0.1, 0.1, 0.12), vec3f(0.5, 0.6, 0.8), d.y * 0.5 + 0.5); }";
+    const SKY_B: &str = "fn sky(d: vec3f) -> vec3f { return vec3f(0.3) + vec3f(4.0) * pow(max(d.y, 0.0), 64.0); }";
+
+    fn busy_scene(sky: &str, tex: Option<String>, model: Option<String>) -> Scene3dSpec {
+        let mut meshes: Vec<Mesh3dSpec> = (0..20)
+            .map(|i| Mesh3dSpec {
+                primitive: ["sphere", "box", "torus", "cylinder"][i % 4].into(),
+                position: [(i % 5) as f32 - 2.0, 0.5, (i / 5) as f32 - 2.0],
+                scale: [0.6; 3],
+                roughness: 0.4,
+                metalness: (i % 2) as f32,
+                cast_shadow: true,
+                receive_shadow: true,
+                map: tex.clone(),
+                ..Default::default()
+            })
+            .collect();
+        meshes.push(Mesh3dSpec { primitive: "plane".into(), rotation_deg: [-90.0, 0.0, 0.0], width: Some(10.0), height: Some(10.0), receive_shadow: true, ..Default::default() });
+        if let Some(m) = model {
+            meshes.push(Mesh3dSpec { primitive: "model".into(), model: Some(m), ..Default::default() });
+        }
+        Scene3dSpec {
+            camera: Camera3dSpec { position: [5.0, 4.0, 6.0], ..Default::default() },
+            lights: vec![Light3dSpec { position: [4.0, 6.0, 2.0], intensity: 3.0, cast_shadow: true, ..Default::default() }],
+            environment: Some(lightitup_protocol::Environment3dSpec { wgsl: Some(sky.into()), ..Default::default() }),
+            bloom: Some(Default::default()),
+            meshes,
+            ..Default::default()
+        }
+    }
+
+    /// Run alone: `cargo test -p lightitup-render soak_test_repeated_3d -- --ignored`
+    /// (process working set is shared with any test running in parallel).
+    #[test]
+    #[ignore]
+    fn soak_test_repeated_3d_renders_stay_flat() {
+        let Some(mut r) = gpu() else { return };
+        let texs: Vec<String> = (0..8u8)
+            .map(|i| super::textures::tests::write_png(&format!("soak{i}.png"), 64, 64, &vec![i * 30; 64 * 64 * 4]).to_string_lossy().into_owned())
+            .collect();
+        let dir = super::gltf_load::tests::assets_dir("soak");
+        let (doc, bin) = super::gltf_load::tests::triangle_gltf(serde_json::json!({}), None);
+        let glb = dir.join("soak.glb");
+        std::fs::write(&glb, super::gltf_load::tests::glb(&doc, &bin)).unwrap();
+        let glb = glb.to_string_lossy().into_owned();
+        let mut at_50 = 0;
+        for i in 0..300usize {
+            let sky = if i % 2 == 0 { SKY_A } else { SKY_B };
+            let out = r.render_scene(&busy_scene(sky, Some(texs[i % 8].clone()), Some(glb.clone())), 440, 240).unwrap();
+            assert!(out.diagnostics.iter().all(|d| d.severity != lightitup_protocol::Severity::Error), "{:?}", out.diagnostics);
+            if i == 50 {
+                at_50 = working_set_bytes();
+            }
+        }
+        let at_300 = working_set_bytes();
+        assert!(at_300 <= at_50 + 24 * 1024 * 1024, "working set grew {} MB between render 50 and 300", (at_300 as i64 - at_50 as i64) / 1_048_576);
+    }
+
+    /// Release-only budget: `cargo test -p lightitup-render --release perf_ -- --ignored --test-threads=1`
+    #[test]
+    #[ignore]
+    fn perf_static_frame_budget() {
+        let Some(mut r) = gpu() else { return };
+        let scene = busy_scene(SKY_A, None, None);
+        for _ in 0..3 {
+            r.render_scene(&scene, 440, 240).unwrap();
+        }
+        let mut ms: Vec<f64> = (0..30).map(|_| r.render_scene(&scene, 440, 240).unwrap().stats.render3d_ms).collect();
+        ms.sort_by(f64::total_cmp);
+        let median = ms[15];
+        // A brand-new environment (sky hook compile + cubemap + prefilter) on a warm renderer.
+        let cold = r.render_scene(&busy_scene(SKY_B, None, None), 440, 240).unwrap().stats.render3d_ms;
+        eprintln!("median static frame {median:.2} ms, new environment frame {cold:.1} ms");
+        assert!(median <= 8.0, "median static frame {median:.2} ms > 8 ms");
+        assert!(cold - median <= 150.0, "new environment costs {:.1} ms > 150 ms", cold - median);
     }
 }

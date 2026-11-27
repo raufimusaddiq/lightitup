@@ -1,0 +1,42 @@
+id = "eval-ember-3d-r2"
+name = "Ember Forge R2"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "3d"]
+
+[window]
+width = 440
+height = 320
+dynamic_size = false
+monitor = "primary"
+anchor = "center"
+self_anchor = ["50%", "50%"]
+offset = [0, 0]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "frosted"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 100
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 400
+
+[[sources]]
+id = "mem"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 1000
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory"]

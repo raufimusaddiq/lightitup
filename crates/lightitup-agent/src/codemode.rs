@@ -272,12 +272,7 @@ fn dispatch_host_call(
         ("desktop", "context") => Ok(build_desktop_context(pipe_name)),
         ("render", "capabilities") => Ok(json!({
             "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
-            "canvas3d": {
-                "gpu": probe_3d_gpu(),
-                "tags": ["canvas3d", "scene3d", "shader", "camera", "light", "mesh"],
-                "primitives": SUPPORTED_3D_PRIMITIVES,
-                "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) }",
-            }
+            "canvas3d": canvas3d_capabilities(),
         })),
         ("sources", "list") => {
             serde_json::to_value(list_builtin_topics()).map_err(|e| e.to_string())
@@ -454,6 +449,26 @@ fn dispatch_host_call(
             .map_err(|e| e.to_string()),
         _ => Err(format!("unsupported host call `{ns}.{method}`")),
     }
+}
+
+
+/// 3D capabilities shared by Codemode `render.capabilities` and the MCP `render_capabilities` tool.
+pub(crate) fn canvas3d_capabilities() -> Value {
+    json!({
+        "gpu": probe_3d_gpu(),
+        "tags": ["canvas3d", "scene3d", "shader", "camera", "light", "mesh"],
+        "primitives": SUPPORTED_3D_PRIMITIVES,
+        "ctx": ["camera", "light", "ambient", "clear", "mesh", "box", "sphere", "icosphere", "torus", "cylinder", "cone",
+                "octahedron", "plane", "ring", "geometry", "model", "instances", "group", "environment", "fog", "bloom",
+                "toneMapping", "exposure", "shader", "pixelToWorld", "worldPerPixel"],
+        "material": "three.js MeshStandardMaterial names: color, metalness, roughness, emissive, emissiveIntensity, opacity, side, map, normalMap, roughnessMap, metalnessMap, emissiveMap, aoMap, wgsl, uniforms",
+        "lights": "directional | point | spot | hemisphere | ambient (physical units, three.js r155+); castShadow on <=2 directional/spot",
+        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; }",
+        "skyHook": "fn sky(dir: vec3f) -> vec3f",
+        "assets": "asset://... (under assets/) or data: URIs; textures PNG/JPG, environments .hdr/PNG/JPG, models .glb/.gltf (static)",
+        "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) } (fullscreen <shader> only)",
+        "guide": "lightitup://sdk/guide.md (3D section: hook contracts, math library, diagnostics)",
+    })
 }
 
 #[cfg(test)]

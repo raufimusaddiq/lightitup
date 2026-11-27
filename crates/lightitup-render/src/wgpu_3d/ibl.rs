@@ -296,16 +296,15 @@ pub(crate) struct Ibl {
     map_bgl: wgpu::BindGroupLayout,
     cube_bgl: wgpu::BindGroupLayout,
     u_bgl: wgpu::BindGroupLayout,
-    map_pipeline: wgpu::RenderPipeline,
-    mip_pipeline: wgpu::RenderPipeline,
-    prefilter_pipeline: wgpu::RenderPipeline,
-    irradiance_pipeline: wgpu::RenderPipeline,
+    /// map, mip, prefilter, irradiance — compiled on first environment use (FXC is slow).
+    pipes: Option<[wgpu::RenderPipeline; 4]>,
     sampler: wgpu::Sampler,
     sky_pipelines: HashMap<u64, wgpu::RenderPipeline>,
     sky_errors: HashMap<u64, Diagnostic>,
     cache: HashMap<u64, (Arc<EnvMaps>, u64)>,
     clock: u64,
-    pub lut: wgpu::TextureView,
+    lut: Option<wgpu::TextureView>,
+    dummy_lut: wgpu::TextureView,
     pub dummy: Arc<EnvMaps>,
 }
 
@@ -340,7 +339,7 @@ fn pipeline(
 }
 
 impl Ibl {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub fn new(device: &wgpu::Device) -> Self {
         let u_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -365,24 +364,6 @@ impl Ibl {
         let map_bgl = bgl("ibl_map_bgl", &[u_entry, tex_entry(wgpu::TextureViewDimension::D2), samp_entry]);
         let cube_bgl = bgl("ibl_cube_bgl", &[u_entry, tex_entry(wgpu::TextureViewDimension::Cube), samp_entry]);
         let u_bgl = bgl("ibl_u_bgl", &[u_entry]);
-        let layout = |b: Option<&wgpu::BindGroupLayout>| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ibl_pl"),
-                bind_group_layouts: &[b],
-                immediate_size: 0,
-            })
-        };
-        let module = |label: &str, src: String| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) })
-        };
-        let map_pl = layout(Some(&map_bgl));
-        let cube_pl = layout(Some(&cube_bgl));
-        let map_pipeline = pipeline(device, "ibl_map", &map_pl, &module("ibl_map", format!("{IBL_COMMON}{MAP_FS}")), ENV_FORMAT);
-        let mip_pipeline = pipeline(device, "ibl_mip", &cube_pl, &module("ibl_mip", format!("{IBL_COMMON}{CUBE_SRC}{MIP_FS}")), ENV_FORMAT);
-        let prefilter_pipeline =
-            pipeline(device, "ibl_prefilter", &cube_pl, &module("ibl_prefilter", format!("{IBL_COMMON}{CUBE_SRC}{PREFILTER_FS}")), ENV_FORMAT);
-        let irradiance_pipeline =
-            pipeline(device, "ibl_irradiance", &cube_pl, &module("ibl_irr", format!("{IBL_COMMON}{CUBE_SRC}{IRRADIANCE_FS}")), ENV_FORMAT);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ibl_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -394,7 +375,67 @@ impl Ibl {
             ..Default::default()
         });
 
-        // BRDF LUT (once per renderer).
+        let dummy_lut = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("brdf_lut_dummy"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_cube = |label| {
+            let t = cube_tex(device, label, 1, 1, ENV_FORMAT);
+            cube_view(&t, 0, None)
+        };
+        let dummy = Arc::new(EnvMaps { base: dummy_cube("env_dummy_base"), specular: dummy_cube("env_dummy_spec"), irradiance: dummy_cube("env_dummy_irr") });
+        Self {
+            map_bgl,
+            cube_bgl,
+            u_bgl,
+            pipes: None,
+            sampler,
+            sky_pipelines: HashMap::new(),
+            sky_errors: HashMap::new(),
+            cache: HashMap::new(),
+            clock: 0,
+            lut: None,
+            dummy_lut,
+            dummy,
+        }
+    }
+
+    /// The BRDF LUT once any environment was built; a 1×1 placeholder before that (unused: has_env = 0).
+    pub fn lut_view(&self) -> &wgpu::TextureView {
+        self.lut.as_ref().unwrap_or(&self.dummy_lut)
+    }
+
+    /// Compiles the generation pipelines and renders the BRDF LUT on first use.
+    fn ensure_pipes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> [wgpu::RenderPipeline; 4] {
+        if let Some(p) = &self.pipes {
+            return p.clone();
+        }
+        let layout = |b: Option<&wgpu::BindGroupLayout>| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ibl_pl"),
+                bind_group_layouts: &[b],
+                immediate_size: 0,
+            })
+        };
+        let module = |label: &str, src: String| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) })
+        };
+        let map_pl = layout(Some(&self.map_bgl));
+        let cube_pl = layout(Some(&self.cube_bgl));
+        let pipes = [
+            pipeline(device, "ibl_map", &map_pl, &module("ibl_map", format!("{IBL_COMMON}{MAP_FS}")), ENV_FORMAT),
+            pipeline(device, "ibl_mip", &cube_pl, &module("ibl_mip", format!("{IBL_COMMON}{CUBE_SRC}{MIP_FS}")), ENV_FORMAT),
+            pipeline(device, "ibl_prefilter", &cube_pl, &module("ibl_prefilter", format!("{IBL_COMMON}{CUBE_SRC}{PREFILTER_FS}")), ENV_FORMAT),
+            pipeline(device, "ibl_irradiance", &cube_pl, &module("ibl_irr", format!("{IBL_COMMON}{CUBE_SRC}{IRRADIANCE_FS}")), ENV_FORMAT),
+        ];
         let lut_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("brdf_lut"),
             size: wgpu::Extent3d { width: LUT_SIZE, height: LUT_SIZE, depth_or_array_layers: 1 },
@@ -406,7 +447,8 @@ impl Ibl {
             view_formats: &[],
         });
         let lut_view = lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let lut_pipeline = pipeline(device, "brdf_lut", &layout(Some(&u_bgl)), &module("brdf_lut", format!("{IBL_COMMON}{LUT_FS}")), wgpu::TextureFormat::Rg16Float);
+        let lut_pipeline =
+            pipeline(device, "brdf_lut", &layout(Some(&self.u_bgl)), &module("brdf_lut", format!("{IBL_COMMON}{LUT_FS}")), wgpu::TextureFormat::Rg16Float);
         let lut_u = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lut_u"),
             contents: bytemuck::bytes_of(&IblU::default()),
@@ -414,34 +456,15 @@ impl Ibl {
         });
         let lut_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lut_bg"),
-            layout: &u_bgl,
+            layout: &self.u_bgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: lut_u.as_entire_binding() }],
         });
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("brdf_lut") });
         draw_fullscreen(&mut enc, &lut_view, &lut_pipeline, &lut_bg);
         queue.submit(std::iter::once(enc.finish()));
-
-        let dummy_cube = |label| {
-            let t = cube_tex(device, label, 1, 1, ENV_FORMAT);
-            cube_view(&t, 0, None)
-        };
-        let dummy = Arc::new(EnvMaps { base: dummy_cube("env_dummy_base"), specular: dummy_cube("env_dummy_spec"), irradiance: dummy_cube("env_dummy_irr") });
-        Self {
-            map_bgl,
-            cube_bgl,
-            u_bgl,
-            map_pipeline,
-            mip_pipeline,
-            prefilter_pipeline,
-            irradiance_pipeline,
-            sampler,
-            sky_pipelines: HashMap::new(),
-            sky_errors: HashMap::new(),
-            cache: HashMap::new(),
-            clock: 0,
-            lut: lut_view,
-            dummy,
-        }
+        self.lut = Some(lut_view);
+        self.pipes = Some(pipes.clone());
+        pipes
     }
 
     /// Environment maps for `env` (cached); `None` + diagnostic when the source can't be used.
@@ -528,6 +551,7 @@ impl Ibl {
         map: Option<&str>,
         diags: &mut Vec<Diagnostic>,
     ) -> Option<EnvMaps> {
+        let [map_pipeline, mip_pipeline, prefilter_pipeline, irradiance_pipeline] = self.ensure_pipes(device, queue);
         let (rs, rc) = env.rotation_deg.to_radians().sin_cos();
         let u_buf = |face: u32, roughness: f32, lod: f32, src_res: f32| {
             let u = IblU { face, mode: 0, roughness, lod, rot_cos: rc, rot_sin: rs, src_res, _pad: 0.0 };
@@ -576,7 +600,7 @@ impl Ibl {
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     ],
                 });
-                draw_fullscreen(&mut enc, &face_view(&base, face, 0), &self.map_pipeline, &bg);
+                draw_fullscreen(&mut enc, &face_view(&base, face, 0), &map_pipeline, &bg);
             }
         }
 
@@ -596,7 +620,7 @@ impl Ibl {
             let src = cube_view(&base, mip - 1, Some(1));
             for face in 0..6 {
                 let ub = u_buf(face, 0.0, 0.0, 0.0);
-                draw_fullscreen(&mut enc, &face_view(&base, face, mip), &self.mip_pipeline, &cube_bg(&src, &ub));
+                draw_fullscreen(&mut enc, &face_view(&base, face, mip), &mip_pipeline, &cube_bg(&src, &ub));
             }
         }
         let base_all = cube_view(&base, 0, None);
@@ -606,14 +630,14 @@ impl Ibl {
             let roughness = mip as f32 / (SPEC_MIPS - 1) as f32;
             for face in 0..6 {
                 let ub = u_buf(face, roughness, 0.0, BASE_SIZE as f32);
-                draw_fullscreen(&mut enc, &face_view(&spec, face, mip), &self.prefilter_pipeline, &cube_bg(&base_all, &ub));
+                draw_fullscreen(&mut enc, &face_view(&spec, face, mip), &prefilter_pipeline, &cube_bg(&base_all, &ub));
             }
         }
         // 4. Irradiance (cosine convolution of a low mip).
         let irr = cube_tex(device, "env_irradiance", IRR_SIZE, 1, ENV_FORMAT);
         for face in 0..6 {
             let ub = u_buf(face, 0.0, 5.0, BASE_SIZE as f32);
-            draw_fullscreen(&mut enc, &face_view(&irr, face, 0), &self.irradiance_pipeline, &cube_bg(&base_all, &ub));
+            draw_fullscreen(&mut enc, &face_view(&irr, face, 0), &irradiance_pipeline, &cube_bg(&base_all, &ub));
         }
         queue.submit(std::iter::once(enc.finish()));
         Some(EnvMaps { base: base_all, specular: cube_view(&spec, 0, None), irradiance: cube_view(&irr, 0, None) })

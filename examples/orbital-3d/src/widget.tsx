@@ -46,35 +46,41 @@ export default function Orbital3D() {
           borderColor: "rgba(255, 255, 255, 0.08)",
         }}
         draw={(ctx) => {
-          ctx.clear("rgba(0,0,0,0)");
-          ctx.ambient("#89b4fa", 0.42);
-          ctx.camera([0, 1.35, 3.65], [0, 0, 0], { fovDeg: 40 });
-          ctx.light([4.5, 5.5, 4.0], { color: "#ffffff", intensity: 1.35, kind: "directional" });
-          ctx.light([-3.5, -2.0, 2.5], { color: accent, intensity: 1.6, kind: "point" });
+          ctx.clear(null);
+          // Metals reflect their surroundings: a soft studio gradient (lighting only, not drawn).
+          ctx.environment({
+            wgsl: "fn sky(d: vec3f) -> vec3f { return mix(vec3f(0.02, 0.025, 0.04), vec3f(0.55, 0.6, 0.7), smoothstep(-0.3, 0.9, d.y)); }",
+            intensity: 1.2,
+          });
+          ctx.ambient("#89b4fa", 0.6);
+          ctx.camera([0, 1.35, 3.65], [0, 0, 0], { fov: 40 });
+          ctx.light("directional", { position: [4.5, 5.5, 4.0], color: "#ffffff", intensity: 3 });
+          ctx.light("point", { position: [-3.5, -2.0, 2.5], color: accent, intensity: 18 });
 
           ctx.torus({
             color: accent,
             rotationDeg: [orbit.pitch + 35, spin, 14],
-            scale: 1.08,
-            metallic: 0.85,
+            scale: 1.8,
+            metalness: 0.85,
             roughness: 0.22,
-            segments: 40,
+            segments: 96,
           });
           ctx.torus({
             color: "#7aa2f7",
             rotationDeg: [-orbit.pitch - 20, -spin * 0.7, 52],
-            scale: 0.84,
-            metallic: 0.78,
+            scale: 1.4,
+            metalness: 0.78,
             roughness: 0.26,
             wireframe: true,
-            segments: 28,
+            segments: 40,
           });
           ctx.octahedron({
             color: "#f6f5f1",
             emissive: accent,
+            emissiveIntensity: 0.6,
             rotationDeg: [spin * 0.5, orbit.yaw, 20],
-            scale: 0.36,
-            metallic: 0.45,
+            scale: 0.6,
+            metalness: 0.45,
             roughness: 0.2,
           });
           const satAngle = (spin * Math.PI) / 180;
@@ -82,8 +88,8 @@ export default function Orbital3D() {
             color: "#7ee787",
             emissive: "#2ea043",
             position: [Math.cos(satAngle) * 1.25, Math.sin(satAngle * 1.5) * 0.38, Math.sin(satAngle) * 1.25],
-            scale: 0.14,
-            metallic: 0.3,
+            scale: 0.28,
+            metalness: 0.3,
             roughness: 0.3,
           });
         }}

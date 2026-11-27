@@ -1,5 +1,6 @@
 // Lunar Observatory: today's real moon phase, computed from the clock alone.
-// A lit 3D sphere (sun direction = lunation angle) floats over a WGSL star sky.
+// A physically lit 3D moon (sun direction = lunation angle, procedural maria + craters in a WGSL
+// surface hook) floats over a WGSL star sky.
 
 const SYNODIC_DAYS = 29.530588853;
 const REF_NEW_MOON_MS = 947182440000; // 2000-01-06 18:14 UTC new moon
@@ -7,12 +8,9 @@ const DAY_MS = 86400000;
 
 const W = 440;
 const H = 232;
-// Camera at z=6, fov 30° -> visible half-height 1.608 world units.
-const HALF_H = 6 * Math.tan((15 * Math.PI) / 180);
-const HALF_W = HALF_H * (W / H);
 const MOON_PX_X = 104;
-const MOON_X = ((MOON_PX_X - W / 2) / (W / 2)) * HALF_W;
-const MOON_R_UV = 1 / HALF_H / 2; // moon radius as a fraction of height
+const MOON_R_PX = 72;
+const MOON_R_UV = MOON_R_PX / H; // moon radius as a fraction of height (for the sky halo)
 
 const SKY_WGSL = `
 fn hash21(p: vec2<f32>) -> f32 {
@@ -61,17 +59,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-// Darker basalt plains, as directions on the visible hemisphere [x, y, z, sphere radius].
-const MARIA = [
-  [-0.3, 0.38, 0.88, 0.7],
-  [-0.08, 0.5, 0.86, 0.6],
-  [0.2, 0.36, 0.91, 0.66],
-  [0.42, 0.1, 0.9, 0.58],
-  [-0.5, -0.04, 0.86, 0.64],
-  [-0.3, -0.2, 0.93, 0.56],
-  [0.02, -0.46, 0.89, 0.52],
-  [0.44, -0.4, 0.8, 0.46],
-];
+// Moon surface: params[0].xyz = moon center, params[0].w = ±1 hemisphere mirror.
+// Relief comes from an object-space height field (finite differences, no screen derivatives),
+// so it stays clean at any size.
+const MOON_SURFACE = `fn crater(v: vec2f, r: f32) -> f32 {
+  let d = v.x / r;
+  let bowl = -(1.0 - smoothstep(0.0, 1.0, d)) * 0.6;
+  let rim = exp(-pow((d - 1.0) * 3.0, 2.0)) * 0.35;
+  return bowl + rim;
+}
+
+fn moon_height(p: vec3f) -> f32 {
+  let big = crater(voronoi3(p * 3.2), 0.42);
+  let small = crater(voronoi3(p * 9.0 + vec3f(5.2)), 0.30);
+  let maria = smoothstep(0.02, 0.32, fbm3(p * 1.7 + vec3f(3.1, 1.7, 0.4), 4));
+  return big * 0.7 + small * 0.3 - maria * 0.25;
+}
+
+fn surface(s: SurfaceIn) -> Surface {
+  var o = default_surface(s);
+  let m = s.params[0].w;
+  var p = normalize(s.world_pos - s.params[0].xyz);
+  p.x = p.x * m;
+  let maria = smoothstep(0.02, 0.32, fbm3(p * 1.7 + vec3f(3.1, 1.7, 0.4), 4));
+  let grain = fbm3(p * 24.0, 3);
+  let highland = srgb_to_linear(vec3f(0.74, 0.71, 0.66));
+  let basalt = srgb_to_linear(vec3f(0.40, 0.39, 0.38));
+  o.albedo = mix(highland, basalt, maria) * (0.9 + 0.14 * grain);
+  o.roughness = 1.0;
+  o.metalness = 0.0;
+  // Gradient of the height field on the sphere → tilt the normal.
+  let e = 0.004;
+  let h0 = moon_height(p);
+  var g = vec3f(moon_height(p + vec3f(e, 0.0, 0.0)) - h0,
+                moon_height(p + vec3f(0.0, e, 0.0)) - h0,
+                moon_height(p + vec3f(0.0, 0.0, e)) - h0) / e;
+  g = g - p * dot(g, p);
+  g.x = g.x * m;
+  o.normal = normalize(s.normal - g * 0.06);
+  return o;
+}`;
 
 function phaseName(f) {
   if (f < 0.0339 || f >= 0.9661) return "New Moon";
@@ -146,35 +173,24 @@ export default function LunarObservatory() {
             time: sec + age,
             uniforms: [MOON_PX_X / W, 0.5, illum, MOON_R_UV],
           });
-          ctx.camera([0, 0, 6], [0, 0, 0], { fovDeg: 30 });
-          ctx.ambient("#4a5a86", 0.1);
-          ctx.light([Math.sin(theta) * mirror * 4, 0.35, -Math.cos(theta) * 4], {
+          ctx.camera([0, 0, 6], [0, 0, 0], { fov: 30 });
+          const center = ctx.pixelToWorld(MOON_PX_X, (H - 2) / 2);
+          const radius = MOON_R_PX * ctx.worldPerPixel();
+          // Faint earthshine on the night side; the sun is a physical directional light.
+          ctx.ambient("#4a5a86", 0.35);
+          ctx.light("directional", {
+            position: [center[0] + Math.sin(theta) * mirror * 4, 0.35, -Math.cos(theta) * 4],
+            target: center,
             color: "#fff1dc",
-            intensity: 1.3,
-            kind: "directional",
+            intensity: 5,
           });
-          // Mirrored z flips triangle winding so back-face culling keeps the outer shell.
           ctx.sphere({
-            position: [MOON_X, 0, 0],
-            scale: [1, 1, -1],
-            color: "#ddd6c6",
-            metallic: 0.0,
-            roughness: 1.0,
-            segments: 64,
+            key: "moon",
+            position: center,
+            radius,
+            segments: 128,
+            material: { wgsl: MOON_SURFACE, uniforms: [center[0], center[1], center[2], mirror] },
           });
-          for (const [x, y, z, s] of MARIA) {
-            // Near-unit sphere sunk to the core: a broad, almost flat cap breaks the surface.
-            const len = Math.hypot(x, y, z);
-            const depth = 1.012 - s; // clears 64-seg facet error, keeps the relief shallow
-            ctx.sphere({
-              position: [MOON_X + (x / len) * mirror * depth, (y / len) * depth, (z / len) * depth],
-              scale: [s, s, -s],
-              color: "#b2ab9d",
-              metallic: 0.0,
-              roughness: 1.0,
-              segments: 64,
-            });
-          }
         }}
       />
 

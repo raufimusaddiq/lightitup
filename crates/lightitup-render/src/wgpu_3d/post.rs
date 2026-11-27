@@ -86,9 +86,8 @@ struct Level {
 
 pub(crate) struct Bloom {
     bgl: wgpu::BindGroupLayout,
-    prefilter: wgpu::RenderPipeline,
-    down: wgpu::RenderPipeline,
-    up: wgpu::RenderPipeline,
+    /// prefilter, down, up — compiled on first bloom use.
+    pipes: Option<[wgpu::RenderPipeline; 3]>,
     sampler: wgpu::Sampler,
     chain: Option<(u32, u32, Vec<Level>)>,
     pub black: wgpu::TextureView,
@@ -124,9 +123,45 @@ impl Bloom {
                 },
             ],
         });
+        let sampler = || {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("bloom_sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        };
+        let black = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("bloom_black"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: BLOOM_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            pipes: None,
+            bgl,
+            sampler: sampler(),
+            chain: None,
+            black,
+            sampler_for_composite: sampler(),
+        }
+    }
+
+    fn ensure_pipes(&mut self, device: &wgpu::Device) -> [wgpu::RenderPipeline; 3] {
+        if let Some(p) = &self.pipes {
+            return p.clone();
+        }
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bloom_pl"),
-            bind_group_layouts: &[Some(&bgl)],
+            bind_group_layouts: &[Some(&self.bgl)],
             immediate_size: 0,
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom"), source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()) });
@@ -159,38 +194,9 @@ impl Bloom {
             dst_factor: wgpu::BlendFactor::OneMinusConstant,
             operation: wgpu::BlendOperation::Add,
         };
-        let sampler = || {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("bloom_sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            })
-        };
-        let black = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("bloom_black"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: BLOOM_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        Self {
-            prefilter: pipe("fs_prefilter", None),
-            down: pipe("fs_down", None),
-            up: pipe("fs_up", Some(wgpu::BlendState { color: lerp, alpha: lerp })),
-            bgl,
-            sampler: sampler(),
-            chain: None,
-            black,
-            sampler_for_composite: sampler(),
-        }
+        let pipes = [pipe("fs_prefilter", None), pipe("fs_down", None), pipe("fs_up", Some(wgpu::BlendState { color: lerp, alpha: lerp }))];
+        self.pipes = Some(pipes.clone());
+        pipes
     }
 
     fn ensure_chain(&mut self, device: &wgpu::Device, w: u32, h: u32) {
@@ -226,6 +232,7 @@ impl Bloom {
 
     /// Runs the bloom chain over the resolved HDR image.
     pub fn run(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView, w: u32, h: u32, spec: &Bloom3dSpec) {
+        let [prefilter, down, up] = self.ensure_pipes(device);
         self.ensure_chain(device, w, h);
         let threshold = spec.threshold.max(0.0);
         let levels = &self.chain.as_ref().expect("chain").2;
@@ -266,13 +273,13 @@ impl Bloom {
             rp.draw(0..3, 0..1);
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-        pass(enc, &levels[0].view, &self.prefilter, &bind(hdr, w, h), clear, 0.0);
+        pass(enc, &levels[0].view, &prefilter, &bind(hdr, w, h), clear, 0.0);
         for i in 1..LEVELS {
-            pass(enc, &levels[i].view, &self.down, &bind(&levels[i - 1].view, levels[i - 1].w, levels[i - 1].h), clear, 0.0);
+            pass(enc, &levels[i].view, &down, &bind(&levels[i - 1].view, levels[i - 1].w, levels[i - 1].h), clear, 0.0);
         }
         let radius = spec.radius.clamp(0.0, 1.0) as f64;
         for i in (0..LEVELS - 1).rev() {
-            pass(enc, &levels[i].view, &self.up, &bind(&levels[i + 1].view, levels[i + 1].w, levels[i + 1].h), wgpu::LoadOp::Load, radius);
+            pass(enc, &levels[i].view, &up, &bind(&levels[i + 1].view, levels[i + 1].w, levels[i + 1].h), wgpu::LoadOp::Load, radius);
         }
     }
 }

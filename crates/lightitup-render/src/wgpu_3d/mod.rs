@@ -41,7 +41,6 @@ const MSAA_SAMPLES: u32 = 4;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const BG_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const BG_SRGB_VIEW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_CACHED_SHADERS: usize = 16;
 const MAX_HOOK_MODULES: usize = 32;
@@ -68,24 +67,6 @@ fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
 "#;
 const POST_WGSL: &str = include_str!("shaders/post.wgsl");
 const DEFAULT_SURFACE_HOOK: &str = "fn surface(s: SurfaceIn) -> Surface { return default_surface(s); }";
-
-/// Composites the fullscreen `<shader>` layer (sRGB display color) into the linear HDR target.
-const BG_COMPOSITE_WGSL: &str = r#"
-@group(0) @binding(0) var bg: texture_2d<f32>;
-struct VsOut { @builtin(position) clip_pos: vec4<f32> };
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(3.0, 1.0), vec2<f32>(-1.0, 1.0));
-    var out: VsOut;
-    out.clip_pos = vec4<f32>(pos[vid], 0.0, 1.0);
-    return out;
-}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureLoad(bg, vec2<i32>(in.clip_pos.xy), 0);
-    return vec4<f32>(c.rgb * c.a, c.a);
-}
-"#;
 
 const FULLSCREEN_WGSL_HEADER: &str = r#"
 struct LightItUpUniforms {
@@ -236,7 +217,8 @@ struct PostUniforms {
     exposure: f32,
     mode: u32,
     bloom_strength: f32,
-    _pad: f32,
+    /// 1 when the display-referred `<shader>` layer should be composited under the tone-mapped scene.
+    has_bg: u32,
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -292,7 +274,10 @@ pub fn probe_3d_gpu() -> Wgpu3dInfo {
                 available: true,
                 adapter_name: Some(info.name),
                 backend: format!("{:?}", info.backend),
-                features: ["msaa-4x", "hdr-linear", "pbr", "tone-mapping", "wgsl-custom-shader", "wireframe", "premultiplied-alpha"]
+                features: [
+                    "msaa-4x", "hdr-linear", "pbr", "tone-mapping", "shadows", "ibl", "bloom", "fog", "gltf", "surface-hooks",
+                    "instancing", "wgsl-custom-shader", "wireframe", "premultiplied-alpha",
+                ]
                     .map(String::from)
                     .to_vec(),
                 primitives,
@@ -327,7 +312,6 @@ struct Targets {
     depth_view: wgpu::TextureView,
     hdr_view: wgpu::TextureView,
     bg_view: wgpu::TextureView,
-    bg_srgb_view: wgpu::TextureView,
     out_tex: wgpu::Texture,
     out_view: wgpu::TextureView,
 }
@@ -377,7 +361,6 @@ pub struct Wgpu3dRenderer {
     scene_bgl: wgpu::BindGroupLayout,
     mesh_bgl: wgpu::BindGroupLayout,
     shader_bgl: wgpu::BindGroupLayout,
-    tex_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
     mat_bgl: wgpu::BindGroupLayout,
     mat_sampler: wgpu::Sampler,
@@ -395,7 +378,7 @@ pub struct Wgpu3dRenderer {
     ibl: Ibl,
     bloom: Bloom,
     env_sampler: wgpu::Sampler,
-    env_bg_pipeline: wgpu::RenderPipeline,
+    env_bg_pipeline: Option<wgpu::RenderPipeline>,
     default_mat_bg: wgpu::BindGroup,
     mesh_layout: wgpu::PipelineLayout,
     pbr_module: wgpu::ShaderModule,
@@ -404,7 +387,6 @@ pub struct Wgpu3dRenderer {
     hook_errors: HashMap<u64, Diagnostic>,
     hook_clock: u64,
     identity_instance: wgpu::Buffer,
-    bg_composite: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
     shader_cache: HashMap<u64, wgpu::RenderPipeline>,
     targets: Option<Targets>,
@@ -529,7 +511,6 @@ impl Wgpu3dRenderer {
         let scene_bgl = bgl("scene_bgl", &[uniform_entry(0, false, None)]);
         let mesh_bgl = bgl("mesh_bgl", &[uniform_entry(0, true, Some(mesh_size))]);
         let shader_bgl = bgl("shader_bgl", &[uniform_entry(0, false, None)]);
-        let tex_bgl = bgl("tex_bgl", &[texture_entry(0)]);
         let post_bgl = bgl(
             "post_bgl",
             &[
@@ -551,6 +532,7 @@ impl Wgpu3dRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(4),
             ],
         );
         let mut mat_entries = vec![wgpu::BindGroupLayoutEntry {
@@ -698,21 +680,11 @@ impl Wgpu3dRenderer {
             })
         };
         let pbr_module = module("pbr_wgsl", PBR_WGSL.replace("//__SURFACE_HOOK__", DEFAULT_SURFACE_HOOK));
-        let bg_module = module("bg_composite", BG_COMPOSITE_WGSL.to_string());
         let post_module = module("post_wgsl", POST_WGSL.to_string());
-        let bg_composite = fullscreen_pipeline(
-            &device,
-            "bg_composite",
-            &pl("bg_pl", &[Some(&tex_bgl)]),
-            &bg_module,
-            HDR_FORMAT,
-            Some(PREMULTIPLIED),
-            true,
-        );
         let post_pipeline =
             fullscreen_pipeline(&device, "post", &pl("post_pl", &[Some(&post_bgl)]), &post_module, OUTPUT_FORMAT, None, false);
 
-        let ibl = Ibl::new(&device, &queue);
+        let ibl = Ibl::new(&device);
         let bloom = Bloom::new(&device);
         let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("env_sampler"),
@@ -723,33 +695,6 @@ impl Wgpu3dRenderer {
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
-        });
-        let env_bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("env_background"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &pbr_module,
-                entry_point: Some("vs_bg"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pbr_module,
-                entry_point: Some("fs_bg"),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: MSAA_SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-            multiview_mask: None,
-            cache: None,
         });
         let default_mat_bg = {
             let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&mat_sampler) }];
@@ -771,7 +716,6 @@ impl Wgpu3dRenderer {
             scene_bgl,
             mesh_bgl,
             shader_bgl,
-            tex_bgl,
             post_bgl,
             mat_bgl,
             mat_sampler,
@@ -789,7 +733,7 @@ impl Wgpu3dRenderer {
             ibl,
             bloom,
             env_sampler,
-            env_bg_pipeline,
+            env_bg_pipeline: None,
             default_mat_bg,
             mesh_layout,
             pbr_module,
@@ -798,7 +742,6 @@ impl Wgpu3dRenderer {
             hook_errors: HashMap::new(),
             hook_clock: 0,
             identity_instance,
-            bg_composite,
             post_pipeline,
             shader_cache: HashMap::new(),
             targets: None,
@@ -870,6 +813,42 @@ impl Wgpu3dRenderer {
             cache: None,
         });
         self.mesh_pipelines.insert(key, p.clone());
+        p
+    }
+
+    /// Environment background pipeline, compiled on first use.
+    fn env_bg_pipeline(&mut self) -> wgpu::RenderPipeline {
+        if let Some(p) = &self.env_bg_pipeline {
+            return p.clone();
+        }
+        let p = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("env_background"),
+            layout: Some(&self.mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &self.pbr_module,
+                entry_point: Some("vs_bg"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.pbr_module,
+                entry_point: Some("fs_bg"),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: MSAA_SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
+        self.env_bg_pipeline = Some(p.clone());
         p
     }
 
@@ -980,7 +959,7 @@ impl Wgpu3dRenderer {
         let msaa = tex("3d_msaa", HDR_FORMAT, MSAA_SAMPLES, rt, &[]);
         let depth = tex("3d_depth", DEPTH_FORMAT, MSAA_SAMPLES, rt, &[]);
         let hdr = tex("3d_hdr", HDR_FORMAT, 1, rt_bind, &[]);
-        let bg = tex("3d_bg", BG_FORMAT, 1, rt_bind, &[BG_SRGB_VIEW]);
+        let bg = tex("3d_bg", BG_FORMAT, 1, rt_bind, &[]);
         let out_tex = tex("3d_out", OUTPUT_FORMAT, 1, rt | wgpu::TextureUsages::COPY_SRC, &[]);
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         self.targets = Some(Targets {
@@ -990,7 +969,6 @@ impl Wgpu3dRenderer {
             depth_view: view(&depth),
             hdr_view: view(&hdr),
             bg_view: view(&bg),
-            bg_srgb_view: bg.create_view(&wgpu::TextureViewDescriptor { format: Some(BG_SRGB_VIEW), ..Default::default() }),
             out_view: view(&out_tex),
             out_tex,
         });
@@ -1265,6 +1243,7 @@ impl Wgpu3dRenderer {
             max_lod: (SPEC_MIPS - 1) as f32,
         };
         let env = env_maps.unwrap_or_else(|| self.ibl.dummy.clone());
+        let env_bg_pipeline = (env_u.background != 0).then(|| self.env_bg_pipeline());
         let scene_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_u"),
             contents: bytemuck::bytes_of(&su),
@@ -1320,7 +1299,7 @@ impl Wgpu3dRenderer {
                 ToneMapping::Reinhard => 4,
             },
             bloom_strength: scene.bloom.as_ref().map(|b| b.strength.max(0.0)).unwrap_or(0.0),
-            _pad: 0.0,
+            has_bg: u32::from(bg_pipeline.is_some()),
         };
         let post_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post_u"),
@@ -1395,13 +1374,13 @@ impl Wgpu3dRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: shadow_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&env.specular) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&env.irradiance) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ibl.lut) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(self.ibl.lut_view()) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
                 wgpu::BindGroupEntry { binding: 7, resource: env_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&env.base) },
             ],
         });
-        let bg_tex_bg = bg_pipeline.as_ref().map(|(pipe, sh)| {
+        if let Some((pipe, sh)) = bg_pipeline.as_ref() {
             let su = pack_shader_uniforms(w as f32, h as f32, sh);
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("shader_u"),
@@ -1431,12 +1410,7 @@ impl Wgpu3dRenderer {
                 pass.set_bind_group(0, &ubg, &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_tex"),
-                layout: &self.tex_bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.bg_srgb_view) }],
-            })
-        });
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3d_mesh_pass"),
@@ -1455,17 +1429,12 @@ impl Wgpu3dRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if env_u.background != 0 {
-                pass.set_pipeline(&self.env_bg_pipeline);
+            if let Some(p) = &env_bg_pipeline {
+                pass.set_pipeline(p);
                 pass.set_bind_group(0, &scene_bg, &[]);
                 pass.set_bind_group(1, &mesh_bg, &[0]);
                 pass.set_bind_group(2, &self.default_mat_bg, &[]);
                 pass.set_bind_group(3, &shadow_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            if let Some(bgb) = &bg_tex_bg {
-                pass.set_pipeline(&self.bg_composite);
-                pass.set_bind_group(0, bgb, &[]);
                 pass.draw(0..3, 0..1);
             }
             pass.set_bind_group(0, &scene_bg, &[]);
@@ -1492,6 +1461,7 @@ impl Wgpu3dRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: post_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler_for_composite) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.bg_view) },
             ],
         });
         {
@@ -2011,6 +1981,19 @@ mod tests {
         let out = r.render_scene(&bad, 16, 16).expect("bad WGSL must not fail the frame");
         let d = out.diagnostics.iter().find(|d| d.code == "wgsl_compile_error").expect("diagnostic");
         assert_eq!(d.source.as_deref(), Some("shader"));
+    }
+
+    #[test]
+    fn shader_background_bypasses_tone_mapping() {
+        let Some(mut r) = gpu() else { return };
+        // Default tone mapping (neutral) must not touch the display-referred <shader> layer.
+        let s = Scene3dSpec {
+            shader: Some(Shader3dSpec { wgsl: "return vec4<f32>(0.1, 0.2, 0.3, 0.9);".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let c = px(&r.render_scene(&s, 8, 8).unwrap().bgra, 8, 4, 4);
+        // Premultiplied BGRA: 0.1·0.9·255 ≈ 23, 0.2·0.9·255 ≈ 46, 0.3·0.9·255 ≈ 69, a ≈ 230.
+        assert!((c[2] as i32 - 23).abs() <= 2 && (c[1] as i32 - 46).abs() <= 2 && (c[0] as i32 - 69).abs() <= 2 && (c[3] as i32 - 230).abs() <= 2, "{c:?}");
     }
 
     #[test]

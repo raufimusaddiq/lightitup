@@ -251,10 +251,11 @@ fn rotate2(p: vec2<f32>, angle: f32) -> vec2<f32> {
 /// Bump-maps `n` by a scalar height field using screen-space derivatives (Mikkelsen 2010).
 /// Call from uniform control flow (not inside a branch that depends on per-pixel values).
 fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, height: f32, strength: f32) -> vec3<f32> {
-    let dp_dx = dpdx(world_pos);
-    let dp_dy = dpdy(world_pos);
-    let dh_dx = dpdx(height) * strength;
-    let dh_dy = dpdy(height) * strength;
+    // Fine (per-pixel) derivatives: coarse ones are constant per 2×2 quad and look blocky.
+    let dp_dx = dpdxFine(world_pos);
+    let dp_dy = dpdyFine(world_pos);
+    let dh_dx = dpdxFine(height) * strength;
+    let dh_dy = dpdyFine(height) * strength;
     let r1 = cross(dp_dy, n);
     let r2 = cross(n, dp_dx);
     let det = dot(dp_dx, r1);

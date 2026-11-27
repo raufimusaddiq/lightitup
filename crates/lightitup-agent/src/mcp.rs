@@ -237,8 +237,8 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
                                 "text": format!(
                                     "Co-design a native Windows 2D + 3D LightItUp widget for: {goal}.\n\
                                      1. Call `desktop_context` and `render_capabilities` to inspect monitors, DPI, DX12 3D GPU support, and active widgets.\n\
-                                     2. Read `lightitup://sdk/widget.d.ts` if you need exact 2D (`<canvas>`) or 3D (`<canvas3d>`, `<scene3d>`, `<shader>`) signatures.\n\
-                                     3. Use `widget_preview_draft` to render a headless PNG + layout tree and inspect for 0 clipped/zero-sized nodes.\n\
+                                     2. Read `lightitup://sdk/widget.d.ts` for exact 2D (`<canvas>`) and 3D (`CanvasContext3D`) signatures, and the 3D section of `lightitup://sdk/guide.md` for WGSL hook contracts.\n\
+                                     3. Use `widget_preview_draft` to render a headless PNG + layout tree; fix every `error` in `diagnostics` (they name the prop/line/file) and inspect for 0 clipped/zero-sized nodes.\n\
                                      4. Deploy with `widget_upsert` only after verifying the rendered PNG."
                                 )
                             }
@@ -325,7 +325,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "widget_preview_draft",
-            "description": "Render a 2D or 3D (<canvas3d>, <scene3d>, <shader>) widget bundle or inline TSX draft headlessly via Direct2D + wgpu DX12 and return the PNG image + layout tree report",
+            "description": "Render a 2D or 3D (<canvas3d>, <scene3d>, <shader>) widget bundle or inline TSX draft headlessly via Direct2D + wgpu DX12 and return the PNG image + a report with the layout tree, `diagnostics` (errors/warnings with fix hints: WGSL errors at your line numbers, unknown props, bad assets, black/blown-out frames, meshes outside the view) and `stats3d`",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -542,12 +542,7 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
         "render_capabilities" => {
             let caps = json!({
                 "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
-                "canvas3d": {
-                    "gpu": lightitup_render::probe_3d_gpu(),
-                    "tags": ["canvas3d", "scene3d", "shader", "camera", "light", "mesh"],
-                    "primitives": lightitup_render::SUPPORTED_3D_PRIMITIVES,
-                    "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) }",
-                }
+                "canvas3d": crate::codemode::canvas3d_capabilities(),
             });
             Ok(text_tool_result(&caps))
         }

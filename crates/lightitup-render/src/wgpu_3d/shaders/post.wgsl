@@ -6,13 +6,15 @@ struct PostU {
     exposure: f32,
     mode: u32,      // 0 none, 1 neutral, 2 aces, 3 agx, 4 reinhard
     bloom_strength: f32,
-    _pad: f32,
+    has_bg: u32,
 };
 
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> pu: PostU;
 @group(0) @binding(2) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(3) var bloom_samp: sampler;
+// Display-referred <shader> layer: composited under the tone-mapped scene, never tone-mapped.
+@group(0) @binding(4) var bg_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -113,6 +115,15 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+fn under_shader_layer(px: vec2<i32>, scene: vec4<f32>) -> vec4<f32> {
+    if (pu.has_bg == 0u) {
+        return scene;
+    }
+    let bg = textureLoad(bg_tex, px, 0);
+    // The shader pass alpha-blends over transparent black, so `bg` is already premultiplied.
+    return vec4<f32>(scene.rgb + bg.rgb * (1.0 - scene.a), scene.a + bg.a * (1.0 - scene.a));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let src = textureLoad(hdr_tex, vec2<i32>(in.clip_pos.xy), 0);
@@ -122,7 +133,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let premul = src.rgb + glow;
     let a = saturate(src.a + max(glow.r, max(glow.g, glow.b)));
     if (a <= 0.0) {
-        return vec4<f32>(0.0);
+        return under_shader_layer(vec2<i32>(in.clip_pos.xy), vec4<f32>(0.0));
     }
     var c = max(premul / a, vec3<f32>(0.0)) * pu.exposure;
     switch (pu.mode) {
@@ -133,5 +144,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         default: {}
     }
     c = linear_to_srgb(saturate(c));
-    return vec4<f32>(c * a, a);
+    return under_shader_layer(vec2<i32>(in.clip_pos.xy), vec4<f32>(c * a, a));
 }

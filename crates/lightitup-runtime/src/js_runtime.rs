@@ -451,4 +451,118 @@ export default function ThreeD() {
             1.25
         );
     }
+    fn scene_of(draw_body: &str) -> lightitup_protocol::Scene3dSpec {
+        let tsx = format!(
+            "export default function W() {{ return <canvas3d width={{200}} height={{100}} draw={{(ctx) => {{ {draw_body} }}}} />; }}"
+        );
+        let out = render_js_widget(&tsx, &BTreeMap::new(), &json!({}), &json!({}), &JsRenderConfig::default())
+            .expect("3D TSX should eval cleanly");
+        out.tree.scene3d.expect("canvas3d scene")
+    }
+
+    #[test]
+    fn recorder_flattens_material_and_converts_radians() {
+        let s = scene_of("ctx.sphere({ rotation: [Math.PI, 0, 0], material: { roughness: 0.3, wgsl: 'x' } });");
+        let m = &s.meshes[0];
+        assert!((m.rotation_deg[0] - 180.0).abs() < 1e-3, "{:?}", m.rotation_deg);
+        assert_eq!(m.roughness, 0.3);
+        assert_eq!(m.wgsl.as_deref(), Some("x"));
+        assert_eq!((m.color.as_str(), m.metalness), ("#ffffff", 0.0), "three.js defaults");
+        assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    }
+
+    #[test]
+    fn recorder_flags_unknown_prop_with_suggestion() {
+        let s = scene_of("ctx.box({ metalnes: 1 }); ctx.light('point', { positon: [1, 2, 3] });");
+        let d = &s.diagnostics;
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0].code, "unknown_prop");
+        assert!(d[0].hint.as_deref().unwrap().contains("did you mean \"metalness\"?"), "{:?}", d[0].hint);
+        assert!(d[1].hint.as_deref().unwrap().contains("\"position\""));
+    }
+
+    #[test]
+    fn recorder_drops_non_finite_numbers_with_warning() {
+        let s = scene_of("ctx.box({ position: [NaN, 0, 0], roughness: 'shiny' });");
+        assert_eq!(s.meshes[0].position, [0.0, 0.0, 0.0]);
+        assert_eq!(s.meshes[0].roughness, 1.0);
+        assert_eq!(s.diagnostics.iter().filter(|d| d.code == "invalid_value").count(), 2, "{:?}", s.diagnostics);
+    }
+
+    #[test]
+    fn pixel_to_world_maps_corners() {
+        let s = scene_of(
+            "ctx.camera([0, 0, 10], [0, 0, 0], { fov: 90 });
+             ctx.box({ position: ctx.pixelToWorld(0, 0) });
+             ctx.box({ position: ctx.pixelToWorld(100, 50) });
+             ctx.box({ scale: ctx.worldPerPixel() });",
+        );
+        let p0 = s.meshes[0].position;
+        assert!((p0[0] + 20.0).abs() < 1e-3 && (p0[1] - 10.0).abs() < 1e-3 && p0[2].abs() < 1e-3, "{p0:?}");
+        assert!(s.meshes[1].position.iter().all(|v| v.abs() < 1e-3));
+        assert!((s.meshes[2].scale[0] - 0.2).abs() < 1e-4);
+        assert_eq!(s.camera.fov_deg, 90.0);
+        assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    }
+
+    #[test]
+    fn pixel_to_world_without_camera_warns() {
+        let s = scene_of("ctx.box({ position: ctx.pixelToWorld(10, 10) });");
+        assert!(s.diagnostics.iter().any(|d| d.code == "camera_not_set"));
+    }
+
+    #[test]
+    fn group_and_instances_record_parents() {
+        let s = scene_of(
+            "ctx.group({ position: [1, 0, 0] }, () => {
+                ctx.group({ rotationDeg: [0, 90, 0] }, () => { ctx.box(); });
+                ctx.instances('sphere', [{ position: [1, 0, 0] }, { position: [2, 0, 0], color: '#f00' }], { roughness: 0.5 });
+             });
+             ctx.box();",
+        );
+        assert_eq!(s.meshes[0].parents.len(), 2);
+        assert_eq!(s.meshes[0].parents[1].rotation_deg, [0.0, 90.0, 0.0]);
+        assert_eq!(s.meshes[1].parents.len(), 1);
+        assert_eq!(s.meshes[1].instances.len(), 2);
+        assert_eq!(s.meshes[1].instances[1].color.as_deref(), Some("#f00"));
+        assert_eq!(s.meshes[2].parents.len(), 0);
+    }
+
+    #[test]
+    fn light_accepts_kind_string_and_legacy_array() {
+        let s = scene_of(
+            "ctx.light('spot', { position: [0, 5, 0], angle: Math.PI / 6, castShadow: true });
+             ctx.light([4, 5, 3], { kind: 'point', intensity: 2 });",
+        );
+        use lightitup_protocol::LightKind;
+        assert_eq!(s.lights[0].kind, LightKind::Spot);
+        assert!((s.lights[0].angle_deg - 30.0).abs() < 1e-3);
+        assert!(s.lights[0].cast_shadow);
+        assert_eq!(s.lights[1].kind, LightKind::Point);
+        assert_eq!(s.lights[1].position, [4.0, 5.0, 3.0]);
+        assert_eq!(s.lights[1].intensity, 2.0);
+    }
+
+    #[test]
+    fn opacity_sets_transparent_and_scene_settings_record() {
+        let s = scene_of(
+            "ctx.box({ opacity: 0.4 }); ctx.toneMapping('aces'); ctx.exposure(1.5);
+             ctx.bloom({ strength: 0.8 }); ctx.fog({ color: '#000', density: 0.1 });
+             ctx.environment({ wgsl: 'fn sky(d: vec3f) -> vec3f { return d; }', background: true });
+             ctx.geometry({ positions: [0,0,0, 1,0,0, 0,1,0] }, { key: 'tri' });
+             ctx.model('asset://ship.glb', { scale: 2 });",
+        );
+        assert!(s.meshes[0].transparent);
+        assert_eq!(s.tone_mapping, lightitup_protocol::ToneMapping::Aces);
+        assert_eq!(s.exposure, 1.5);
+        assert_eq!(s.bloom.as_ref().unwrap().strength, 0.8);
+        assert_eq!(s.fog.as_ref().unwrap().density, Some(0.1));
+        assert!(s.environment.as_ref().unwrap().background);
+        assert_eq!(s.meshes[1].geometry.as_ref().unwrap().positions.len(), 9);
+        assert_eq!(s.meshes[1].key.as_deref(), Some("tri"));
+        assert_eq!(s.meshes[2].model.as_deref(), Some("asset://ship.glb"));
+        assert_eq!(s.meshes[2].scale, [2.0, 2.0, 2.0]);
+        assert_eq!((s.width, s.height), (Some(200.0), Some(100.0)));
+        assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    }
 }

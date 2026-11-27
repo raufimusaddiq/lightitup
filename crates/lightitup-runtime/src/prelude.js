@@ -147,78 +147,263 @@ function __createCanvasRecorder() {
   };
 }
 
+// ---- canvas3d recorder: three.js-familiar names → declarative Scene3dSpec + agent diagnostics ----
+const __DEG = 180 / Math.PI;
+const __TRANSFORM_KEYS = ["position", "rotation", "rotationDeg", "scale"];
+const __MATERIAL_KEYS = [
+  "color", "emissive", "emissiveIntensity", "metalness", "metallic", "roughness", "opacity", "transparent",
+  "side", "wireframe", "map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap",
+  "normalScale", "wgsl", "uniforms",
+];
+const __MESH_KEYS = [
+  "key", "primitive", ...__TRANSFORM_KEYS, ...__MATERIAL_KEYS, "material", "segments", "radius", "height",
+  "width", "depth", "tube", "innerRadius", "castShadow", "receiveShadow",
+];
+const __LIGHT_KEYS = [
+  "kind", "position", "target", "color", "intensity", "distance", "decay", "angle", "angleDeg", "penumbra",
+  "groundColor", "castShadow", "shadowBias", "shadowNormalBias", "shadowRadius", "shadowMapSize",
+];
+const __CAMERA_KEYS = ["position", "target", "up", "fov", "fovDeg", "near", "far", "type", "orthoHeight", "fit"];
+const __ENV_KEYS = ["map", "wgsl", "intensity", "background", "rotation", "rotationDeg"];
+const __FOG_KEYS = ["color", "density", "near", "far"];
+const __BLOOM_KEYS = ["threshold", "strength", "radius"];
+const __INSTANCE_KEYS = [...__TRANSFORM_KEYS, "color"];
+const __TONE_MAPPINGS = ["none", "neutral", "aces", "agx", "reinhard"];
+const __SIDES = ["front", "back", "double"];
+const __LIGHT_KINDS = ["directional", "point", "spot", "hemisphere", "ambient"];
+
+function __lev(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return d[a.length][b.length];
+}
+
 function __createCanvas3dRecorder(p) {
-  const baseScene = (p && p.scene && typeof p.scene === "object") ? p.scene : {};
-  const scene = {
-    clearColor: p.clearColor ?? baseScene.clearColor ?? null,
-    ambientColor: p.ambientColor ?? baseScene.ambientColor ?? null,
-    ambientIntensity: p.ambientIntensity ?? baseScene.ambientIntensity ?? 0.35,
-    camera: p.camera ? { ...p.camera } : (baseScene.camera ? { ...baseScene.camera } : { position: [0, 1.6, 4.2], target: [0, 0, 0], up: [0, 1, 0], fovDeg: 42 }),
-    lights: Array.isArray(p.lights) ? p.lights.slice() : (Array.isArray(baseScene.lights) ? baseScene.lights.slice() : []),
-    meshes: Array.isArray(p.meshes) ? p.meshes.slice() : (Array.isArray(baseScene.meshes) ? baseScene.meshes.slice() : []),
-    shader: (typeof p.wgsl === "string")
-      ? {
-          wgsl: p.wgsl,
-          time: Number(p.time ?? 0),
-          uniforms: Array.isArray(p.uniforms) ? p.uniforms.map(Number) : [],
-          audioBands: Array.isArray(p.audioBands) ? p.audioBands.map(Number) : [],
+  const diagnostics = [];
+  const warned = new Set();
+  const diag = (code, message, hint, once) => {
+    if (once) {
+      if (warned.has(code)) return;
+      warned.add(code);
+    }
+    diagnostics.push({ severity: "warning", code, message, hint: hint ?? null, source: null });
+  };
+  const checkKeys = (where, obj, allowed) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const k of Object.keys(obj)) {
+      if (allowed.includes(k)) continue;
+      let best = null;
+      let bestD = 3;
+      for (const a of allowed) {
+        const d = __lev(k.toLowerCase(), a.toLowerCase());
+        if (d < bestD) {
+          bestD = d;
+          best = a;
         }
-      : (baseScene.shader ? { ...baseScene.shader } : null),
+      }
+      diag("unknown_prop", `${where}: unknown prop "${k}" (ignored)`,
+        best ? `did you mean "${best}"?` : `valid props: ${allowed.join(", ")}`);
+    }
+  };
+  const num = (where, v) => {
+    if (v === undefined || v === null) return undefined;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    diag("invalid_value", `${where} must be a finite number, got ${typeof v === "number" ? String(v) : JSON.stringify(v)}`, "value ignored");
+    return undefined;
+  };
+  const vec3 = (where, v) => {
+    if (v === undefined || v === null) return undefined;
+    if (Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === "number" && Number.isFinite(x))) return v.map(Number);
+    diag("invalid_value", `${where} must be [x, y, z] finite numbers, got ${JSON.stringify(v)}`, "value ignored");
+    return undefined;
+  };
+  const str = (where, v) => {
+    if (v === undefined || v === null) return undefined;
+    if (typeof v === "string") return v;
+    diag("invalid_value", `${where} must be a string, got ${JSON.stringify(v)}`, "value ignored");
+    return undefined;
+  };
+  const oneOf = (where, v, options) => {
+    if (v === undefined || v === null) return undefined;
+    const s = String(v).toLowerCase();
+    if (options.includes(s)) return s;
+    diag("invalid_value", `${where} must be one of ${options.join(", ")}, got ${JSON.stringify(v)}`, "value ignored");
+    return undefined;
+  };
+  const set = (o, k, v) => {
+    if (v !== undefined) o[k] = v;
+  };
+  const transform = (where, o, out) => {
+    set(out, "position", vec3(`${where}.position`, o.position));
+    const deg = vec3(`${where}.rotationDeg`, o.rotationDeg);
+    const rad = vec3(`${where}.rotation`, o.rotation);
+    set(out, "rotationDeg", deg ?? (rad ? rad.map((r) => r * __DEG) : undefined));
+    if (typeof o.scale === "number") {
+      const sc = num(`${where}.scale`, o.scale);
+      if (sc !== undefined) out.scale = [sc, sc, sc];
+    } else {
+      set(out, "scale", vec3(`${where}.scale`, o.scale));
+    }
+    return out;
   };
 
-  const addMesh = (primitive, opts = {}) => {
-    scene.meshes.push({
-      primitive: String(primitive || "cube"),
-      position: Array.isArray(opts.position) ? opts.position.map(Number) : [0, 0, 0],
-      rotationDeg: Array.isArray(opts.rotationDeg)
-        ? opts.rotationDeg.map(Number)
-        : (Array.isArray(opts.rotation) ? opts.rotation.map(Number) : [0, 0, 0]),
-      scale: Array.isArray(opts.scale)
-        ? opts.scale.map(Number)
-        : (typeof opts.scale === "number" ? [opts.scale, opts.scale, opts.scale] : [1, 1, 1]),
-      color: opts.color ?? "#ff5a36",
-      emissive: opts.emissive ?? null,
-      metallic: opts.metallic != null ? Number(opts.metallic) : 0.2,
-      roughness: opts.roughness != null ? Number(opts.roughness) : 0.45,
-      opacity: opts.opacity != null ? Number(opts.opacity) : 1.0,
-      wireframe: Boolean(opts.wireframe),
-      segments: opts.segments != null ? Number(opts.segments) : null,
-    });
+  const base = (p && p.scene && typeof p.scene === "object") ? p.scene : {};
+  const scene = {
+    clearColor: p.clearColor ?? base.clearColor ?? null,
+    ambientColor: p.ambientColor ?? base.ambientColor ?? null,
+    ambientIntensity: Number(p.ambientIntensity ?? base.ambientIntensity ?? 0),
+    camera: { position: [0, 0, 5], target: [0, 0, 0], up: [0, 1, 0], fovDeg: 50 },
+    lights: [],
+    meshes: [],
+    shader: null,
+    diagnostics,
   };
+  set(scene, "width", typeof p.width === "number" ? p.width : undefined);
+  set(scene, "height", typeof p.height === "number" ? p.height : undefined);
+  let cameraSet = false;
+  const parents = [];
 
   const ctx = {
     clear(color) { scene.clearColor = color == null ? null : String(color); },
     ambient(color, intensity) {
       if (color != null) scene.ambientColor = String(color);
-      if (intensity != null) scene.ambientIntensity = Number(intensity);
+      const i = num("ambient intensity", intensity);
+      if (i !== undefined) scene.ambientIntensity = i;
     },
     camera(position, target, opts = {}) {
-      scene.camera = {
-        ...scene.camera,
-        ...(opts || {}),
-        position: Array.isArray(position) ? position.map(Number) : scene.camera.position,
-        target: Array.isArray(target) ? target.map(Number) : scene.camera.target,
-      };
+      checkKeys("camera", opts, __CAMERA_KEYS);
+      const c = { ...scene.camera };
+      set(c, "position", vec3("camera position", position) ?? vec3("camera.position", opts.position));
+      set(c, "target", vec3("camera target", target) ?? vec3("camera.target", opts.target));
+      set(c, "up", vec3("camera.up", opts.up));
+      set(c, "fovDeg", num("camera.fov", opts.fov ?? opts.fovDeg));
+      set(c, "near", num("camera.near", opts.near));
+      set(c, "far", num("camera.far", opts.far));
+      set(c, "type", oneOf("camera.type", opts.type, ["perspective", "orthographic"]));
+      set(c, "orthoHeight", num("camera.orthoHeight", opts.orthoHeight));
+      if (opts.fit) {
+        const f = opts.fit === true ? {} : opts.fit;
+        c.fit = { targets: Array.isArray(f.targets) ? f.targets.map(String) : [], padding: num("camera.fit.padding", f.padding) ?? 0.1 };
+      }
+      scene.camera = c;
+      cameraSet = true;
     },
-    light(position, opts = {}) {
-      scene.lights.push({
-        position: Array.isArray(position) ? position.map(Number) : [3, 5, 4],
-        color: (opts && opts.color) ?? "#ffffff",
-        intensity: (opts && opts.intensity != null) ? Number(opts.intensity) : 1.0,
-        kind: (opts && opts.kind) ?? "directional",
+    light(kindOrPosition, opts = {}) {
+      opts = opts || {};
+      checkKeys("light", opts, __LIGHT_KEYS);
+      const l = {};
+      if (typeof kindOrPosition === "string") {
+        set(l, "kind", oneOf("light kind", kindOrPosition, __LIGHT_KINDS));
+        set(l, "position", vec3("light.position", opts.position));
+      } else {
+        set(l, "position", vec3("light position", kindOrPosition));
+        set(l, "kind", oneOf("light.kind", opts.kind, __LIGHT_KINDS));
+      }
+      set(l, "target", vec3("light.target", opts.target));
+      set(l, "color", str("light.color", opts.color));
+      for (const k of ["intensity", "distance", "decay", "penumbra", "shadowBias", "shadowNormalBias", "shadowRadius", "shadowMapSize"]) {
+        set(l, k, num(`light.${k}`, opts[k]));
+      }
+      const angleDeg = num("light.angleDeg", opts.angleDeg);
+      const angle = num("light.angle", opts.angle);
+      set(l, "angleDeg", angleDeg ?? (angle !== undefined ? angle * __DEG : undefined));
+      set(l, "groundColor", str("light.groundColor", opts.groundColor));
+      if (opts.castShadow !== undefined) l.castShadow = Boolean(opts.castShadow);
+      scene.lights.push(l);
+    },
+    mesh(primitive, opts = {}) {
+      opts = opts || {};
+      checkKeys(`${primitive}`, opts, __MESH_KEYS);
+      if (opts.material !== undefined) checkKeys(`${primitive}.material`, opts.material, __MATERIAL_KEYS);
+      const o = { ...opts, ...(opts.material && typeof opts.material === "object" ? opts.material : {}) };
+      const m = transform(String(primitive), o, { primitive: String(primitive || "box") });
+      set(m, "key", o.key != null ? String(o.key) : undefined);
+      for (const k of ["color", "emissive", "map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "wgsl"]) {
+        set(m, k, str(`${primitive}.${k}`, o[k]));
+      }
+      for (const k of ["emissiveIntensity", "roughness", "opacity", "normalScale", "radius", "height", "width", "depth", "tube", "innerRadius"]) {
+        set(m, k, num(`${primitive}.${k}`, o[k]));
+      }
+      set(m, "metalness", num(`${primitive}.metalness`, o.metalness ?? o.metallic));
+      const segs = num(`${primitive}.segments`, o.segments);
+      if (segs !== undefined) m.segments = Math.max(0, Math.round(segs));
+      set(m, "side", oneOf(`${primitive}.side`, o.side, __SIDES));
+      for (const k of ["transparent", "wireframe", "castShadow", "receiveShadow"]) {
+        if (o[k] !== undefined) m[k] = Boolean(o[k]);
+      }
+      if (o.uniforms !== undefined) {
+        const u = Array.isArray(o.uniforms) ? o.uniforms.map((v, i) => num(`${primitive}.uniforms[${i}]`, v) ?? 0) : [];
+        if (u.length > 16) diag("too_many_uniforms", `${primitive}.uniforms has ${u.length} values; only 16 reach the shader`, "pack values into 16 floats");
+        m.uniforms = u.slice(0, 16);
+      }
+      if (m.opacity !== undefined && m.opacity < 1) m.transparent = true;
+      if (parents.length) m.parents = parents.map((t) => ({ ...t }));
+      scene.meshes.push(m);
+      return m;
+    },
+    geometry(geo, opts = {}) {
+      const g = geo || {};
+      const arr = (k) => (g[k] == null ? [] : Array.from(g[k], Number));
+      const m = ctx.mesh("custom", opts);
+      m.geometry = { positions: arr("positions"), normals: arr("normals"), uvs: arr("uvs"), indices: arr("indices") };
+      return m;
+    },
+    model(uri, opts = {}) {
+      const m = ctx.mesh("model", opts);
+      m.model = String(uri);
+      return m;
+    },
+    instances(what, transforms, opts = {}) {
+      const m = (what && typeof what === "object") ? ctx.geometry(what, opts) : ctx.mesh(String(what), opts);
+      m.instances = (Array.isArray(transforms) ? transforms : []).map((t, i) => {
+        checkKeys(`instances[${i}]`, t, __INSTANCE_KEYS);
+        const inst = transform(`instances[${i}]`, t || {}, {});
+        set(inst, "color", str(`instances[${i}].color`, t && t.color));
+        return inst;
       });
+      return m;
     },
-    mesh: addMesh,
-    cube: (opts) => addMesh("cube", opts),
-    box: (opts) => addMesh("box", opts),
-    sphere: (opts) => addMesh("sphere", opts),
-    icosphere: (opts) => addMesh("icosphere", opts),
-    torus: (opts) => addMesh("torus", opts),
-    cylinder: (opts) => addMesh("cylinder", opts),
-    cone: (opts) => addMesh("cone", opts),
-    octahedron: (opts) => addMesh("octahedron", opts),
-    plane: (opts) => addMesh("plane", opts),
-    ring: (opts) => addMesh("ring", opts),
+    group(t, fn) {
+      checkKeys("group", t, __TRANSFORM_KEYS);
+      parents.push(transform("group", t || {}, {}));
+      try {
+        if (typeof fn === "function") fn();
+      } finally {
+        parents.pop();
+      }
+    },
+    environment(opts = {}) {
+      checkKeys("environment", opts, __ENV_KEYS);
+      const e = {};
+      set(e, "map", str("environment.map", opts.map));
+      set(e, "wgsl", str("environment.wgsl", opts.wgsl));
+      set(e, "intensity", num("environment.intensity", opts.intensity));
+      if (opts.background !== undefined) e.background = Boolean(opts.background);
+      const rd = num("environment.rotationDeg", opts.rotationDeg);
+      const r = num("environment.rotation", opts.rotation);
+      set(e, "rotationDeg", rd ?? (r !== undefined ? r * __DEG : undefined));
+      scene.environment = e;
+    },
+    fog(opts = {}) {
+      checkKeys("fog", opts, __FOG_KEYS);
+      const f = {};
+      set(f, "color", str("fog.color", opts.color));
+      for (const k of ["density", "near", "far"]) set(f, k, num(`fog.${k}`, opts[k]));
+      scene.fog = f;
+    },
+    bloom(opts = {}) {
+      checkKeys("bloom", opts, __BLOOM_KEYS);
+      const b = {};
+      for (const k of __BLOOM_KEYS) set(b, k, num(`bloom.${k}`, opts[k]));
+      scene.bloom = b;
+    },
+    toneMapping(mode) { set(scene, "toneMapping", oneOf("toneMapping", mode, __TONE_MAPPINGS)); },
+    exposure(v) { set(scene, "exposure", num("exposure", v)); },
     shader(wgsl, opts = {}) {
       scene.shader = {
         wgsl: String(wgsl || ""),
@@ -227,7 +412,71 @@ function __createCanvas3dRecorder(p) {
         audioBands: Array.isArray(opts && opts.audioBands) ? opts.audioBands.map(Number) : [],
       };
     },
+    /** Widget pixel (x right, y down) → world point on the plane through camera.target, moved `depth` toward the camera. */
+    pixelToWorld(x, y, depth = 0) {
+      const v = view(depth);
+      if (!v) return [0, 0, 0];
+      const sx = ((Number(x) / v.W) * 2 - 1) * v.halfH * v.aspect;
+      const sy = (1 - (Number(y) / v.H) * 2) * v.halfH;
+      return [0, 1, 2].map((i) => v.center[i] + v.r[i] * sx + v.u[i] * sy);
+    },
+    /** World units covered by one widget pixel on that plane. */
+    worldPerPixel(depth = 0) {
+      const v = view(depth);
+      return v ? (2 * v.halfH) / v.H : 0;
+    },
   };
+  ["box", "cube", "sphere", "icosphere", "torus", "cylinder", "cone", "octahedron", "plane", "ring"].forEach((prim) => {
+    ctx[prim] = (opts) => ctx.mesh(prim, opts);
+  });
+
+  function view(depth) {
+    if (!cameraSet) diag("camera_not_set", "pixelToWorld/worldPerPixel used before ctx.camera(...)", "call ctx.camera(position, target, { fov }) first; using the default camera", true);
+    if (scene.camera.fit) diag("pixel_to_world_with_fit", "pixelToWorld/worldPerPixel can't know where camera.fit will move the camera", "use an explicit camera position, or skip fit", true);
+    const W = scene.width;
+    const H = scene.height;
+    if (!(W > 0 && H > 0)) {
+      diag("canvas_size_unknown", "pixelToWorld/worldPerPixel need numeric width and height props on <canvas3d>", "add width={...} height={...}", true);
+      return null;
+    }
+    const c = scene.camera;
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const len = (a) => Math.hypot(a[0], a[1], a[2]);
+    const norm = (a) => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+    const d = Number(depth) || 0;
+    const f = norm(sub(c.target, c.position));
+    const r = norm(cross(f, c.up || [0, 1, 0]));
+    const u = cross(r, f);
+    const dist = len(sub(c.target, c.position)) - d;
+    const halfH = c.type === "orthographic" ? (c.orthoHeight ?? 2) / 2 : dist * Math.tan(((c.fovDeg ?? 50) * Math.PI) / 360);
+    const center = [c.target[0] - f[0] * d, c.target[1] - f[1] * d, c.target[2] - f[2] * d];
+    return { W, H, aspect: W / H, halfH, r, u, center };
+  }
+
+  // Declarative props on <canvas3d>/<scene3d>.
+  if (p.camera || base.camera) {
+    const cam = p.camera || base.camera;
+    ctx.camera(cam.position, cam.target, cam);
+  }
+  for (const l of (Array.isArray(p.lights) ? p.lights : Array.isArray(base.lights) ? base.lights : [])) {
+    const { position, ...rest } = l || {};
+    ctx.light(position || rest.kind || "directional", { ...rest, position });
+  }
+  for (const m of (Array.isArray(p.meshes) ? p.meshes : Array.isArray(base.meshes) ? base.meshes : [])) {
+    const { primitive, ...rest } = m || {};
+    ctx.mesh(primitive || "box", rest);
+  }
+  if (p.environment) ctx.environment(p.environment);
+  if (p.fog) ctx.fog(p.fog);
+  if (p.bloom) ctx.bloom(p.bloom);
+  if (p.toneMapping !== undefined) ctx.toneMapping(p.toneMapping);
+  if (p.exposure !== undefined) ctx.exposure(p.exposure);
+  if (typeof p.wgsl === "string") {
+    ctx.shader(p.wgsl, p);
+  } else if (base.shader) {
+    scene.shader = { ...base.shader };
+  }
   return { scene, ctx };
 }
 

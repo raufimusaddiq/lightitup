@@ -16,10 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, RegisterClassExW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TrackPopupMenu, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    TPM_RETURNCMD, TrackPopupMenu, WM_CHAR, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING,
+    WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
@@ -80,6 +80,22 @@ pub enum WindowEvent {
         id: String,
         node_key: Option<String>,
     },
+    Drag {
+        id: String,
+        node_key: Option<String>,
+        x: f32,
+        y: f32,
+        value_ratio: f32,
+    },
+    CharInput {
+        id: String,
+        node_key: Option<String>,
+        ch: char,
+    },
+    Hotkey {
+        chord: String,
+        command: String,
+    },
     DisplayChanged,
     Menu {
         id: Option<String>,
@@ -102,27 +118,33 @@ struct WindowState {
     sibling_rects: Vec<Rect>,
     hovered_key: Option<String>,
     active_key: Option<String>,
+    dragging_rect: Option<(Option<String>, f32, f32)>,
+    focused_key: Option<String>,
     tracking_leave: bool,
     events: Sender<WindowEvent>,
 }
 
 impl WindowState {
-    fn hit_test_local(&self, lx: f32, ly: f32) -> (bool, Option<String>) {
-        // Walk in reverse paint order so topmost children win.
+    fn hit_test_full(&self, lx: f32, ly: f32) -> (bool, Option<&HitRect>) {
         let mut hit_opaque = false;
-        let mut hit_key = None;
+        let mut fallback_rect = None;
         for r in self.hit_rects.iter().rev() {
             if lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height {
                 hit_opaque = true;
                 if r.interactive {
-                    return (true, r.key.clone());
+                    return (true, Some(r));
                 }
-                if hit_key.is_none() {
-                    hit_key = r.key.clone();
+                if fallback_rect.is_none() {
+                    fallback_rect = Some(r);
                 }
             }
         }
-        (hit_opaque, hit_key)
+        (hit_opaque, fallback_rect)
+    }
+
+    fn hit_test_local(&self, lx: f32, ly: f32) -> (bool, Option<String>) {
+        let (opaque, rect) = self.hit_test_full(lx, ly);
+        (opaque, rect.and_then(|r| r.key.clone()))
     }
 }
 
@@ -183,6 +205,8 @@ impl WidgetWindow {
                 sibling_rects: Vec::new(),
                 hovered_key: None,
                 active_key: None,
+                dragging_rect: None,
+                focused_key: None,
                 tracking_leave: false,
                 events,
             });
@@ -401,6 +425,18 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             let lx = loword(lparam.0) as f32;
             let ly = hiword(lparam.0) as f32;
+            if let Some((ref drag_key, rx, rw)) = state.dragging_rect
+                && (wparam.0 & 0x0001) != 0
+            {
+                let ratio = ((lx - rx) / rw.max(1.0)).clamp(0.0, 1.0);
+                let _ = state.events.send(WindowEvent::Drag {
+                    id: state.id.clone(),
+                    node_key: drag_key.clone(),
+                    x: lx,
+                    y: ly,
+                    value_ratio: ratio,
+                });
+            }
             let (_, key) = state.hit_test_local(lx, ly);
             if state.hovered_key != key {
                 state.hovered_key = key.clone();
@@ -413,6 +449,7 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_MOUSELEAVE => {
             state.tracking_leave = false;
+            state.dragging_rect = None;
             if state.hovered_key.take().is_some() {
                 let _ = state.events.send(WindowEvent::HoverChanged {
                     id: state.id.clone(),
@@ -430,7 +467,18 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_LBUTTONDOWN => {
             let lx = loword(lparam.0) as f32;
             let ly = hiword(lparam.0) as f32;
-            let (_, key) = state.hit_test_local(lx, ly);
+            let hit = state
+                .hit_test_full(lx, ly)
+                .1
+                .map(|r| (r.key.clone(), r.x, r.width, r.interactive));
+            let key = hit.as_ref().and_then(|(k, _, _, _)| k.clone());
+            if let Some((ref rkey, rx, rw, true)) = hit {
+                state.dragging_rect = Some((rkey.clone(), rx, rw));
+                state.focused_key = rkey.clone();
+            } else {
+                state.dragging_rect = None;
+                state.focused_key = None;
+            }
             if state.active_key != key {
                 state.active_key = key.clone();
                 let _ = state.events.send(WindowEvent::ActiveChanged {
@@ -479,6 +527,7 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            state.dragging_rect = None;
             if state.active_key.take().is_some() {
                 let _ = state.events.send(WindowEvent::ActiveChanged {
                     id: state.id.clone(),
@@ -494,6 +543,25 @@ unsafe extern "system" fn widget_wnd_proc(
                 x: lx,
                 y: ly,
             });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1B {
+                // VK_ESCAPE releases focused TextInput state
+                state.focused_key = None;
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ref fkey) = state.focused_key
+                && let Some(ch) = char::from_u32(wparam.0 as u32)
+            {
+                let _ = state.events.send(WindowEvent::CharInput {
+                    id: state.id.clone(),
+                    node_key: Some(fkey.clone()),
+                    ch,
+                });
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

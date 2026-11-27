@@ -8,8 +8,9 @@ use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, S
 
 use crate::audio_fft::read_audio_fft;
 use crate::win_sensors::{
-    read_battery_status, read_display_brightness, read_foreground_window, read_gpu_status,
-    read_master_volume, read_media_now_playing, read_recycle_bin,
+    read_battery_status, read_bluetooth_status, read_display_brightness, read_foreground_window,
+    read_gpu_status, read_master_volume, read_media_now_playing, read_recycle_bin,
+    read_wifi_status,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +74,14 @@ pub fn list_builtin_topics() -> Vec<BuiltinTopicMeta> {
         BuiltinTopicMeta {
             topic: "os.recycle_bin",
             description: "Windows Recycle Bin item count and byte size",
+        },
+        BuiltinTopicMeta {
+            topic: "os.wifi",
+            description: "Connected Wi-Fi SSID, signal strength percentage, and adapter name",
+        },
+        BuiltinTopicMeta {
+            topic: "os.bluetooth",
+            description: "Bluetooth radio presence, paired devices, and active connection count",
         },
     ]
 }
@@ -274,6 +283,8 @@ impl BuiltinCollector {
             "media.now_playing" => read_media_now_playing(),
             "os.window" => read_foreground_window(),
             "os.recycle_bin" => read_recycle_bin(),
+            "os.wifi" => read_wifi_status(),
+            "os.bluetooth" => read_bluetooth_status(),
             other => TopicEnvelope {
                 topic: other.into(),
                 status: SourceStatus::Unavailable,

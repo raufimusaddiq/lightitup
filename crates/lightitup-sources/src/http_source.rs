@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use chrono::Local;
@@ -7,14 +8,25 @@ use lightitup_protocol::{SourceStatus, TopicEnvelope};
 use serde_json::{Value, json};
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::vault::SecretVault;
+
+#[derive(Clone)]
+struct CachedHttpEntry {
+    etag: String,
+    body: String,
+}
+
+fn etag_cache() -> &'static Mutex<HashMap<String, CachedHttpEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedHttpEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 struct WinHttpHandle(*mut c_void);
 
@@ -83,8 +95,41 @@ pub fn fetch_http_source_with_vault(
         (url.to_string(), headers.clone())
     };
 
-    match fetch_http_raw(&resolved_url, method, &resolved_headers) {
-        Ok((status_code, body)) => {
+    let is_get = method.trim().is_empty() || method.trim().eq_ignore_ascii_case("GET");
+    let mut request_headers = resolved_headers;
+    if is_get
+        && !request_headers.contains_key("If-None-Match")
+        && let Ok(cache) = etag_cache().lock()
+        && let Some(cached) = cache.get(&resolved_url)
+    {
+        request_headers.insert("If-None-Match".into(), cached.etag.clone());
+    }
+
+    match fetch_http_raw(&resolved_url, method, &request_headers) {
+        Ok((mut status_code, mut body, resp_etag)) => {
+            if status_code == 304
+                && is_get
+                && let Ok(cache) = etag_cache().lock()
+                && let Some(cached) = cache.get(&resolved_url)
+            {
+                body = cached.body.clone();
+                status_code = 200;
+            } else if (200..300).contains(&status_code)
+                && is_get
+                && let Some(etag) = resp_etag
+                && let Ok(mut cache) = etag_cache().lock()
+            {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                cache.insert(
+                    resolved_url.clone(),
+                    CachedHttpEntry {
+                        etag,
+                        body: body.clone(),
+                    },
+                );
+            }
             let parser_kind = parser.unwrap_or("auto").trim().to_ascii_lowercase();
             let data = match parser_kind.as_str() {
                 "raw" | "text" => json!({ "status": status_code, "text": body }),
@@ -151,7 +196,7 @@ fn fetch_http_raw(
     url: &str,
     method: &str,
     headers: &BTreeMap<String, String>,
-) -> Result<(u32, String), String> {
+) -> Result<(u32, String, Option<String>), String> {
     let url_wide: Vec<u16> = url.encode_utf16().collect();
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
@@ -263,6 +308,43 @@ fn fetch_http_raw(
             std::ptr::null_mut(),
         );
 
+        let mut hdr_bytes = 0u32;
+        let _ = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            PCWSTR::null(),
+            None,
+            &mut hdr_bytes,
+            std::ptr::null_mut(),
+        );
+        let resp_etag = if hdr_bytes > 0 {
+            let mut buf = vec![0u16; (hdr_bytes as usize).div_ceil(2)];
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                PCWSTR::null(),
+                Some(buf.as_mut_ptr().cast()),
+                &mut hdr_bytes,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+            {
+                let raw_hdr = String::from_utf16_lossy(&buf[..(hdr_bytes as usize) / 2]);
+                raw_hdr.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("etag") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut bytes = Vec::new();
         const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
         loop {
@@ -292,7 +374,7 @@ fn fetch_http_raw(
         }
 
         let body = String::from_utf8_lossy(&bytes).into_owned();
-        Ok((status_code, body))
+        Ok((status_code, body, resp_etag))
     }
 }
 
@@ -328,5 +410,43 @@ mod tests {
         assert_eq!(env.status, SourceStatus::Ok, "error: {:?}", env.error);
         assert_eq!(env.data["ok"], true);
         assert_eq!(env.data["models"][0], "qwen3:32b");
+    }
+
+    #[test]
+    fn reuses_cached_body_on_http_304_etag() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind etag port");
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if idx == 0 {
+                        let body = r#"{"cached":true,"count":7}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        assert!(req.contains("If-None-Match: \"v1\""));
+                        let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/etag", addr.port());
+        let env1 = fetch_http_source("etag", &url, "GET", &BTreeMap::new(), Some("json"));
+        let env2 = fetch_http_source("etag", &url, "GET", &BTreeMap::new(), Some("json"));
+        let _ = server.join();
+
+        assert_eq!(env1.status, SourceStatus::Ok);
+        assert_eq!(env2.status, SourceStatus::Ok);
+        assert_eq!(env2.data["count"], 7);
     }
 }

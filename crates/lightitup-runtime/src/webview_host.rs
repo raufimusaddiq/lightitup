@@ -2,7 +2,8 @@
 //! Unless a widget explicitly declares `runtime = "webview"`, `WebView2Loader.dll` is never
 //! loaded into the daemon process (0 MB WebView2 RAM overhead).
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +26,57 @@ pub struct WebView2ProbeReport {
     pub available: bool,
     pub runtime_version: Option<String>,
     pub loader_dll_found: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebView2HostStatus {
+    pub attached: bool,
+    pub bridge_html_path: PathBuf,
+    pub runtime_version: Option<String>,
+    pub message: String,
+}
+
+/// Materializes the bridged WebView2 HTML payload under `<data_dir>/webview2/<widget_id>/index.html`
+/// and attempts dynamic lazy loading of `WebView2Loader.dll` only when an opt-in widget loads.
+pub fn prepare_webview_session<T: serde::Serialize>(
+    data_dir: &Path,
+    widget_id: &str,
+    entry_html: &str,
+    data_map: &T,
+    theme: &Value,
+) -> Result<WebView2HostStatus, String> {
+    let probe = detect_webview2_runtime();
+    let dir = data_dir.join("webview2").join(widget_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create webview2 dir: {e}"))?;
+    let html_path = dir.join("index.html");
+    let bridged = build_webview_bridge_html(entry_html, data_map, theme);
+    fs::write(&html_path, bridged).map_err(|e| format!("failed to write bridged html: {e}"))?;
+
+    let (attached, message) = match LazyWebView2Loader::load() {
+        Ok(_loader) => (
+            probe.available,
+            format!(
+                "WebView2 v{} + Loader active",
+                probe.runtime_version.as_deref().unwrap_or("evergreen")
+            ),
+        ),
+        Err(err) => (
+            false,
+            format!(
+                "Bridged HTML ready ({}); runtime={}, {err}",
+                html_path.display(),
+                probe.runtime_version.as_deref().unwrap_or("none")
+            ),
+        ),
+    };
+
+    Ok(WebView2HostStatus {
+        attached,
+        bridge_html_path: html_path,
+        runtime_version: probe.runtime_version,
+        message,
+    })
 }
 
 struct RegKeyGuard(HKEY);

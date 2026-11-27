@@ -17,7 +17,9 @@ use tokio::net::TcpListener;
 use tracing::info;
 
 use crate::codemode::{CodemodeConfig, build_desktop_context, execute_codemode};
-use crate::preview::{DraftPreviewRequest, render_draft_preview};
+use crate::preview::{
+    DraftPreviewRequest, StateMatrixRequest, render_draft_preview, render_state_matrix,
+};
 use crate::{agent_guide_md, codemode_sdk_dts, widget_sdk_dts};
 
 #[derive(Debug, Clone)]
@@ -59,30 +61,74 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
             }
         })),
         "ping" => Ok(json!({})),
-        "resources/list" => Ok(json!({
-            "resources": [
-                {
+        "resources/list" => {
+            let mut resources = vec![
+                json!({
                     "uri": "lightitup://sdk/widget.d.ts",
                     "name": "LightItUp Widget TSX SDK",
                     "mimeType": "text/typescript"
-                },
-                {
+                }),
+                json!({
                     "uri": "lightitup://sdk/codemode.d.ts",
                     "name": "LightItUp Codemode Sandbox SDK",
                     "mimeType": "text/typescript"
-                },
-                {
+                }),
+                json!({
                     "uri": "lightitup://sdk/guide.md",
                     "name": "LightItUp Agent Co-Design Guide",
                     "mimeType": "text/markdown"
-                },
-                {
+                }),
+                json!({
                     "uri": "lightitup://state/desktop",
                     "name": "Live Windows Desktop Context",
                     "mimeType": "application/json"
+                }),
+                json!({
+                    "uri": "engine://monitors",
+                    "name": "Connected Display Monitors",
+                    "mimeType": "application/json"
+                }),
+                json!({
+                    "uri": "engine://widgets",
+                    "name": "Active Desktop Widgets",
+                    "mimeType": "application/json"
+                }),
+                json!({
+                    "uri": "engine://sources",
+                    "name": "Available Built-in Datasource Topics",
+                    "mimeType": "application/json"
+                }),
+                json!({
+                    "uri": "engine://theme",
+                    "name": "Live Shared Theme Tokens",
+                    "mimeType": "application/json"
+                }),
+            ];
+            if let Ok(widgets) = PipeClient::new(&cfg.pipe_name).call_blocking("widget.list", json!({}))
+                && let Some(arr) = widgets.as_array()
+            {
+                for w in arr {
+                    if let Some(wid) = w.get("id").and_then(|v| v.as_str()) {
+                        resources.push(json!({
+                            "uri": format!("widget://{wid}/manifest"),
+                            "name": format!("Widget `{wid}` Manifest (widget.toml)"),
+                            "mimeType": "application/toml"
+                        }));
+                        resources.push(json!({
+                            "uri": format!("widget://{wid}/tree.json"),
+                            "name": format!("Widget `{wid}` Layout Tree"),
+                            "mimeType": "application/json"
+                        }));
+                        resources.push(json!({
+                            "uri": format!("widget://{wid}/logs"),
+                            "name": format!("Widget `{wid}` Console Logs & Warnings"),
+                            "mimeType": "application/json"
+                        }));
+                    }
                 }
-            ]
-        })),
+            }
+            Ok(json!({ "resources": resources }))
+        }
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             match uri {
@@ -105,6 +151,51 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
                         }]
                     }))
                 }
+                "engine://monitors" => {
+                    let monitors = lightitup_win::list_monitors().unwrap_or_default();
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&monitors).unwrap_or_default()
+                        }]
+                    }))
+                }
+                "engine://widgets" => {
+                    let widgets = PipeClient::new(&cfg.pipe_name)
+                        .call_blocking("widget.list", json!({}))
+                        .unwrap_or_else(|_| json!([]));
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&widgets).unwrap_or_default()
+                        }]
+                    }))
+                }
+                "engine://sources" => {
+                    let topics = lightitup_sources::list_builtin_topics();
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&topics).unwrap_or_default()
+                        }]
+                    }))
+                }
+                "engine://theme" => {
+                    let theme = PipeClient::new(&cfg.pipe_name)
+                        .call_blocking("theme.get", json!({}))
+                        .unwrap_or_else(|_| json!({}));
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": serde_json::to_string_pretty(&theme).unwrap_or_default()
+                        }]
+                    }))
+                }
+                other if other.starts_with("widget://") => read_widget_resource(other, cfg),
                 _ => Err((-32602, format!("unknown resource URI `{uri}`"))),
             }
         }
@@ -377,6 +468,55 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "widget_preview_states",
+            "description": "Render a state & mock comparison matrix (`default`, `hover`, `active`, plus custom mock variants) as multimodal PNGs",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string" },
+                    "code": { "type": "string" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" },
+                    "mocks": { "type": "object" },
+                    "theme": { "type": "object" },
+                    "hoverKey": { "type": "string" },
+                    "activeKey": { "type": "string" },
+                    "variants": { "type": "array" }
+                }
+            }
+        },
+        {
+            "name": "widget_stage",
+            "description": "Load and verify a widget into hidden staged state on the daemon for screenshot inspection before promoting it live",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "dir": { "type": "string" } },
+                "required": ["dir"]
+            }
+        },
+        {
+            "name": "widget_promote",
+            "description": "Promote a staged widget onto the live desktop window surface",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "hotkey_control",
+            "description": "List, register, or unregister global Windows desktop hotkeys (`list`, `register`, `unregister`)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["list", "register", "unregister"] },
+                    "chord": { "type": "string" },
+                    "command": { "type": "string" }
+                },
+                "required": ["op"]
+            }
+        },
+        {
             "name": "execute_code",
             "description": "Run a confined QuickJS-NG Codemode script with access to the Proxy-backed `engine` API",
             "inputSchema": {
@@ -561,7 +701,98 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                 .map_err(|e| e.to_string())?;
             Ok(text_tool_result(&v))
         }
+        "widget_preview_states" => {
+            let mut req: StateMatrixRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid preview_states args: {e}"))?;
+            req.include_png_base64 = true;
+            let (mut report, _) = render_state_matrix(&req)?;
+            let mut content = Vec::new();
+            for item in &mut report.items {
+                if let Some(b64) = item.png_base64.take() {
+                    content.push(json!({ "type": "image", "data": b64, "mimeType": "image/png" }));
+                }
+            }
+            content.push(json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&report).unwrap_or_default()
+            }));
+            Ok(json!({ "content": content }))
+        }
+        "widget_stage" => {
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking("widget.stage", args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
+        "widget_promote" => {
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking("widget.promote", args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
+        "hotkey_control" => {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("list");
+            let method = match op {
+                "list" => "hotkey.list",
+                "register" => "hotkey.register",
+                "unregister" => "hotkey.unregister",
+                other => return Err(format!("unsupported hotkey op `{other}`")),
+            };
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking(method, args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
         _ => Err(format!("unknown tool `{name}`")),
+    }
+}
+
+fn read_widget_resource(uri: &str, cfg: &McpServerConfig) -> Result<Value, (i64, String)> {
+    let rest = &uri["widget://".len()..];
+    let Some((wid, leaf)) = rest.split_once('/') else {
+        return Err((-32602, format!("invalid widget resource URI `{uri}`")));
+    };
+    let report = PipeClient::new(&cfg.pipe_name)
+        .call_blocking("widget.inspect", json!({ "id": wid }))
+        .map_err(|e| (-32000, e.to_string()))?;
+    match leaf {
+        "manifest" => {
+            let dir = report
+                .get("summary")
+                .and_then(|s| s.get("dir"))
+                .and_then(|d| d.as_str())
+                .unwrap_or("");
+            let text = std::fs::read_to_string(std::path::Path::new(dir).join("widget.toml"))
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/toml", "text": text }]
+            }))
+        }
+        "tree.json" => {
+            let tree = report.get("tree").cloned().unwrap_or(Value::Null);
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&tree).unwrap_or_default()
+                }]
+            }))
+        }
+        "logs" => {
+            let logs = json!({
+                "consoleLogs": report.get("consoleLogs").cloned().unwrap_or_else(|| json!([])),
+                "warnings": report.get("warnings").cloned().unwrap_or_else(|| json!([])),
+                "lastError": report.get("summary").and_then(|s| s.get("lastError")).cloned().unwrap_or(Value::Null),
+            });
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&logs).unwrap_or_default()
+                }]
+            }))
+        }
+        _ => Err((-32602, format!("unknown widget resource `{leaf}`"))),
     }
 }
 
@@ -748,5 +979,40 @@ mod tests {
         assert_eq!(preview["result"]["content"][0]["type"], "image");
         assert_eq!(preview["result"]["content"][0]["mimeType"], "image/png");
         assert!(preview["result"]["content"][0]["data"].as_str().unwrap().len() > 100);
+
+        let src_res = handle_mcp_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": { "uri": "engine://sources" }
+            }),
+            &cfg,
+        )
+        .expect("engine://sources response");
+        assert!(src_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("os.wifi"));
+
+        let matrix = handle_mcp_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "widget_preview_states",
+                    "arguments": {
+                        "code": "export default function W() { return <div key='card' style={{ width: 120, height: 60, background: '#111', _hover: { background: '#222' } }}><span style={{ color: '#fff', fontSize: 16 }}>OK</span></div>; }",
+                        "width": 120,
+                        "height": 60
+                    }
+                }
+            }),
+            &cfg,
+        )
+        .expect("matrix response");
+        let items = matrix["result"]["content"].as_array().unwrap();
+        assert_eq!(items.len(), 4); // default, hover, active + text summary
     }
 }

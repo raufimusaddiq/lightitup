@@ -1,0 +1,63 @@
+id = "media-pill"
+name = "Media & Audio Pill"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "audio"]
+
+[window]
+width = 360
+height = 136
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+self_anchor = ["100%", "100%"]
+offset = [-28, -28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "frosted"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "now"
+kind = "builtin"
+topic = "media.now_playing"
+interval_ms = 1000
+
+[[sources]]
+id = "vol"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 1000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 1000
+
+[[actions]]
+id = "play_pause"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "next_track"
+kind = "builtin"
+op = "media.next"
+
+[[actions]]
+id = "set_vol"
+kind = "builtin"
+op = "audio.set_volume"
+
+[[actions]]
+id = "adj_vol"
+kind = "builtin"
+op = "audio.adjust_volume"
+
+[permissions]
+sources = ["media.now_playing", "audio.volume", "audio.fft"]
+actions = ["play_pause", "next_track", "set_vol", "adj_vol"]

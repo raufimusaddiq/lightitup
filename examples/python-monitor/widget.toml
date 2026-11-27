@@ -1,0 +1,34 @@
+id = "python-monitor"
+name = "Python GPU Monitor"
+version = "0.1.0"
+runtime = "process"
+entry = "widget.py"
+groups = ["desktop", "dev-hud"]
+
+[window]
+width = 280
+height = 104
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-left"
+self_anchor = ["0%", "100%"]
+offset = [28, -28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "frosted"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+
+[[sources]]
+id = "gpu"
+kind = "builtin"
+topic = "system.gpu"
+
+[permissions]
+sources = ["system.cpu", "system.gpu"]

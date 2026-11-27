@@ -14,8 +14,8 @@ use crate::fs_source::resolve_source_path;
 use crate::http_source::fetch_http_source_with_vault;
 use crate::vault::SecretVault;
 use crate::win_sensors::{
-    adjust_master_volume_delta, control_media, set_display_brightness, set_master_volume_scalar,
-    toggle_master_mute,
+    adjust_master_volume_delta, control_media, empty_recycle_bin, launch_target, lock_workstation,
+    set_clipboard_text, set_display_brightness, set_master_volume_scalar, toggle_master_mute,
 };
 
 /// Executes a declared widget `[[actions]]` entry safely.
@@ -113,6 +113,23 @@ fn execute_builtin_op(op: &str, args: &Value) -> Result<Value, String> {
             set_display_brightness(pct)
         }
         "media.play_pause" | "media.next" | "media.prev" => control_media(op),
+        "os.clipboard_set" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or("os.clipboard_set requires string `text`")?;
+            set_clipboard_text(text)
+        }
+        "os.launch" => {
+            let target = args
+                .get("target")
+                .or_else(|| args.get("url"))
+                .and_then(|v| v.as_str())
+                .ok_or("os.launch requires string `target` or `url`")?;
+            launch_target(target)
+        }
+        "os.empty_recycle_bin" => empty_recycle_bin(),
+        "os.lock" => lock_workstation(),
         other => Err(format!("unsupported builtin action `{other}`")),
     }
 }

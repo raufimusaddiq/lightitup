@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod policy;
 pub mod state;
 pub mod ui_thread;
+pub mod webhook;
 
 pub use bundle::{
     BUNDLE_FORMAT, BundleFileEntry, BundleReport, LiupBundleArchive, export_liup_bundle,

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use lightitup_protocol::{MotionSpec, TransformSpec};
 
+use crate::color::{PaintFill, Rgba, parse_paint};
 use crate::layout::ComputedLayout;
 
 /// Pure-Rust critically/under-damped spring animator for 60–120fps native motion
@@ -80,6 +81,9 @@ struct NodeSprings {
     scale: SpringState,
     translate_x: SpringState,
     translate_y: SpringState,
+    width: SpringState,
+    height: SpringState,
+    bg: Option<[SpringState; 4]>,
 }
 
 fn spec_from_motion(motion: Option<&MotionSpec>) -> SpringSpec {
@@ -122,16 +126,49 @@ impl WidgetSpringAnimator {
             let target_scale = tf.and_then(|t| t.scale).unwrap_or(1.0);
             let target_tx = tf.and_then(|t| t.translate_x).unwrap_or(0.0);
             let target_ty = tf.and_then(|t| t.translate_y).unwrap_or(0.0);
+            let target_bg = n
+                .style
+                .background
+                .as_deref()
+                .and_then(parse_paint)
+                .and_then(|p| match p {
+                    PaintFill::Solid(c) => Some(c),
+                    _ => None,
+                });
 
             if let Some(entry) = self.nodes.get_mut(key) {
                 entry.opacity.spec = spec;
                 entry.scale.spec = spec;
                 entry.translate_x.spec = spec;
                 entry.translate_y.spec = spec;
+                entry.width.spec = spec;
+                entry.height.spec = spec;
                 entry.opacity.set_target(target_opacity);
                 entry.scale.set_target(target_scale);
                 entry.translate_x.set_target(target_tx);
                 entry.translate_y.set_target(target_ty);
+                entry.width.set_target(n.width);
+                entry.height.set_target(n.height);
+                match (entry.bg.as_mut(), target_bg) {
+                    (Some(bg), Some(c)) => {
+                        for ch in bg.iter_mut() {
+                            ch.spec = spec;
+                        }
+                        bg[0].set_target(c.r);
+                        bg[1].set_target(c.g);
+                        bg[2].set_target(c.b);
+                        bg[3].set_target(c.a);
+                    }
+                    (None, Some(c)) => {
+                        entry.bg = Some([
+                            SpringState::new(c.r, spec),
+                            SpringState::new(c.g, spec),
+                            SpringState::new(c.b, spec),
+                            SpringState::new(c.a, spec),
+                        ]);
+                    }
+                    _ => {}
+                }
             } else {
                 self.nodes.insert(
                     key.clone(),
@@ -140,6 +177,16 @@ impl WidgetSpringAnimator {
                         scale: SpringState::new(target_scale, spec),
                         translate_x: SpringState::new(target_tx, spec),
                         translate_y: SpringState::new(target_ty, spec),
+                        width: SpringState::new(n.width, spec),
+                        height: SpringState::new(n.height, spec),
+                        bg: target_bg.map(|c| {
+                            [
+                                SpringState::new(c.r, spec),
+                                SpringState::new(c.g, spec),
+                                SpringState::new(c.b, spec),
+                                SpringState::new(c.a, spec),
+                            ]
+                        }),
                     },
                 );
             }
@@ -148,15 +195,19 @@ impl WidgetSpringAnimator {
     }
 
     pub fn is_active(&self) -> bool {
+        let ch_moving = |s: &SpringState, tol: f32, vtol: f32| {
+            (s.value - s.target).abs() >= tol || s.velocity.abs() >= vtol
+        };
         self.nodes.values().any(|s| {
-            (s.opacity.value - s.opacity.target).abs() >= 0.005
-                || s.opacity.velocity.abs() >= 0.02
-                || (s.scale.value - s.scale.target).abs() >= 0.005
-                || s.scale.velocity.abs() >= 0.02
-                || (s.translate_x.value - s.translate_x.target).abs() >= 0.02
-                || s.translate_x.velocity.abs() >= 0.05
-                || (s.translate_y.value - s.translate_y.target).abs() >= 0.02
-                || s.translate_y.velocity.abs() >= 0.05
+            ch_moving(&s.opacity, 0.005, 0.02)
+                || ch_moving(&s.scale, 0.005, 0.02)
+                || ch_moving(&s.translate_x, 0.02, 0.05)
+                || ch_moving(&s.translate_y, 0.02, 0.05)
+                || ch_moving(&s.width, 0.25, 0.5)
+                || ch_moving(&s.height, 0.25, 0.5)
+                || s.bg
+                    .as_ref()
+                    .is_some_and(|bg| bg.iter().any(|c| ch_moving(c, 0.005, 0.02)))
         })
     }
 
@@ -167,6 +218,13 @@ impl WidgetSpringAnimator {
             any_moving |= ch.scale.step(dt);
             any_moving |= ch.translate_x.step(dt);
             any_moving |= ch.translate_y.step(dt);
+            any_moving |= ch.width.step(dt);
+            any_moving |= ch.height.step(dt);
+            if let Some(bg) = ch.bg.as_mut() {
+                for c in bg.iter_mut() {
+                    any_moving |= c.step(dt);
+                }
+            }
         }
 
         for n in &mut layout.nodes {
@@ -177,6 +235,23 @@ impl WidgetSpringAnimator {
                 continue;
             };
             n.style.opacity = Some(ch.opacity.value.clamp(0.0, 1.0));
+            n.width = ch.width.value.max(0.0);
+            n.height = ch.height.value.max(0.0);
+            if let Some(bg) = &ch.bg {
+                let c = Rgba {
+                    r: bg[0].value.clamp(0.0, 1.0),
+                    g: bg[1].value.clamp(0.0, 1.0),
+                    b: bg[2].value.clamp(0.0, 1.0),
+                    a: bg[3].value.clamp(0.0, 1.0),
+                };
+                n.style.background = Some(format!(
+                    "rgba({},{},{},{:.3})",
+                    (c.r * 255.0).round() as u8,
+                    (c.g * 255.0).round() as u8,
+                    (c.b * 255.0).round() as u8,
+                    c.a
+                ));
+            }
             let rot = n.style.transform.as_ref().and_then(|t| t.rotate_deg);
             if (ch.scale.value - 1.0).abs() > 0.001
                 || ch.translate_x.value.abs() > 0.01
@@ -277,5 +352,53 @@ mod tests {
         assert!(!anim.is_active());
         let final_scale = l_hover.nodes[0].style.transform.as_ref().unwrap().scale.unwrap();
         assert!((final_scale - 1.08).abs() < 0.02);
+
+        // Background color + size also interpolate smoothly and settle.
+        assert!(l_hover.nodes[0].style.background.is_none());
+    }
+
+    #[test]
+    fn animates_size_and_rgba_background_color() {
+        let measurer = DWriteTextMeasurer::new().expect("dwrite");
+        let n1 = WidgetNode {
+            key: Some("pill".into()),
+            kind: NodeKind::Box,
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(100.0)),
+                height: Some(ScalarOrPx::Px(40.0)),
+                background: Some("#000000".into()),
+                ..Default::default()
+            },
+            motion: Some(MotionSpec {
+                spring: Some("snappy".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let n2 = WidgetNode {
+            key: Some("pill".into()),
+            kind: NodeKind::Box,
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(200.0)),
+                height: Some(ScalarOrPx::Px(60.0)),
+                background: Some("#ffffff".into()),
+                ..Default::default()
+            },
+            motion: n1.motion.clone(),
+            ..Default::default()
+        };
+        let l1 = crate::compute_layout(&n1, 100.0, 40.0, &measurer).unwrap();
+        let mut l2 = crate::compute_layout(&n2, 200.0, 60.0, &measurer).unwrap();
+        let mut anim = WidgetSpringAnimator::new();
+        anim.sync_targets(&l1);
+        anim.sync_targets(&l2);
+        assert!(anim.is_active());
+        for _ in 0..240 {
+            if !anim.step_and_apply(1.0 / 60.0, &mut l2) {
+                break;
+            }
+        }
+        assert!(!anim.is_active());
+        assert!((l2.nodes[0].width - 200.0).abs() < 0.5);
     }
 }

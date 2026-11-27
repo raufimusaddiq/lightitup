@@ -1,10 +1,21 @@
-// LightItUp Native Widget SDK Type Definitions (Milestone 1)
+// LightItUp Native Widget SDK Type Definitions (v0.1.0)
 
 export type SourceTopic =
   | "system.time"
   | "system.cpu"
   | "system.memory"
+  | "system.disk"
   | "system.network"
+  | "system.battery"
+  | "system.gpu"
+  | "audio.volume"
+  | "audio.fft"
+  | "display.brightness"
+  | "media.now_playing"
+  | "os.window"
+  | "os.recycle_bin"
+  | "os.wifi"
+  | "os.bluetooth"
   | (string & {});
 
 export interface TimeSourceData {
@@ -105,7 +116,8 @@ export declare function useSource(topic: "system.cpu"): CpuSourceData;
 export declare function useSource(topic: "system.memory"): MemorySourceData;
 export declare function useSource<T = Record<string, unknown>>(topic: SourceTopic): T;
 
-export declare function useState<T>(initial: T): [T, (next: T | ((prev: T) => T)) => void];
-export declare function usePersistedState<T>(key: string, initial: T): [T, (next: T | ((prev: T) => T)) => void];
+export declare function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];
+export declare function usePersistedState<T>(key: string, initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];
+export declare function useAction(id: string): ((args?: Record<string, unknown>) => void) & { id: string };
 export declare function useTheme(): Record<string, string | number>;
 export declare function useConfig<T = Record<string, unknown>>(): T;

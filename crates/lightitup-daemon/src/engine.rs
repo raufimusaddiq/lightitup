@@ -8,24 +8,25 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use lightitup_protocol::{
-    BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, NodeKind, Rect,
-    RpcRequest, RpcResponse, RuntimeKind, ScalarOrPx, SensorMockParams, SourceSpec, SourceStatus,
-    StyleProps, TopicEnvelope, WidgetInspectParams, WidgetInspectReport, WidgetManifest,
-    WidgetMoveParams, WidgetNode, WidgetRollbackParams, WidgetSummary, WidgetUpsertParams,
-    WindowLayer,
+    BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, NodeKind,
+    ProcessWidgetMsg, Rect, RpcRequest, RpcResponse, RuntimeKind, ScalarOrPx, SensorMockParams,
+    SourceSpec, SourceStatus, StyleProps, TopicEnvelope, WidgetInspectParams,
+    WidgetInspectReport, WidgetManifest, WidgetMoveParams, WidgetNode, WidgetRollbackParams,
+    WidgetSummary, WidgetUpsertParams, WindowLayer,
 };
 use lightitup_render::{
     ComputedLayout, DWriteTextMeasurer, InteractionState, WidgetSpringAnimator,
-    compute_layout_with_interaction,
+    compute_layout_with_interaction, resolve_asset_uri,
 };
 use lightitup_runtime::{
-    JsRenderConfig, build_webview_bridge_html, detect_webview2_runtime,
-    render_declarative_widget, render_pretranspiled_js_widget, render_process_widget,
-    run_script_transformer, transpile_tsx,
+    JsRenderConfig, JsWidgetState, PersistentProcessSession, QueuedAction, dispatch_js_event,
+    prepare_webview_session, render_declarative_widget, render_pretranspiled_js_widget_stateful,
+    render_process_widget, run_script_transformer, transpile_tsx,
 };
 use lightitup_sources::{
     BuiltinCollector, SecretVault, StreamMessage, TopicBus, evaluate_source_spec_with_vault,
-    execute_action, is_builtin_topic, resolve_source_path, source_topic_name, spawn_stream_task,
+    execute_action, is_builtin_topic, load_shared_source_spec, resolve_source_path,
+    source_topic_name, spawn_stream_task,
 };
 use lightitup_win::{
     MenuAction, WindowEvent, clamp_to_rect, is_fullscreen_active, is_target_monitor_connected,
@@ -48,6 +49,7 @@ use crate::state::{
     WidgetRevision, default_data_dir,
 };
 use crate::ui_thread::{UiCommand, UiThreadHandle};
+use crate::webhook::{WebhookPush, serve_webhook_http};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -58,6 +60,8 @@ pub struct DaemonConfig {
     pub enforce_single_instance: bool,
     pub policy_mode: Option<SecurityPolicyMode>,
     pub interactive_prompts: bool,
+    pub webhook_addr: Option<std::net::SocketAddr>,
+    pub webhook_token: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -70,6 +74,8 @@ impl Default for DaemonConfig {
             enforce_single_instance: true,
             policy_mode: None,
             interactive_prompts: !cfg!(test),
+            webhook_addr: None,
+            webhook_token: None,
         }
     }
 }
@@ -119,6 +125,8 @@ struct LoadedWidget {
     backdrop: BackdropMode,
     visible: bool,
     parked: bool,
+    staged: bool,
+    js_state: JsWidgetState,
     last_root_node: Option<WidgetNode>,
     interaction: InteractionState,
     animator: WidgetSpringAnimator,
@@ -149,6 +157,8 @@ impl LoadedWidget {
             revisions_count: self.revisions.len(),
             status: if self.last_error.is_some() {
                 "degraded".into()
+            } else if self.staged {
+                "staged".into()
             } else {
                 "running".into()
             },
@@ -188,6 +198,8 @@ struct EngineCore {
     widgets: BTreeMap<String, LoadedWidget>,
     stream_tx: mpsc::UnboundedSender<StreamMessage>,
     stream_tasks: HashMap<String, watch::Sender<bool>>,
+    process_workers: HashMap<String, PersistentProcessSession>,
+    proc_tx: mpsc::UnboundedSender<(String, ProcessWidgetMsg)>,
     anim_notify: Arc<Notify>,
     watcher: Option<RecommendedWatcher>,
     watched_paths: Vec<PathBuf>,
@@ -269,6 +281,7 @@ impl EngineCore {
             widgets: self
                 .widgets
                 .values()
+                .filter(|w| !w.staged)
                 .map(|w| PersistedWidget {
                     id: w.id.clone(),
                     dir: w.dir.to_string_lossy().into_owned(),
@@ -277,6 +290,7 @@ impl EngineCore {
                     layer: w.layer,
                     click_through: w.click_through,
                     backdrop: w.backdrop,
+                    persisted_state: w.js_state.persisted.clone(),
                 })
                 .collect(),
         };
@@ -389,13 +403,42 @@ impl EngineCore {
             }
         }
         for perm in &manifest.permissions.sources {
-            if self.bus.get_data(perm).is_none() && is_builtin_topic(perm) {
-                let env = self.collector.read(perm);
-                self.bus.publish(env);
+            if self.bus.get_data(perm).is_none() {
+                if is_builtin_topic(perm) {
+                    let env = self.collector.read(perm);
+                    self.bus.publish(env);
+                } else if !manifest
+                    .sources
+                    .iter()
+                    .any(|s| source_topic_name(s) == perm)
+                    && let Some(shared_spec) = self.resolve_shared_source(perm, dir)
+                {
+                    let env = evaluate_source_spec_with_vault(
+                        &shared_spec,
+                        &mut self.collector,
+                        Some(dir),
+                        Some(&self.vault),
+                    );
+                    self.bus.publish(env);
+                }
             }
         }
         // Evaluate derived `script` transformers after upstream sources are populated.
         self.evaluate_script_sources(manifest, dir);
+    }
+
+    fn resolve_shared_source(&self, id: &str, widget_dir: &Path) -> Option<SourceSpec> {
+        let data_sources = self.config.data_dir.join("sources");
+        if let Some(spec) = load_shared_source_spec(&data_sources, id) {
+            return Some(spec);
+        }
+        if let Some(repo_root) = widget_dir.parent().and_then(|p| p.parent()) {
+            let local_sources = repo_root.join("sources");
+            if let Some(spec) = load_shared_source_spec(&local_sources, id) {
+                return Some(spec);
+            }
+        }
+        None
     }
 
     fn evaluate_script_sources(&mut self, manifest: &WidgetManifest, dir: &Path) {
@@ -469,6 +512,7 @@ impl EngineCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_and_layout(
         &self,
         manifest: &WidgetManifest,
@@ -477,126 +521,177 @@ impl EngineCore {
         transpiled_js: Option<&str>,
         bounds: Rect,
         interaction: &InteractionState,
-    ) -> Result<(ComputedLayout, WidgetNode, f64, f64, usize, Vec<String>, Vec<String>), String> {
+        js_state: &JsWidgetState,
+    ) -> Result<
+        (
+            ComputedLayout,
+            WidgetNode,
+            f64,
+            f64,
+            usize,
+            Vec<String>,
+            Vec<String>,
+            JsWidgetState,
+            Vec<QueuedAction>,
+        ),
+        String,
+    > {
         let data_map = self.bus.snapshot_data_map();
         let theme_val = Value::Object(self.theme.clone());
         let eval_start = Instant::now();
 
-        let (tree, eval_ms, js_memory_bytes, console_logs) = match manifest.runtime {
-            RuntimeKind::Js => {
-                let compiled = match transpiled_js {
-                    Some(c) => std::borrow::Cow::Borrowed(c),
-                    None => std::borrow::Cow::Owned(
-                        transpile_tsx(entry_source, &manifest.entry).map_err(|e| e.to_string())?,
-                    ),
-                };
-                let js_out = render_pretranspiled_js_widget(
-                    &compiled,
-                    &data_map,
-                    &theme_val,
-                    &json!({}),
-                    &JsRenderConfig {
-                        entry_name: manifest.entry.clone(),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                (
-                    js_out.tree,
-                    js_out.eval_ms,
-                    js_out.js_memory_bytes,
-                    js_out.console_logs,
-                )
-            }
-            RuntimeKind::Declarative => {
-                let tree = render_declarative_widget(
-                    entry_source,
-                    &manifest.entry,
-                    &data_map,
-                    &theme_val,
-                    &json!({}),
-                )
-                .map_err(|e| e.to_string())?;
-                (
-                    tree,
-                    eval_start.elapsed().as_secs_f64() * 1000.0,
-                    0,
-                    Vec::new(),
-                )
-            }
-            RuntimeKind::Process => {
-                let entry_path = dir.join(&manifest.entry);
-                let tree = render_process_widget(
-                    &manifest.id,
-                    &entry_path,
-                    Some(dir),
-                    &data_map,
-                    &json!({}),
-                    bounds,
-                    3000,
-                )
-                .map_err(|e| e.to_string())?;
-                (
-                    tree,
-                    eval_start.elapsed().as_secs_f64() * 1000.0,
-                    0,
-                    Vec::new(),
-                )
-            }
-            RuntimeKind::Webview => {
-                let probe = detect_webview2_runtime();
-                let _bridged_html = build_webview_bridge_html(entry_source, &data_map, &theme_val);
-                let status_line = match (probe.available, probe.runtime_version.as_deref()) {
-                    (true, Some(v)) if probe.loader_dll_found => {
-                        format!("WebView2 Ready (v{v}) — bridge injected")
-                    }
-                    (true, Some(v)) => {
-                        format!("WebView2 Runtime v{v} detected (place WebView2Loader.dll beside binary for full Chromium embed)")
-                    }
-                    _ => "WebView2 Runtime not installed on host".into(),
-                };
-                let tree = WidgetNode {
-                    key: Some("webview-host".into()),
-                    kind: NodeKind::Box,
-                    class_name: Some("p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2".into()),
-                    style: StyleProps {
-                        width: Some(ScalarOrPx::Px(manifest.window.width)),
-                        height: Some(ScalarOrPx::Px(manifest.window.height)),
-                        ..Default::default()
-                    },
-                    children: vec![
-                        WidgetNode {
-                            kind: NodeKind::Text,
-                            style: StyleProps {
-                                font_size: Some(14.0),
-                                color: Some("#ffffff".into()),
-                                ..Default::default()
-                            },
-                            text: Some(format!("{} (WebView2 Escape Hatch)", manifest.name)),
+        let (mut tree, eval_ms, js_memory_bytes, console_logs, next_js_state, queued_actions) =
+            match manifest.runtime {
+                RuntimeKind::Js => {
+                    let compiled = match transpiled_js {
+                        Some(c) => std::borrow::Cow::Borrowed(c),
+                        None => std::borrow::Cow::Owned(
+                            transpile_tsx(entry_source, &manifest.entry)
+                                .map_err(|e| e.to_string())?,
+                        ),
+                    };
+                    let js_out = render_pretranspiled_js_widget_stateful(
+                        &compiled,
+                        &data_map,
+                        &theme_val,
+                        &json!({}),
+                        js_state,
+                        &JsRenderConfig {
+                            entry_name: manifest.entry.clone(),
                             ..Default::default()
                         },
-                        WidgetNode {
-                            kind: NodeKind::Text,
-                            style: StyleProps {
-                                font_size: Some(12.0),
-                                color: Some("rgba(255,255,255,0.72)".into()),
-                                ..Default::default()
-                            },
-                            text: Some(status_line),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (
+                        js_out.tree,
+                        js_out.eval_ms,
+                        js_out.js_memory_bytes,
+                        js_out.console_logs,
+                        js_out.state,
+                        js_out.queued_actions,
+                    )
+                }
+                RuntimeKind::Declarative => {
+                    let tree = render_declarative_widget(
+                        entry_source,
+                        &manifest.entry,
+                        &data_map,
+                        &theme_val,
+                        &json!({}),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (
+                        tree,
+                        eval_start.elapsed().as_secs_f64() * 1000.0,
+                        0,
+                        Vec::new(),
+                        js_state.clone(),
+                        Vec::new(),
+                    )
+                }
+                RuntimeKind::Process => {
+                    let tree = if is_persistent_process_script(entry_source)
+                        && let Some(prev) = self
+                            .widgets
+                            .get(&manifest.id)
+                            .and_then(|w| w.last_root_node.clone())
+                    {
+                        if let Some(worker) = self.process_workers.get(&manifest.id) {
+                            for topic in self
+                                .widgets
+                                .get(&manifest.id)
+                                .map(|w| w.subscribed_topics())
+                                .unwrap_or_default()
+                            {
+                                if let Some(val) = data_map.get(&topic) {
+                                    let _ = worker.send_source(&topic, val);
+                                }
+                            }
+                        }
+                        prev
+                    } else {
+                        let entry_path = dir.join(&manifest.entry);
+                        render_process_widget(
+                            &manifest.id,
+                            &entry_path,
+                            Some(dir),
+                            &data_map,
+                            &json!({}),
+                            bounds,
+                            3000,
+                        )
+                        .map_err(|e| e.to_string())?
+                    };
+                    (
+                        tree,
+                        eval_start.elapsed().as_secs_f64() * 1000.0,
+                        0,
+                        Vec::new(),
+                        js_state.clone(),
+                        Vec::new(),
+                    )
+                }
+                RuntimeKind::Webview => {
+                    let host_status = prepare_webview_session(
+                        &self.config.data_dir,
+                        &manifest.id,
+                        entry_source,
+                        &data_map,
+                        &theme_val,
+                    )?;
+                    let status_line = format!(
+                        "{} — {}",
+                        host_status.message,
+                        host_status.bridge_html_path.display()
+                    );
+                    let tree = WidgetNode {
+                        key: Some("webview-host".into()),
+                        kind: NodeKind::Box,
+                        class_name: Some(
+                            "p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2"
+                                .into(),
+                        ),
+                        style: StyleProps {
+                            width: Some(ScalarOrPx::Px(manifest.window.width)),
+                            height: Some(ScalarOrPx::Px(manifest.window.height)),
                             ..Default::default()
                         },
-                    ],
-                    ..Default::default()
-                };
-                (
-                    tree,
-                    eval_start.elapsed().as_secs_f64() * 1000.0,
-                    0,
-                    Vec::new(),
-                )
-            }
-        };
+                        children: vec![
+                            WidgetNode {
+                                kind: NodeKind::Text,
+                                style: StyleProps {
+                                    font_size: Some(14.0),
+                                    color: Some("#ffffff".into()),
+                                    ..Default::default()
+                                },
+                                text: Some(format!("{} (WebView2 Escape Hatch)", manifest.name)),
+                                ..Default::default()
+                            },
+                            WidgetNode {
+                                kind: NodeKind::Text,
+                                style: StyleProps {
+                                    font_size: Some(12.0),
+                                    color: Some("rgba(255,255,255,0.72)".into()),
+                                    ..Default::default()
+                                },
+                                text: Some(status_line),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    (
+                        tree,
+                        eval_start.elapsed().as_secs_f64() * 1000.0,
+                        0,
+                        Vec::new(),
+                        js_state.clone(),
+                        Vec::new(),
+                    )
+                }
+            };
 
+        resolve_tree_assets(&mut tree, dir);
         let render_start = Instant::now();
         let layout = compute_layout_with_interaction(
             &tree,
@@ -617,13 +712,48 @@ impl EngineCore {
             js_memory_bytes,
             console_logs,
             warnings,
+            next_js_state,
+            queued_actions,
         ))
+    }
+
+    async fn stage_widget(&mut self, dir_str: &str) -> Result<WidgetSummary, String> {
+        self.upsert_widget_with_options(dir_str, None, None, true)
+            .await
+    }
+
+    async fn promote_widget(&mut self, id: &str) -> Result<WidgetSummary, String> {
+        let Some(w) = self.widgets.get_mut(id) else {
+            return Err(format!("widget `{id}` is not loaded"));
+        };
+        w.staged = false;
+        w.visible = true;
+        let summary = w.summary();
+        let _ = self.ui.send(UiCommand::SetVisible {
+            id: id.to_string(),
+            visible: true,
+        });
+        self.reconcile_stream_tasks();
+        self.reconcile_process_workers();
+        self.save_state();
+        Ok(summary)
     }
 
     async fn upsert_widget(
         &mut self,
         dir_str: &str,
         override_pos: Option<(i32, i32)>,
+    ) -> Result<WidgetSummary, String> {
+        self.upsert_widget_with_options(dir_str, override_pos, None, false)
+            .await
+    }
+
+    async fn upsert_widget_with_options(
+        &mut self,
+        dir_str: &str,
+        override_pos: Option<(i32, i32)>,
+        initial_persisted: Option<Value>,
+        staged: bool,
     ) -> Result<WidgetSummary, String> {
         let raw_dir = PathBuf::from(dir_str);
         let dir = fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
@@ -649,15 +779,36 @@ impl EngineCore {
             .get(&manifest.id)
             .map(|w| w.interaction.clone())
             .unwrap_or_default();
-        let (mut layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
-            self.eval_and_layout(
-                &manifest,
-                &dir,
-                &entry_source,
-                transpiled_js.as_deref(),
-                initial_bounds,
-                &interaction,
-            )?;
+        let initial_js_state = match initial_persisted {
+            Some(p) if !p.is_null() => JsWidgetState {
+                ephemeral: json!({}),
+                persisted: p,
+            },
+            _ => self
+                .widgets
+                .get(&manifest.id)
+                .map(|w| w.js_state.clone())
+                .unwrap_or_default(),
+        };
+        let (
+            mut layout,
+            root_node,
+            js_eval_ms,
+            render_ms,
+            js_memory_bytes,
+            console_logs,
+            warnings,
+            js_state,
+            queued_actions,
+        ) = self.eval_and_layout(
+            &manifest,
+            &dir,
+            &entry_source,
+            transpiled_js.as_deref(),
+            initial_bounds,
+            &interaction,
+            &initial_js_state,
+        )?;
 
         let mut animator = WidgetSpringAnimator::new();
         animator.sync_targets(&layout);
@@ -686,6 +837,7 @@ impl EngineCore {
         self.ui
             .send(UiCommand::UpsertSurface {
                 id: manifest.id.clone(),
+                dir: dir.clone(),
                 rect: rect.clone(),
                 layer,
                 click_through,
@@ -700,6 +852,12 @@ impl EngineCore {
         let actual_bounds = reply_rx
             .await
             .map_err(|_| "UI thread dropped upsert reply".to_string())??;
+        if staged {
+            let _ = self.ui.send(UiCommand::SetVisible {
+                id: manifest.id.clone(),
+                visible: false,
+            });
+        }
 
         // Watch widget directory and any external `fs` source paths for instant HMR.
         self.watch_path(&dir);
@@ -744,8 +902,10 @@ impl EngineCore {
             layer,
             click_through,
             backdrop,
-            visible: true,
+            visible: !staged,
             parked: false,
+            staged,
+            js_state,
             last_root_node: Some(root_node),
             interaction,
             animator,
@@ -765,8 +925,10 @@ impl EngineCore {
         loaded.last_render_fingerprint =
             self.compute_fingerprint(&loaded.manifest, &loaded.entry_source, &topics);
         let summary = loaded.summary();
-        self.widgets.insert(id, loaded);
+        self.widgets.insert(id.clone(), loaded);
         self.reconcile_stream_tasks();
+        self.reconcile_process_workers();
+        self.process_queued_actions(&id, queued_actions);
         self.save_state();
         Ok(summary)
     }
@@ -826,6 +988,7 @@ impl EngineCore {
         };
         let bounds_now = self.widgets[id].bounds.clone();
         let interaction = self.widgets[id].interaction.clone();
+        let prev_js_state = self.widgets[id].js_state.clone();
         let eval_res = self.eval_and_layout(
             &manifest,
             &dir,
@@ -833,17 +996,27 @@ impl EngineCore {
             transpiled_js.as_deref(),
             bounds_now,
             &interaction,
+            &prev_js_state,
         );
-        let (mut layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
-            match eval_res {
-                Ok(v) => v,
-                Err(err) => {
-                    if let Some(w) = self.widgets.get_mut(id) {
-                        w.last_error = Some(err.clone());
-                    }
-                    return Err(err);
+        let (
+            mut layout,
+            root_node,
+            js_eval_ms,
+            render_ms,
+            js_memory_bytes,
+            console_logs,
+            warnings,
+            js_state,
+            queued_actions,
+        ) = match eval_res {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_error = Some(err.clone());
                 }
-            };
+                return Err(err);
+            }
+        };
 
         let backdrop = manifest.window.backdrop;
         let dynamic_size = manifest.window.dynamic_size;
@@ -880,6 +1053,7 @@ impl EngineCore {
             w.transpiled_js = transpiled_js;
             w.last_render_fingerprint = fp;
             w.backdrop = backdrop;
+            w.js_state = js_state;
             w.bounds.width = layout.width.ceil().max(1.0) as i32;
             w.bounds.height = layout.height.ceil().max(1.0) as i32;
             w.last_root_node = Some(root_node);
@@ -910,8 +1084,11 @@ impl EngineCore {
         if anim_wakeup {
             self.anim_notify.notify_one();
         }
+        self.process_workers.remove(id);
         let summary = self.widgets[id].summary();
         self.reconcile_stream_tasks();
+        self.reconcile_process_workers();
+        self.process_queued_actions(id, queued_actions);
         self.save_state();
         Ok(summary)
     }
@@ -1011,15 +1188,26 @@ impl EngineCore {
             height: manifest.window.height.ceil().max(1.0) as i32,
         };
         let interaction = existing.interaction.clone();
-        let (layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
-            self.eval_and_layout(
-                &manifest,
-                &dir,
-                &target.entry_source,
-                transpiled_js.as_deref(),
-                rb_bounds,
-                &interaction,
-            )?;
+        let prev_js_state = existing.js_state.clone();
+        let (
+            layout,
+            root_node,
+            js_eval_ms,
+            render_ms,
+            js_memory_bytes,
+            console_logs,
+            warnings,
+            js_state,
+            queued_actions,
+        ) = self.eval_and_layout(
+            &manifest,
+            &dir,
+            &target.entry_source,
+            transpiled_js.as_deref(),
+            rb_bounds,
+            &interaction,
+            &prev_js_state,
+        )?;
 
         let rect = Rect {
             x: target.x,
@@ -1031,6 +1219,7 @@ impl EngineCore {
         self.ui
             .send(UiCommand::UpsertSurface {
                 id: params.id.clone(),
+                dir: dir.clone(),
                 rect,
                 layer: target.layer,
                 click_through: target.click_through,
@@ -1063,6 +1252,7 @@ impl EngineCore {
         w.click_through = target.click_through;
         w.backdrop = target.backdrop;
         w.revision = target.revision;
+        w.js_state = js_state;
         w.last_root_node = Some(root_node);
         w.animator.sync_targets(&layout);
         w.last_tree = Some(layout.report.clone());
@@ -1075,6 +1265,8 @@ impl EngineCore {
         w.js_memory_bytes = js_memory_bytes;
         let summary = w.summary();
         self.reconcile_stream_tasks();
+        self.reconcile_process_workers();
+        self.process_queued_actions(&params.id, queued_actions);
         self.save_state();
         Ok(summary)
     }
@@ -1123,6 +1315,7 @@ impl EngineCore {
     }
 
     fn remove_widget(&mut self, id: &str) -> bool {
+        self.process_workers.remove(id);
         let removed = self.widgets.remove(id).is_some();
         if removed {
             let _ = self.ui.send(UiCommand::RemoveWidget { id: id.to_string() });
@@ -1245,6 +1438,7 @@ impl EngineCore {
             dynamic_size,
             topics,
             interaction,
+            js_state,
         )) = self.widgets.get(id).map(|w| {
             (
                 w.manifest.clone(),
@@ -1256,6 +1450,7 @@ impl EngineCore {
                 w.manifest.window.dynamic_size,
                 w.subscribed_topics(),
                 w.interaction.clone(),
+                w.js_state.clone(),
             )
         })
         else {
@@ -1271,8 +1466,20 @@ impl EngineCore {
             transpiled_js.as_deref(),
             bounds,
             &interaction,
+            &js_state,
         ) {
-            Ok((mut layout, root_node, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings)) => {
+            Ok((
+                mut layout,
+                root_node,
+                js_eval_ms,
+                render_ms,
+                js_memory_bytes,
+                console_logs,
+                warnings,
+                new_js_state,
+                queued_actions,
+            )) => {
+                let persisted_changed = new_js_state.persisted != js_state.persisted;
                 let anim_active = if let Some(w) = self.widgets.get_mut(id) {
                     w.animator.sync_targets(&layout);
                     if w.animator.is_active() {
@@ -1294,6 +1501,7 @@ impl EngineCore {
                 });
                 if let Some(w) = self.widgets.get_mut(id) {
                     w.last_render_fingerprint = fp;
+                    w.js_state = new_js_state;
                     w.last_root_node = Some(root_node);
                     w.last_tree = Some(layout.report.clone());
                     w.last_layout = Some(layout);
@@ -1303,6 +1511,10 @@ impl EngineCore {
                     w.js_memory_bytes = js_memory_bytes;
                     w.console_logs = console_logs;
                     w.warnings = warnings;
+                }
+                self.process_queued_actions(id, queued_actions);
+                if persisted_changed {
+                    self.save_state();
                 }
             }
             Err(err) => {
@@ -1572,6 +1784,214 @@ impl EngineCore {
         ids
     }
 
+    fn process_queued_actions(&mut self, widget_id: &str, actions: Vec<QueuedAction>) {
+        for act in actions {
+            if let Err(err) = self.invoke_widget_action(widget_id, &act.action, &act.args) {
+                warn!("queued action `{}` on `{widget_id}` failed: {err}", act.action);
+            }
+        }
+    }
+
+    fn dispatch_js_callback(&mut self, id: &str, cb_id: &str, payload: &Value) {
+        let Some((
+            manifest,
+            dir,
+            entry_source,
+            transpiled_js,
+            backdrop,
+            dynamic_size,
+            interaction,
+            prev_state,
+        )) = self.widgets.get(id).map(|w| {
+            (
+                w.manifest.clone(),
+                w.dir.clone(),
+                w.entry_source.clone(),
+                w.transpiled_js.clone(),
+                w.backdrop,
+                w.manifest.window.dynamic_size,
+                w.interaction.clone(),
+                w.js_state.clone(),
+            )
+        })
+        else {
+            return;
+        };
+
+        if manifest.runtime != RuntimeKind::Js {
+            return;
+        }
+        let compiled = match transpiled_js {
+            Some(c) => std::borrow::Cow::Owned(c),
+            None => match transpile_tsx(&entry_source, &manifest.entry) {
+                Ok(c) => std::borrow::Cow::Owned(c),
+                Err(err) => {
+                    warn!("JS callback transpile failed on `{id}`: {err}");
+                    return;
+                }
+            },
+        };
+        let data_map = self.bus.snapshot_data_map();
+        let theme_val = Value::Object(self.theme.clone());
+        let Ok(out) = dispatch_js_event(
+            &compiled,
+            &data_map,
+            &theme_val,
+            &json!({}),
+            &prev_state,
+            cb_id,
+            payload,
+            &JsRenderConfig {
+                entry_name: manifest.entry.clone(),
+                ..Default::default()
+            },
+        ) else {
+            warn!("JS callback `{cb_id}` failed on `{id}`");
+            return;
+        };
+
+        let mut tree = out.tree;
+        resolve_tree_assets(&mut tree, &dir);
+        let Ok(mut layout) = compute_layout_with_interaction(
+            &tree,
+            manifest.window.width,
+            manifest.window.height,
+            &self.layout_measurer,
+            &interaction,
+        ) else {
+            return;
+        };
+
+        let persisted_changed = out.state.persisted != prev_state.persisted;
+        let anim_active = if let Some(w) = self.widgets.get_mut(id) {
+            w.animator.sync_targets(&layout);
+            if w.animator.is_active() {
+                let _ = w.animator.step_and_apply(1.0 / 60.0, &mut layout);
+            }
+            w.animator.is_active()
+        } else {
+            false
+        };
+        if anim_active {
+            self.anim_notify.notify_one();
+        }
+        let _ = self.ui.send(UiCommand::PresentLayout {
+            id: id.to_string(),
+            layout: layout.clone(),
+            backdrop,
+            dynamic_size,
+        });
+        if let Some(w) = self.widgets.get_mut(id) {
+            w.js_state = out.state;
+            w.last_root_node = Some(tree);
+            w.last_tree = Some(layout.report.clone());
+            w.last_layout = Some(layout);
+            w.last_error = None;
+            w.js_eval_ms = out.eval_ms;
+            w.js_memory_bytes = out.js_memory_bytes;
+            w.console_logs = out.console_logs;
+        }
+        self.process_queued_actions(id, out.queued_actions);
+        if persisted_changed {
+            self.save_state();
+        }
+    }
+
+    fn reconcile_process_workers(&mut self) {
+        let mut desired: Vec<(String, PathBuf, PathBuf, Rect, Vec<(String, Value)>)> = Vec::new();
+        let snapshot = self.bus.snapshot_data_map();
+        for w in self.widgets.values() {
+            if w.manifest.runtime != RuntimeKind::Process
+                || w.parked
+                || !w.visible
+                || !is_persistent_process_script(&w.entry_source)
+            {
+                continue;
+            }
+            if !self.process_workers.contains_key(&w.id) {
+                let mut topics = Vec::new();
+                for topic in w.subscribed_topics() {
+                    if let Some(val) = snapshot.get(&topic) {
+                        topics.push((topic, val.clone()));
+                    }
+                }
+                desired.push((
+                    w.id.clone(),
+                    w.dir.join(&w.manifest.entry),
+                    w.dir.clone(),
+                    w.bounds.clone(),
+                    topics,
+                ));
+            }
+        }
+
+        let stale: Vec<String> = self
+            .process_workers
+            .keys()
+            .filter(|id| {
+                self.widgets
+                    .get(*id)
+                    .map(|w| w.parked || !w.visible || w.manifest.runtime != RuntimeKind::Process)
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        for id in stale {
+            self.process_workers.remove(&id);
+        }
+
+        for (id, entry_path, dir, bounds, topics) in desired {
+            let tx = self.proc_tx.clone();
+            let wid = id.clone();
+            match PersistentProcessSession::spawn(&id, &entry_path, Some(&dir), &json!({}), bounds, move |msg| {
+                let _ = tx.send((wid.clone(), msg));
+            }) {
+                Ok(session) => {
+                    for (t, v) in topics {
+                        let _ = session.send_source(&t, &v);
+                    }
+                    self.process_workers.insert(id, session);
+                }
+                Err(err) => {
+                    warn!("failed to spawn persistent process worker for `{id}`: {err}");
+                }
+            }
+        }
+    }
+
+    async fn execute_hotkey_command(&mut self, chord: &str, command: &str) {
+        let trimmed = command.trim();
+        if trimmed == "daemon.edit_mode" {
+            self.edit_mode = !self.edit_mode;
+            let enabled = self.edit_mode;
+            let _ = self.ui.send(UiCommand::SetEditMode { enabled });
+        } else if let Some(group) = trimmed.strip_prefix("group.toggle:") {
+            let _ = self.toggle_group(group.trim());
+        } else if let Some(group) = trimmed.strip_prefix("group.show:") {
+            let _ = self.set_group_visible(group.trim(), true);
+        } else if let Some(group) = trimmed.strip_prefix("group.hide:") {
+            let _ = self.set_group_visible(group.trim(), false);
+        } else if let Some(wid) = trimmed.strip_prefix("widget.toggle:") {
+            let wid = wid.trim().to_string();
+            if let Some(w) = self.widgets.get_mut(&wid) {
+                w.visible = !w.visible;
+                let vis = w.visible;
+                let _ = self.ui.send(UiCommand::SetVisible { id: wid, visible: vis });
+                self.reconcile_stream_tasks();
+            }
+        } else if let Some(wid) = trimmed.strip_prefix("widget.reload:") {
+            let _ = self.reload_widget(wid.trim()).await;
+        } else if let Some(rest) = trimmed.strip_prefix("widget.action:")
+            && let Some((wid, action_id)) = rest.split_once(':')
+        {
+            if let Err(err) = self.invoke_widget_action(wid.trim(), action_id.trim(), &json!({})) {
+                warn!("hotkey `{chord}` action failed: {err}");
+            }
+        } else {
+            warn!("unknown hotkey command `{command}` triggered for `{chord}`");
+        }
+    }
+
     fn toggle_group(&mut self, group: &str) -> (bool, Vec<String>) {
         let any_visible = self
             .widgets
@@ -1591,18 +2011,81 @@ fn has_any_state_styles(node: &WidgetNode) -> bool {
     node.children.iter().any(has_any_state_styles)
 }
 
-fn find_handler_spec(layout: &ComputedLayout, node_key: Option<&str>, is_wheel: bool) -> Option<String> {
+#[derive(Clone, Copy)]
+enum HandlerKind {
+    Click,
+    Wheel,
+    Drag,
+    Change,
+}
+
+fn find_handler_spec(
+    layout: &ComputedLayout,
+    node_key: Option<&str>,
+    kind: HandlerKind,
+) -> Option<String> {
     let key = node_key?;
     for n in &layout.nodes {
         if n.node.key.as_deref() == Some(key) {
-            return if is_wheel {
-                n.node.handlers.on_wheel.clone()
-            } else {
-                n.node.handlers.on_click.clone()
+            return match kind {
+                HandlerKind::Click => n.node.handlers.on_click.clone(),
+                HandlerKind::Wheel => n.node.handlers.on_wheel.clone(),
+                HandlerKind::Drag => n
+                    .node
+                    .handlers
+                    .on_drag
+                    .clone()
+                    .or_else(|| n.node.handlers.on_change.clone()),
+                HandlerKind::Change => n.node.handlers.on_change.clone(),
             };
         }
     }
     None
+}
+
+fn find_slider_range(layout: &ComputedLayout, node_key: Option<&str>) -> (f64, f64) {
+    if let Some(key) = node_key {
+        for n in &layout.nodes {
+            if n.node.key.as_deref() == Some(key) {
+                return (n.node.min.unwrap_or(0.0), n.node.max.unwrap_or(100.0));
+            }
+        }
+    }
+    (0.0, 100.0)
+}
+
+fn find_input_text_and_key(layout: &ComputedLayout, node_key: Option<&str>) -> Option<(String, String)> {
+    if let Some(key) = node_key {
+        for n in &layout.nodes {
+            if n.node.key.as_deref() == Some(key) {
+                return Some((key.to_string(), n.node.text.clone().unwrap_or_default()));
+            }
+        }
+    }
+    for n in &layout.nodes {
+        if n.node.kind == NodeKind::TextInput
+            && let Some(k) = n.node.key.as_ref()
+        {
+            return Some((k.clone(), n.node.text.clone().unwrap_or_default()));
+        }
+    }
+    None
+}
+
+fn is_persistent_process_script(entry_source: &str) -> bool {
+    entry_source.contains("lightitup:persistent") || entry_source.contains("sys.stdin.readline")
+}
+
+fn resolve_tree_assets(node: &mut WidgetNode, base_dir: &Path) {
+    if let Some(src) = node.image.as_deref()
+        && src.starts_with("asset://")
+        && let Ok(resolved) = resolve_asset_uri(src, Some(base_dir))
+    {
+        node.image = Some(resolved);
+    }
+    for child in &mut node.children {
+        resolve_tree_assets(child, base_dir);
+    }
 }
 
 /// Parses `"action:toggle_todo?line=2"` (or plain `"toggle_todo"`) into `(action_id, json_args)`.
@@ -1680,6 +2163,22 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<StreamMessage>();
+    let (proc_tx, mut proc_rx) = mpsc::unbounded_channel::<(String, ProcessWidgetMsg)>();
+    let (wh_tx, mut wh_rx) = mpsc::unbounded_channel::<WebhookPush>();
+    let _wh_keepalive = wh_tx.clone();
+    let webhook_task = if let (Some(addr), Some(token)) =
+        (config.webhook_addr, config.webhook_token.clone())
+    {
+        let sd = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            if let Err(err) = serve_webhook_http(addr, token, wh_tx, sd).await {
+                warn!("webhook server exited with error: {err}");
+            }
+        }))
+    } else {
+        drop(wh_tx);
+        None
+    };
     let anim_notify = Arc::new(Notify::new());
 
     let persisted_init = if config.restore_state {
@@ -1711,6 +2210,8 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         widgets: BTreeMap::new(),
         stream_tx,
         stream_tasks: HashMap::new(),
+        process_workers: HashMap::new(),
+        proc_tx,
         anim_notify: Arc::clone(&anim_notify),
         watcher,
         watched_paths: Vec::new(),
@@ -1726,7 +2227,12 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         for saved in persisted.widgets {
             let mut guard = core.lock().await;
             if let Err(err) = guard
-                .upsert_widget(&saved.dir, Some((saved.x, saved.y)))
+                .upsert_widget_with_options(
+                    &saved.dir,
+                    Some((saved.x, saved.y)),
+                    Some(saved.persisted_state),
+                    false,
+                )
                 .await
             {
                 warn!("failed to restore widget `{}` from `{}`: {err}", saved.id, saved.dir);
@@ -1822,6 +2328,103 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         guard.rerender_live_widget(&wid);
                     }
                 }
+                Some(push) = wh_rx.recv() => {
+                    let topic = push.topic.clone();
+                    let mut guard = ev_core.lock().await;
+                    guard.bus.publish_with_ttl(
+                        TopicEnvelope {
+                            topic: push.topic,
+                            status: SourceStatus::Ok,
+                            updated_at_ms: Local::now().timestamp_millis(),
+                            latency_ms: 0,
+                            data: push.data,
+                            error: None,
+                        },
+                        push.ttl_ms,
+                    );
+                    let matching: Vec<String> = guard
+                        .widgets
+                        .iter()
+                        .filter_map(|(wid, w)| {
+                            if !w.parked && w.visible && w.subscribed_topics().iter().any(|t| t == &topic) {
+                                Some(wid.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for wid in matching {
+                        guard.rerender_live_widget(&wid);
+                    }
+                }
+                Some((wid, proc_msg)) = proc_rx.recv() => {
+                    let mut guard = ev_core.lock().await;
+                    match proc_msg {
+                        ProcessWidgetMsg::Render { mut tree } => {
+                            if let Some((dir, w_px, h_px, backdrop, dynamic_size, interaction)) = guard.widgets.get(&wid).map(|w| {
+                                (
+                                    w.dir.clone(),
+                                    w.manifest.window.width,
+                                    w.manifest.window.height,
+                                    w.backdrop,
+                                    w.manifest.window.dynamic_size,
+                                    w.interaction.clone(),
+                                )
+                            }) {
+                                resolve_tree_assets(&mut tree, &dir);
+                                if let Ok(mut layout) = compute_layout_with_interaction(
+                                    &tree,
+                                    w_px,
+                                    h_px,
+                                    &guard.layout_measurer,
+                                    &interaction,
+                                ) {
+                                    let anim = if let Some(wm) = guard.widgets.get_mut(&wid) {
+                                        wm.animator.sync_targets(&layout);
+                                        if wm.animator.is_active() {
+                                            let _ = wm.animator.step_and_apply(1.0 / 60.0, &mut layout);
+                                        }
+                                        wm.animator.is_active()
+                                    } else {
+                                        false
+                                    };
+                                    if anim {
+                                        guard.anim_notify.notify_one();
+                                    }
+                                    let _ = guard.ui.send(UiCommand::PresentLayout {
+                                        id: wid.clone(),
+                                        layout: layout.clone(),
+                                        backdrop,
+                                        dynamic_size,
+                                    });
+                                    if let Some(wm) = guard.widgets.get_mut(&wid) {
+                                        wm.last_root_node = Some(tree);
+                                        wm.last_tree = Some(layout.report.clone());
+                                        wm.last_layout = Some(layout);
+                                        wm.last_error = None;
+                                    }
+                                }
+                            }
+                        }
+                        ProcessWidgetMsg::StatePatch { patch } => {
+                            if let Some(wm) = guard.widgets.get_mut(&wid) {
+                                if let (Some(dst), Some(src)) = (wm.js_state.persisted.as_object_mut(), patch.as_object()) {
+                                    for (k, v) in src {
+                                        dst.insert(k.clone(), v.clone());
+                                    }
+                                } else {
+                                    wm.js_state.persisted = patch;
+                                }
+                                guard.save_state();
+                            }
+                        }
+                        ProcessWidgetMsg::ActionCall { action, args } => {
+                            if let Err(err) = guard.invoke_widget_action(&wid, &action, &args) {
+                                warn!("process action `{action}` on `{wid}` failed: {err}");
+                            }
+                        }
+                    }
+                }
                 Some(ev) = win_event_rx.recv() => {
                     let mut guard = ev_core.lock().await;
                     match ev {
@@ -1874,35 +2477,123 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         WindowEvent::DisplayChanged => {
                             guard.handle_display_change().await;
                         }
-                        WindowEvent::Click { id, node_key, .. } => {
-                            let parsed = guard
+                        WindowEvent::Click { id, node_key, x, y } => {
+                            let spec = guard
                                 .widgets
                                 .get(&id)
                                 .and_then(|w| w.last_layout.as_ref())
-                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), false))
-                                .and_then(|spec| parse_action_uri(&spec));
-                            if let Some((action_id, args)) = parsed {
-                                if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
-                                    warn!("click action `{action_id}` on `{id}` failed: {err}");
+                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), HandlerKind::Click));
+                            if let Some(spec_str) = spec {
+                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                    guard.dispatch_js_callback(
+                                        &id,
+                                        cb_id,
+                                        &json!({
+                                            "key": node_key,
+                                            "x": x,
+                                            "y": y
+                                        }),
+                                    );
+                                } else if let Some((action_id, args)) = parse_action_uri(&spec_str) {
+                                    if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
+                                        warn!("click action `{action_id}` on `{id}` failed: {err}");
+                                    }
                                 }
                             }
                         }
                         WindowEvent::Wheel { id, node_key, delta } => {
-                            let parsed = guard
+                            let spec = guard
                                 .widgets
                                 .get(&id)
                                 .and_then(|w| w.last_layout.as_ref())
-                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), true))
-                                .and_then(|spec| parse_action_uri(&spec));
-                            if let Some((action_id, mut args)) = parsed {
-                                if let Some(obj) = args.as_object_mut() {
-                                    let step = if delta >= 0 { 5 } else { -5 };
-                                    obj.entry("delta").or_insert(json!(step));
-                                }
-                                if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
-                                    warn!("wheel action `{action_id}` on `{id}` failed: {err}");
+                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), HandlerKind::Wheel));
+                            if let Some(spec_str) = spec {
+                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                    guard.dispatch_js_callback(
+                                        &id,
+                                        cb_id,
+                                        &json!({ "key": node_key, "delta": delta }),
+                                    );
+                                } else if let Some((action_id, mut args)) = parse_action_uri(&spec_str) {
+                                    if let Some(obj) = args.as_object_mut() {
+                                        let step = if delta >= 0 { 5 } else { -5 };
+                                        obj.entry("delta").or_insert(json!(step));
+                                    }
+                                    if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
+                                        warn!("wheel action `{action_id}` on `{id}` failed: {err}");
+                                    }
                                 }
                             }
+                        }
+                        WindowEvent::Drag { id, node_key, x, y, value_ratio } => {
+                            let info = guard
+                                .widgets
+                                .get(&id)
+                                .and_then(|w| w.last_layout.as_ref())
+                                .and_then(|l| {
+                                    let spec = find_handler_spec(l, node_key.as_deref(), HandlerKind::Drag)?;
+                                    let range = find_slider_range(l, node_key.as_deref());
+                                    Some((spec, range))
+                                });
+                            if let Some((spec_str, (min_v, max_v))) = info {
+                                let value = min_v + (value_ratio as f64) * (max_v - min_v);
+                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                    guard.dispatch_js_callback(
+                                        &id,
+                                        cb_id,
+                                        &json!({
+                                            "key": node_key,
+                                            "x": x,
+                                            "y": y,
+                                            "ratio": value_ratio,
+                                            "value": value
+                                        }),
+                                    );
+                                } else if let Some((action_id, mut args)) = parse_action_uri(&spec_str) {
+                                    if let Some(obj) = args.as_object_mut() {
+                                        obj.entry("value").or_insert(json!(value));
+                                        let vol = value.round().clamp(0.0, 100.0) as u64;
+                                        obj.entry("volume").or_insert(json!(vol));
+                                    }
+                                    if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
+                                        warn!("drag action `{action_id}` on `{id}` failed: {err}");
+                                    }
+                                }
+                            }
+                        }
+                        WindowEvent::CharInput { id, node_key, ch } => {
+                            let info = guard
+                                .widgets
+                                .get(&id)
+                                .and_then(|w| w.last_layout.as_ref())
+                                .and_then(|l| {
+                                    let (k, cur) = find_input_text_and_key(l, node_key.as_deref())?;
+                                    let spec = find_handler_spec(l, Some(&k), HandlerKind::Change)?;
+                                    Some((k, cur, spec))
+                                });
+                            if let Some((k, mut cur, spec_str)) = info {
+                                let submit = ch == '\r' || ch == '\n';
+                                if ch == '\x08' {
+                                    cur.pop();
+                                } else if !submit && !ch.is_control() {
+                                    cur.push(ch);
+                                }
+                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                    guard.dispatch_js_callback(
+                                        &id,
+                                        cb_id,
+                                        &json!({
+                                            "key": k,
+                                            "value": cur,
+                                            "char": ch.to_string(),
+                                            "submit": submit
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        WindowEvent::Hotkey { chord, command } => {
+                            guard.execute_hotkey_command(&chord, &command).await;
                         }
                     }
                 }
@@ -1935,14 +2626,18 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let _ = tick_task.await;
     let _ = anim_task.await;
     let _ = ev_task.await;
+    if let Some(t) = webhook_task {
+        let _ = t.await;
+    }
 
-    // Flush state, cancel streams, and shut down UI thread cleanly.
+    // Flush state, cancel streams, reap process workers, and shut down UI thread cleanly.
     {
         let mut guard = core.lock().await;
         for tx in guard.stream_tasks.values() {
             let _ = tx.send(true);
         }
         guard.stream_tasks.clear();
+        guard.process_workers.clear();
         guard.save_state();
         guard.ui.shutdown();
     }
@@ -2232,6 +2927,104 @@ async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcRespo
                 Err(e) => Err(format!("invalid security policy mode: {e}")),
             }
         }
+        "widget.stage" => match serde_json::from_value::<WidgetUpsertParams>(req.params) {
+            Ok(p) => {
+                let mut guard = core.lock().await;
+                guard
+                    .stage_widget(&p.dir)
+                    .await
+                    .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+            }
+            Err(e) => Err(format!("invalid widget.stage params: {e}")),
+        },
+        "widget.promote" => {
+            let Some(wid) = req.params.get("id").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `id` parameter".into()),
+                };
+            };
+            let mut guard = core.lock().await;
+            guard
+                .promote_widget(wid)
+                .await
+                .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+        }
+        "hotkey.register" => {
+            let Some(chord) = req.params.get("chord").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `chord` parameter".into()),
+                };
+            };
+            let Some(command) = req.params.get("command").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `command` parameter".into()),
+                };
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let send_res = {
+                let guard = core.lock().await;
+                guard.ui.send(UiCommand::RegisterHotkey {
+                    chord: chord.to_string(),
+                    command: command.to_string(),
+                    reply: reply_tx,
+                })
+            };
+            match send_res {
+                Err(e) => Err(e.to_string()),
+                Ok(()) => match reply_rx.await {
+                    Ok(inner) => inner,
+                    Err(_) => Err("UI thread dropped hotkey.register reply".into()),
+                },
+            }
+        }
+        "hotkey.unregister" => {
+            let Some(chord) = req.params.get("chord").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `chord` parameter".into()),
+                };
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let send_res = {
+                let guard = core.lock().await;
+                guard.ui.send(UiCommand::UnregisterHotkey {
+                    chord: chord.to_string(),
+                    reply: reply_tx,
+                })
+            };
+            match send_res {
+                Err(e) => Err(e.to_string()),
+                Ok(()) => {
+                    let removed = reply_rx.await.unwrap_or(false);
+                    Ok(json!({ "chord": chord, "unregistered": removed }))
+                }
+            }
+        }
+        "hotkey.list" => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let send_res = {
+                let guard = core.lock().await;
+                guard.ui.send(UiCommand::ListHotkeys { reply: reply_tx })
+            };
+            match send_res {
+                Err(e) => Err(e.to_string()),
+                Ok(()) => {
+                    let list = reply_rx.await.unwrap_or_default();
+                    Ok(Value::Array(list))
+                }
+            }
+        }
         "policy.approve" => {
             let Some(wid) = req.params.get("id").and_then(|v| v.as_str()) else {
                 return RpcResponse {
@@ -2452,6 +3245,27 @@ actions = ["toggle_todo"]
         assert!(denied.is_err(), "strict mode without approval should deny fs_write");
         let _ = client.call("policy.set", json!({ "mode": "balanced" })).await;
 
+        let _ = client.call("widget.remove", json!({ "id": "todo-test" })).await;
+
+        // 5b. Exercise `widget.stage`, `widget.promote`, and `hotkey.list`.
+        let staged = client
+            .call(
+                "widget.stage",
+                json!({ "dir": todo_dir.to_string_lossy() }),
+            )
+            .await
+            .expect("widget.stage should succeed");
+        assert_eq!(staged["status"], "staged");
+        let promoted = client
+            .call("widget.promote", json!({ "id": "todo-test" }))
+            .await
+            .expect("widget.promote should succeed");
+        assert_eq!(promoted["status"], "running");
+        let hotkeys = client
+            .call("hotkey.list", json!({}))
+            .await
+            .expect("hotkey.list should succeed");
+        assert!(hotkeys.is_array());
         let _ = client.call("widget.remove", json!({ "id": "todo-test" })).await;
 
         // 6. Remove widget & stop daemon cleanly.

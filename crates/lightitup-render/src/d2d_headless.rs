@@ -1,27 +1,32 @@
 use std::f32::consts::PI;
 use std::mem::ManuallyDrop;
+use std::path::{Component, Path};
 
 use lightitup_protocol::{
-    CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, Rect, StyleProps, TransformSpec, decode_b64,
+    CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, Rect, StyleProps, TransformSpec,
+    WallpaperPalette, decode_b64,
 };
 use png::{BitDepth, ColorType, Encoder};
 use windows::Win32::Foundation::{GENERIC_READ, HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
-    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread, ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_ENUM,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1Multithread,
+    ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -41,6 +46,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::{AddFontResourceExW, FR_PRIVATE, RemoveFontResourceExW};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
@@ -240,7 +246,8 @@ impl D2dHeadlessRenderer {
     }
 
     /// Renders `layout` composited on top of the cropped real Windows desktop wallpaper slice
-    /// corresponding to `widget_rect` within `monitor_bounds`.
+    /// corresponding to `widget_rect` within `monitor_bounds`, with optional Direct2D Gaussian
+    /// blur for frosted widgets.
     pub fn render_to_png_over_wallpaper(
         &self,
         layout: &ComputedLayout,
@@ -253,11 +260,13 @@ impl D2dHeadlessRenderer {
         let width = layout.width.ceil().max(1.0) as u32;
         let height = layout.height.ceil().max(1.0) as u32;
         let target = self.create_gpu_bitmap(width, height)?;
-
-        let loaded_wp = self
-            .wic_factory
-            .as_ref()
-            .and_then(|wic| self.load_wic_bitmap(wic, wallpaper_path).ok());
+        let crop_bmp = self.render_cropped_wallpaper_bitmap(
+            wallpaper_path,
+            widget_rect,
+            monitor_bounds,
+            width,
+            height,
+        );
 
         unsafe {
             self.d2d_ctx.SetTarget(&target);
@@ -269,41 +278,50 @@ impl D2dHeadlessRenderer {
                 a: 1.0,
             }));
 
-            if let Some(wp_bmp) = loaded_wp {
-                let wp_sz = wp_bmp.GetSize();
-                let mon_w = monitor_bounds.width.max(1) as f32;
-                let mon_h = monitor_bounds.height.max(1) as f32;
-                let wp_w = wp_sz.width.max(1.0);
-                let wp_h = wp_sz.height.max(1.0);
-                // Match Windows "Fill" wallpaper aspect-cover crop math.
-                let cover_scale = (mon_w / wp_w).max(mon_h / wp_h);
-                let crop_w = mon_w / cover_scale;
-                let crop_h = mon_h / cover_scale;
-                let crop_x0 = (wp_w - crop_w) * 0.5;
-                let crop_y0 = (wp_h - crop_h) * 0.5;
-
-                let rel_x = (widget_rect.x - monitor_bounds.x) as f32;
-                let rel_y = (widget_rect.y - monitor_bounds.y) as f32;
-                let src_rect = D2D_RECT_F {
-                    left: (crop_x0 + rel_x / cover_scale).clamp(0.0, wp_w - 1.0),
-                    top: (crop_y0 + rel_y / cover_scale).clamp(0.0, wp_h - 1.0),
-                    right: (crop_x0 + (rel_x + width as f32) / cover_scale).clamp(1.0, wp_w),
-                    bottom: (crop_y0 + (rel_y + height as f32) / cover_scale).clamp(1.0, wp_h),
-                };
+            if let Some(crop) = crop_bmp {
                 let dst_rect = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
                     right: width as f32,
                     bottom: height as f32,
                 };
-                self.d2d_ctx.DrawBitmap(
-                    &wp_bmp,
-                    Some(&dst_rect),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    Some(&src_rect),
-                    None,
-                );
+                let mut blur_drawn = false;
+                if dim_backdrop
+                    && let Ok(effect) = self.d2d_ctx.CreateEffect(&CLSID_D2D1GaussianBlur)
+                {
+                    let img: ID2D1Image = crop.cast()?;
+                    effect.SetInput(0, Some(&img), false);
+                    let _ = effect.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_FLOAT,
+                        &14.0f32.to_le_bytes(),
+                    );
+                    let _ = effect.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                        D2D1_PROPERTY_TYPE_ENUM,
+                        &1u32.to_le_bytes(),
+                    );
+                    if let Ok(out_img) = effect.cast::<ID2D1Image>() {
+                        self.d2d_ctx.DrawImage(
+                            &out_img,
+                            None,
+                            Some(&dst_rect),
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                        );
+                        blur_drawn = true;
+                    }
+                }
+                if !blur_drawn {
+                    self.d2d_ctx.DrawBitmap(
+                        &crop,
+                        Some(&dst_rect),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
             }
 
             if dim_backdrop {
@@ -312,7 +330,7 @@ impl D2dHeadlessRenderer {
                         r: 0.05,
                         g: 0.06,
                         b: 0.08,
-                        a: 0.25,
+                        a: 0.22,
                     },
                     None,
                 ) {
@@ -340,7 +358,139 @@ impl D2dHeadlessRenderer {
         self.encode_target_bitmap_to_png(&target, width, height)
     }
 
-    fn encode_target_bitmap_to_png(
+    fn render_cropped_wallpaper_bitmap(
+        &self,
+        wallpaper_path: &str,
+        widget_rect: &Rect,
+        monitor_bounds: &Rect,
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<ID2D1Bitmap1> {
+        let wic = self.wic_factory.as_ref()?;
+        let wp_bmp = self.load_wic_bitmap(wic, wallpaper_path).ok()?;
+        let crop_bmp = self.create_gpu_bitmap(out_w.max(1), out_h.max(1)).ok()?;
+        unsafe {
+            let wp_sz = wp_bmp.GetSize();
+            let mon_w = monitor_bounds.width.max(1) as f32;
+            let mon_h = monitor_bounds.height.max(1) as f32;
+            let wp_w = wp_sz.width.max(1.0);
+            let wp_h = wp_sz.height.max(1.0);
+            let cover_scale = (mon_w / wp_w).max(mon_h / wp_h);
+            let crop_w = mon_w / cover_scale;
+            let crop_h = mon_h / cover_scale;
+            let crop_x0 = (wp_w - crop_w) * 0.5;
+            let crop_y0 = (wp_h - crop_h) * 0.5;
+
+            let rel_x = (widget_rect.x - monitor_bounds.x) as f32;
+            let rel_y = (widget_rect.y - monitor_bounds.y) as f32;
+            let src_rect = D2D_RECT_F {
+                left: (crop_x0 + rel_x / cover_scale).clamp(0.0, wp_w - 1.0),
+                top: (crop_y0 + rel_y / cover_scale).clamp(0.0, wp_h - 1.0),
+                right: (crop_x0 + (rel_x + widget_rect.width.max(1) as f32) / cover_scale)
+                    .clamp(1.0, wp_w),
+                bottom: (crop_y0 + (rel_y + widget_rect.height.max(1) as f32) / cover_scale)
+                    .clamp(1.0, wp_h),
+            };
+            let dst_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: out_w.max(1) as f32,
+                bottom: out_h.max(1) as f32,
+            };
+            self.d2d_ctx.SetTarget(&crop_bmp);
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }));
+            self.d2d_ctx.DrawBitmap(
+                &wp_bmp,
+                Some(&dst_rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src_rect),
+                None,
+            );
+            let end_ok = self.d2d_ctx.EndDraw(None, None).is_ok();
+            self.d2d_ctx.SetTarget(None);
+            if end_ok {
+                Some(crop_bmp)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Crops the desktop wallpaper behind `widget_rect` down to 16x16 and computes dominant color,
+    /// accent color, relative luminance, and recommended WCAG-contrast text color.
+    pub fn extract_wallpaper_palette(
+        &self,
+        wallpaper_path: &str,
+        widget_rect: &Rect,
+        monitor_bounds: &Rect,
+    ) -> Option<WallpaperPalette> {
+        let _guard = self.lock_multithread();
+        let sample = self.render_cropped_wallpaper_bitmap(
+            wallpaper_path,
+            widget_rect,
+            monitor_bounds,
+            16,
+            16,
+        )?;
+        let rgba = self.read_target_rgba(&sample, 16, 16).ok()?;
+        let mut r_sum = 0.0f32;
+        let mut g_sum = 0.0f32;
+        let mut b_sum = 0.0f32;
+        let mut lum_sum = 0.0f32;
+        let mut best_acc = (122u8, 162u8, 247u8, -1.0f32);
+        let n = (rgba.len() / 4).max(1) as f32;
+
+        for px in rgba.chunks_exact(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            let rf = r as f32 / 255.0;
+            let gf = g as f32 / 255.0;
+            let bf = b as f32 / 255.0;
+            r_sum += r as f32;
+            g_sum += g as f32;
+            b_sum += b as f32;
+            lum_sum += wcag_luminance(rf, gf, bf);
+            let max_c = rf.max(gf).max(bf);
+            let min_c = rf.min(gf).min(bf);
+            let sat = if max_c > 0.01 { (max_c - min_c) / max_c } else { 0.0 };
+            let score = sat * (0.3 + max_c);
+            if score > best_acc.3 {
+                best_acc = (r, g, b, score);
+            }
+        }
+
+        let avg_r = (r_sum / n).round() as u8;
+        let avg_g = (g_sum / n).round() as u8;
+        let avg_b = (b_sum / n).round() as u8;
+        let avg_lum = (lum_sum / n * 1000.0).round() / 1000.0;
+        let dark_lum = wcag_luminance(20.0 / 255.0, 20.0 / 255.0, 19.0 / 255.0);
+        let white_contrast = (1.0f32 + 0.05) / (avg_lum + 0.05);
+        let dark_contrast = (avg_lum + 0.05) / (dark_lum + 0.05);
+        let is_dark = white_contrast >= dark_contrast;
+        let (rec_hex, raw_contrast) = if is_dark {
+            ("#ffffff".to_string(), white_contrast)
+        } else {
+            ("#141413".to_string(), dark_contrast)
+        };
+        let contrast = (raw_contrast * 100.0).round() / 100.0;
+
+        Some(WallpaperPalette {
+            dominant_hex: format!("#{avg_r:02x}{avg_g:02x}{avg_b:02x}"),
+            accent_hex: format!("#{:02x}{:02x}{:02x}", best_acc.0, best_acc.1, best_acc.2),
+            average_luminance: avg_lum,
+            is_dark,
+            recommended_text_hex: rec_hex,
+            contrast_ratio: contrast,
+        })
+    }
+
+    fn read_target_rgba(
         &self,
         target: &ID2D1Bitmap1,
         width: u32,
@@ -398,6 +548,16 @@ impl D2dHeadlessRenderer {
             staging.Unmap()?;
         }
 
+        Ok(rgba)
+    }
+
+    fn encode_target_bitmap_to_png(
+        &self,
+        target: &ID2D1Bitmap1,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, RenderError> {
+        let rgba = self.read_target_rgba(target, width, height)?;
         let mut out = Vec::new();
         {
             let mut encoder = Encoder::new(&mut out, width, height);
@@ -530,6 +690,109 @@ impl D2dHeadlessRenderer {
                     }
                 }
                 res?;
+
+                if n.node.kind == NodeKind::Slider && n.width > 8.0 && n.height > 4.0 {
+                    let min_v = n.node.min.unwrap_or(0.0);
+                    let max_v = n.node.max.unwrap_or(100.0);
+                    let val = n.node.value.unwrap_or(min_v);
+                    let ratio = if max_v > min_v {
+                        ((val - min_v) / (max_v - min_v)).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let track_h = 5.0f32.min(n.height * 0.4).max(2.0);
+                    let pad = 6.0f32.min(n.width * 0.15);
+                    let track_w = (n.width - pad * 2.0).max(4.0);
+                    let track_y = n.y + (n.height - track_h) * 0.5;
+                    let track_rect = D2D_RECT_F {
+                        left: n.x + pad,
+                        top: track_y,
+                        right: n.x + pad + track_w,
+                        bottom: track_y + track_h,
+                    };
+                    let track_paint = parse_paint("rgba(255,255,255,0.16)").unwrap();
+                    let track_brush = self.make_brush(&track_paint, track_rect, opacity)?;
+                    unsafe {
+                        self.d2d_ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: track_rect,
+                                radiusX: track_h * 0.5,
+                                radiusY: track_h * 0.5,
+                            },
+                            &track_brush,
+                        );
+                    }
+                    let fill_w = (track_w * ratio).max(0.0);
+                    if fill_w > 0.5 {
+                        let fill_rect = D2D_RECT_F {
+                            right: track_rect.left + fill_w,
+                            ..track_rect
+                        };
+                        let accent = n.style.color.as_deref().unwrap_or("#ff5a36");
+                        let fill_paint =
+                            parse_paint(accent).unwrap_or(PaintFill::Solid(Rgba::WHITE));
+                        let fill_brush = self.make_brush(&fill_paint, fill_rect, opacity)?;
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: fill_rect,
+                                    radiusX: track_h * 0.5,
+                                    radiusY: track_h * 0.5,
+                                },
+                                &fill_brush,
+                            );
+                        }
+                    }
+                    let knob_r = (n.height * 0.34).clamp(4.0, 8.0);
+                    let knob_cx = track_rect.left + fill_w;
+                    let knob_cy = n.y + n.height * 0.5;
+                    let knob_brush = self.make_brush(&PaintFill::Solid(Rgba::WHITE), rect, opacity)?;
+                    unsafe {
+                        self.d2d_ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    X: knob_cx,
+                                    Y: knob_cy,
+                                },
+                                radiusX: knob_r,
+                                radiusY: knob_r,
+                            },
+                            &knob_brush,
+                        );
+                    }
+                } else if n.node.kind == NodeKind::TextInput && n.width > 8.0 && n.height > 8.0 {
+                    let val = n.node.text.as_deref().unwrap_or("");
+                    let (display, color_str) = if !val.is_empty() {
+                        (val, n.style.color.as_deref().unwrap_or("#ffffff"))
+                    } else {
+                        (
+                            n.node.placeholder.as_deref().unwrap_or(""),
+                            "rgba(255,255,255,0.45)",
+                        )
+                    };
+                    if !display.is_empty() {
+                        let tl = self.create_text_layout(
+                            display,
+                            &n.style,
+                            (n.width - 16.0).max(4.0),
+                            (n.height - 6.0).max(4.0),
+                        )?;
+                        let fill = parse_paint(color_str).unwrap_or(PaintFill::Solid(Rgba::WHITE));
+                        let brush = self.make_brush(&fill, rect, opacity)?;
+                        let ty = n.y + (n.height - n.style.font_size.unwrap_or(14.0) * 1.25) * 0.5;
+                        unsafe {
+                            self.d2d_ctx.DrawTextLayout(
+                                Vector2 {
+                                    X: n.x + 8.0,
+                                    Y: ty.max(n.y + 2.0),
+                                },
+                                &tl,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        }
+                    }
+                }
             }
             NodeKind::Text => {
                 let text = n.node.text.as_deref().unwrap_or("");
@@ -1494,6 +1757,90 @@ fn compose_node_transform(
     }
 }
 
+/// Resolves a widget image/asset URI safely (`asset://fonts/inter.ttf` -> `<base_dir>/assets/fonts/inter.ttf`),
+/// rejecting `..` or rooted traversal attempts outside the widget's `assets/` directory.
+pub fn resolve_asset_uri(src: &str, base_dir: Option<&Path>) -> Result<String, String> {
+    let trimmed = src.trim();
+    let Some(rel) = trimmed.strip_prefix("asset://") else {
+        return Ok(trimmed.to_string());
+    };
+    let rel_clean = rel.trim_start_matches(['/', '\\']);
+    let rel_path = Path::new(rel_clean);
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "unsafe asset:// path traversal rejected: `{trimmed}`"
+                ));
+            }
+        }
+    }
+    let Some(base) = base_dir else {
+        return Err("asset:// URI requires a base widget directory".into());
+    };
+    Ok(base.join("assets").join(rel_path).to_string_lossy().into_owned())
+}
+
+/// Registers private `.ttf`/`.otf` fonts inside `<widget_dir>/assets/` for DirectWrite rendering
+/// and removes them cleanly on `Drop`.
+#[derive(Default)]
+pub struct WidgetFontRegistration {
+    paths: Vec<Vec<u16>>,
+}
+
+impl WidgetFontRegistration {
+    pub fn load_from_widget_dir(widget_dir: &Path) -> Self {
+        let mut reg = Self::default();
+        let assets_dir = widget_dir.join("assets");
+        if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("ttf" | "otf")) {
+                    let wide: Vec<u16> = path
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    // SAFETY: Registers private per-process font in GDI/DirectWrite until `Drop`.
+                    let added = unsafe { AddFontResourceExW(PCWSTR(wide.as_ptr()), FR_PRIVATE, None) };
+                    if added > 0 {
+                        reg.paths.push(wide);
+                    }
+                }
+            }
+        }
+        reg
+    }
+}
+
+impl Drop for WidgetFontRegistration {
+    fn drop(&mut self) {
+        for wide in &self.paths {
+            // SAFETY: Paired with successful `AddFontResourceExW(..., FR_PRIVATE, None)`.
+            unsafe {
+                let _ = RemoveFontResourceExW(PCWSTR(wide.as_ptr()), FR_PRIVATE.0, None);
+            }
+        }
+    }
+}
+
+fn wcag_luminance(r: f32, g: f32, b: f32) -> f32 {
+    let lin = |c: f32| {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
 /// Returns `true` when `err` indicates a lost/reset DXGI or Direct2D device (`DEVICE_REMOVED`/`RESET`).
 pub fn is_device_lost_error(err: &RenderError) -> bool {
     const DXGI_ERROR_DEVICE_REMOVED_HR: i32 = 0x887A0005u32 as i32;
@@ -1532,6 +1879,7 @@ mod tests {
     use super::*;
     use lightitup_protocol::{ScalarOrPx, WidgetNode};
     use std::io::Cursor;
+    use std::path::PathBuf;
 
     #[test]
     fn renders_styled_widget_to_valid_png() {
@@ -1725,7 +2073,7 @@ mod tests {
             enc.set_color(ColorType::Rgba);
             enc.set_depth(BitDepth::Eight);
             let mut w = enc.write_header().unwrap();
-            let px: Vec<u8> = [34u8, 120, 210, 255].repeat(32 * 32);
+            let px: Vec<u8> = [24u8, 90, 210, 255].repeat(32 * 32);
             w.write_image_data(&px).unwrap();
         }
         std::fs::write(&wp_path, &wp_png).unwrap();
@@ -1767,6 +2115,78 @@ mod tests {
         reader.next_frame(&mut buf).unwrap();
         assert!(buf[2] > 180, "expected blue wallpaper channel sampled cleanly");
 
+        let palette = renderer
+            .extract_wallpaper_palette(
+                &wp_path.to_string_lossy(),
+                &Rect {
+                    x: 10,
+                    y: 10,
+                    width: 100,
+                    height: 50,
+                },
+                &Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            )
+            .expect("palette extraction");
+        assert!(palette.contrast_ratio >= 4.5, "contrast={}", palette.contrast_ratio);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_native_slider_and_text_input_and_rejects_asset_traversal() {
+        let base = PathBuf::from(r"C:\Widgets\demo");
+        assert!(resolve_asset_uri("asset://icons/logo.png", Some(&base)).is_ok());
+        assert!(resolve_asset_uri("asset://../../etc/passwd", Some(&base)).is_err());
+
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer");
+        let root = WidgetNode {
+            kind: NodeKind::Box,
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(220.0)),
+                height: Some(ScalarOrPx::Px(90.0)),
+                display: Some("flex".into()),
+                flex_direction: Some("column".into()),
+                gap: Some(ScalarOrPx::Px(8.0)),
+                padding: Some(lightitup_protocol::SpacingSpec::Uniform(8.0)),
+                ..Default::default()
+            },
+            children: vec![
+                WidgetNode {
+                    kind: NodeKind::Slider,
+                    width: Some(180.0),
+                    height: Some(24.0),
+                    value: Some(65.0),
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    style: StyleProps {
+                        color: Some("#ff5a36".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                WidgetNode {
+                    kind: NodeKind::TextInput,
+                    width: Some(180.0),
+                    height: Some(32.0),
+                    placeholder: Some("Filter tasks...".into()),
+                    style: StyleProps {
+                        background: Some("rgba(255,255,255,0.08)".into()),
+                        border_width: Some(1.0),
+                        border_radius: Some(6.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let layout = crate::compute_layout(&root, 220.0, 90.0, &renderer).unwrap();
+        let png = renderer.render_to_png(&layout).expect("slider+input png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod desktop_layer;
 pub mod doctor;
 pub mod fullscreen;
+pub mod hotkey;
 pub mod monitors;
 pub mod placement;
 pub mod tray;
@@ -20,6 +21,7 @@ pub use desktop_layer::{
 };
 pub use doctor::{build_doctor_report, probe_windows_env};
 pub use fullscreen::is_fullscreen_active;
+pub use hotkey::{HotkeyManager, RegisteredHotkey, parse_hotkey_chord};
 pub use monitors::{init_dpi_awareness, list_monitors};
 pub use placement::{
     clamp_to_rect, is_target_monitor_connected, resolve_coord, resolve_widget_rect,

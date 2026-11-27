@@ -12,13 +12,17 @@ pub mod webview_host;
 
 pub use declarative::render_declarative_widget;
 pub use js_runtime::{
-    JsRenderConfig, JsRenderOutput, render_js_widget, render_pretranspiled_js_widget,
+    JsRenderConfig, JsRenderOutput, JsWidgetState, QueuedAction, dispatch_js_event,
+    render_js_widget, render_pretranspiled_js_widget, render_pretranspiled_js_widget_stateful,
 };
-pub use process_runtime::{render_process_widget, resolve_process_command};
+pub use process_runtime::{
+    PersistentProcessSession, render_process_widget, resolve_process_command,
+};
 pub use script_source::run_script_transformer;
 pub use transpile::transpile_tsx;
 pub use webview_host::{
-    LazyWebView2Loader, WebView2ProbeReport, build_webview_bridge_html, detect_webview2_runtime,
+    LazyWebView2Loader, WebView2HostStatus, WebView2ProbeReport, build_webview_bridge_html,
+    detect_webview2_runtime, prepare_webview_session,
 };
 
 use thiserror::Error;

@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lightitup_protocol::{ProcessHostMsg, ProcessWidgetMsg, Rect, WidgetNode};
@@ -20,6 +21,125 @@ impl Drop for ChildProcessGuard {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+/// Long-lived Tier 2 polyglot child-process session speaking bidirectional NDJSON over stdio
+/// with automatic child reaping on `Drop`.
+pub struct PersistentProcessSession {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    _child: Arc<Mutex<ChildProcessGuard>>,
+    reader_join: Option<JoinHandle<()>>,
+}
+
+impl PersistentProcessSession {
+    pub fn spawn<F>(
+        widget_id: &str,
+        entry_path: &Path,
+        working_dir: Option<&Path>,
+        config: &Value,
+        bounds: Rect,
+        mut on_msg: F,
+    ) -> Result<Self, RuntimeError>
+    where
+        F: FnMut(ProcessWidgetMsg) + Send + 'static,
+    {
+        let abs_entry = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+        let mut cmd = resolve_process_command(&abs_entry);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            RuntimeError::Process(format!("failed to spawn `{}`: {e}", entry_path.display()))
+        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RuntimeError::Process("missing child stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::Process("missing child stdout".into()))?;
+
+        let init_line = serde_json::to_string(&ProcessHostMsg::Init {
+            widget_id: widget_id.to_string(),
+            config: config.clone(),
+            bounds,
+        })?;
+        writeln!(stdin, "{init_line}").map_err(|e| RuntimeError::Process(e.to_string()))?;
+        stdin.flush().map_err(|e| RuntimeError::Process(e.to_string()))?;
+
+        let reader_join = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(msg) = serde_json::from_str::<ProcessWidgetMsg>(trimmed)
+                {
+                    on_msg(msg);
+                }
+                line.clear();
+            }
+        });
+
+        Ok(Self {
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            _child: Arc::new(Mutex::new(ChildProcessGuard(Some(child)))),
+            reader_join: Some(reader_join),
+        })
+    }
+
+    pub fn send_source(&self, topic: &str, data: &Value) -> Result<(), RuntimeError> {
+        self.write_msg(&ProcessHostMsg::Source {
+            topic: topic.to_string(),
+            data: data.clone(),
+        })
+    }
+
+    pub fn send_event(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        payload: &Value,
+    ) -> Result<(), RuntimeError> {
+        self.write_msg(&ProcessHostMsg::Event {
+            name: name.to_string(),
+            target: target.map(ToString::to_string),
+            payload: payload.clone(),
+        })
+    }
+
+    fn write_msg(&self, msg: &ProcessHostMsg) -> Result<(), RuntimeError> {
+        let line = serde_json::to_string(msg)?;
+        let mut guard = self.stdin.lock().unwrap();
+        let Some(stdin) = guard.as_mut() else {
+            return Err(RuntimeError::Process("process stdin already closed".into()));
+        };
+        writeln!(stdin, "{line}").map_err(|e| RuntimeError::Process(e.to_string()))?;
+        stdin.flush().map_err(|e| RuntimeError::Process(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl Drop for PersistentProcessSession {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.stdin.lock() {
+            *g = None;
+        }
+        if let Ok(mut c) = self._child.lock()
+            && let Some(mut child) = c.0.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(j) = self.reader_join.take() {
+            let _ = j.join();
         }
     }
 }
@@ -72,7 +192,8 @@ pub fn render_process_widget(
     bounds: Rect,
     timeout_ms: u64,
 ) -> Result<WidgetNode, RuntimeError> {
-    let mut cmd = resolve_process_command(entry_path);
+    let abs_entry = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+    let mut cmd = resolve_process_command(&abs_entry);
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
     }
@@ -238,6 +359,47 @@ Write-Output $msg
         assert_eq!(tree.kind, NodeKind::Box);
         assert_eq!(tree.children[0].text.as_deref(), Some("Polyglot NDJSON OK"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_process_session_streams_multiple_ndjson_messages_and_reaps() {
+        let dir = std::env::temp_dir().join("lightitup-persistent-proc-test");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let script_path = dir.join("worker.ps1");
+
+        let ps_code = r##"
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line -match '"type":"event"') {
+    Write-Output '{"type":"action.call","action":"pong","args":{"ok":true}}'
+    Write-Output '{"type":"render","tree":{"kind":"Box","style":{"width":100,"height":40},"children":[{"kind":"Text","text":"Updated"}]}}'
+    break
+  }
+}
+"##;
+        fs::write(&script_path, ps_code).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let session = PersistentProcessSession::spawn(
+            "stream-proc",
+            &script_path,
+            Some(&dir),
+            &json!({}),
+            Rect { x: 0, y: 0, width: 100, height: 40 },
+            move |msg| {
+                let _ = tx.send(msg);
+            },
+        )
+        .expect("spawn persistent worker");
+
+        session.send_event("click", Some("btn"), &json!({})).unwrap();
+        let m1 = rx.recv_timeout(Duration::from_secs(5)).expect("first msg");
+        let m2 = rx.recv_timeout(Duration::from_secs(5)).expect("second msg");
+        assert!(matches!(m1, ProcessWidgetMsg::ActionCall { action, .. } if action == "pong"));
+        assert!(matches!(m2, ProcessWidgetMsg::Render { .. }));
+
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 }

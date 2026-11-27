@@ -208,6 +208,17 @@ pub struct WidgetInspectParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct WallpaperPalette {
+    pub dominant_hex: String,
+    pub accent_hex: String,
+    pub average_luminance: f32,
+    pub is_dark: bool,
+    pub recommended_text_hex: String,
+    pub contrast_ratio: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct SensorMockParams {
     pub topic: String,
     #[serde(default)]

@@ -230,7 +230,18 @@ impl PolicyEngine {
         }
 
         match &spec.kind {
-            ActionKind::Builtin { .. } | ActionKind::Emit { .. } | ActionKind::Process => Ok(()),
+            ActionKind::Builtin { op } => {
+                if matches!(op.as_str(), "os.launch" | "os.empty_recycle_bin" | "os.lock") {
+                    self.require_approval(
+                        widget_id,
+                        &format!("builtin:{op}"),
+                        &format!("Invoke elevated OS action `{op}`"),
+                        interactive,
+                    )?;
+                }
+                Ok(())
+            }
+            ActionKind::Emit { .. } | ActionKind::Process => Ok(()),
             ActionKind::Fs { path, .. } => {
                 if is_inside_dir(path, widget_dir) && self.mode == SecurityPolicyMode::Balanced {
                     return Ok(());

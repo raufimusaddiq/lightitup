@@ -32,6 +32,8 @@ pub struct PersistedWidget {
     pub layer: WindowLayer,
     pub click_through: ClickThroughMode,
     pub backdrop: BackdropMode,
+    #[serde(default)]
+    pub persisted_state: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

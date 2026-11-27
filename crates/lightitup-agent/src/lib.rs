@@ -7,7 +7,10 @@ pub mod preview;
 
 pub use codemode::{CodemodeConfig, CodemodeOutput, build_desktop_context, execute_codemode};
 pub use mcp::{McpServerConfig, handle_mcp_message, serve_mcp_http, serve_mcp_stdio};
-pub use preview::{DraftPreviewRequest, DraftPreviewResult, render_draft_preview};
+pub use preview::{
+    DraftPreviewRequest, DraftPreviewResult, DraftVariant, StateMatrixItem, StateMatrixRequest,
+    StateMatrixResult, render_draft_preview, render_state_matrix,
+};
 
 pub fn widget_sdk_dts() -> &'static str {
     include_str!("sdk_widget.d.ts")

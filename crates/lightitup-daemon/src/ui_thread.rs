@@ -2,18 +2,20 @@
 //! `Windows.UI.Composition` surfaces, `DesktopLayerController` (`Win+D` helper), and System Tray.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use lightitup_protocol::{BackdropMode, ClickThroughMode, Rect, WindowLayer};
 use lightitup_render::{
     CompositionEngine, ComputedLayout, D2dHeadlessRenderer, WidgetCompositionSurface,
-    is_device_lost_error,
+    WidgetFontRegistration, is_device_lost_error,
 };
 use lightitup_win::{
-    DesktopLayerController, HitRect, TrayIcon, WM_APP_FOREGROUND_CHANGED, WM_APP_TRAY,
-    WidgetWindow, WindowEvent, init_dpi_awareness,
+    DesktopLayerController, HitRect, HotkeyManager, TrayIcon, WM_APP_FOREGROUND_CHANGED,
+    WM_APP_TRAY, WidgetWindow, WindowEvent, init_dpi_awareness,
 };
+use serde_json::{Value, json};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -21,8 +23,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, TranslateMessage, WM_DISPLAYCHANGE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    SetWindowLongPtrW, TranslateMessage, WM_DISPLAYCHANGE, WM_HOTKEY, WM_USER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -33,6 +35,7 @@ const WM_APP_WAKE: u32 = WM_USER + 40;
 pub enum UiCommand {
     UpsertSurface {
         id: String,
+        dir: PathBuf,
         rect: Rect,
         layer: WindowLayer,
         click_through: ClickThroughMode,
@@ -66,6 +69,18 @@ pub enum UiCommand {
     SetVisible {
         id: String,
         visible: bool,
+    },
+    RegisterHotkey {
+        chord: String,
+        command: String,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    UnregisterHotkey {
+        chord: String,
+        reply: oneshot::Sender<bool>,
+    },
+    ListHotkeys {
+        reply: oneshot::Sender<Vec<Value>>,
     },
     RenderPng {
         layout: ComputedLayout,
@@ -150,6 +165,7 @@ struct LiveUiWidget {
     layer: WindowLayer,
     backdrop: BackdropMode,
     last_layout: Option<ComputedLayout>,
+    _fonts: WidgetFontRegistration,
 }
 
 struct UiHostState {
@@ -161,6 +177,7 @@ struct UiHostState {
     composition: Option<CompositionEngine>,
     desktop_layer: DesktopLayerController,
     tray: Option<TrayIcon>,
+    hotkeys: HotkeyManager,
     widgets: HashMap<String, LiveUiWidget>,
     edit_mode: bool,
     taskbar_created_msg: u32,
@@ -186,6 +203,7 @@ impl UiHostState {
             match cmd {
                 UiCommand::UpsertSurface {
                     id,
+                    dir,
                     rect,
                     layer,
                     click_through,
@@ -197,6 +215,7 @@ impl UiHostState {
                 } => {
                     let res = self.handle_upsert(
                         id,
+                        dir,
                         rect,
                         layer,
                         click_through,
@@ -246,6 +265,29 @@ impl UiHostState {
                             self.desktop_layer.apply_window_layer(w.window.hwnd(), w.layer);
                         }
                     }
+                }
+                UiCommand::RegisterHotkey {
+                    chord,
+                    command,
+                    reply,
+                } => {
+                    let res = self.hotkeys.register(&chord, &command).map(|e| {
+                        json!({ "id": e.id, "chord": e.chord, "command": e.command })
+                    });
+                    let _ = reply.send(res);
+                }
+                UiCommand::UnregisterHotkey { chord, reply } => {
+                    let removed = self.hotkeys.unregister_by_chord(&chord);
+                    let _ = reply.send(removed);
+                }
+                UiCommand::ListHotkeys { reply } => {
+                    let list = self
+                        .hotkeys
+                        .list()
+                        .into_iter()
+                        .map(|e| json!({ "id": e.id, "chord": e.chord, "command": e.command }))
+                        .collect();
+                    let _ = reply.send(list);
                 }
                 UiCommand::RenderPng { layout, reply } => {
                     let res = self
@@ -327,6 +369,7 @@ impl UiHostState {
     fn handle_upsert(
         &mut self,
         id: String,
+        dir: PathBuf,
         rect: Rect,
         layer: WindowLayer,
         click_through: ClickThroughMode,
@@ -336,10 +379,12 @@ impl UiHostState {
         layout: ComputedLayout,
     ) -> Result<Rect, String> {
         let hit_rects = layout_to_hit_rects(&layout);
+        let fonts = WidgetFontRegistration::load_from_widget_dir(&dir);
 
         if let Some(existing) = self.widgets.get_mut(&id) {
             existing.layer = layer;
             existing.backdrop = backdrop;
+            existing._fonts = fonts;
             existing.last_layout = Some(layout.clone());
             existing.window.set_click_through(click_through);
             existing.window.set_backdrop(backdrop);
@@ -407,6 +452,7 @@ impl UiHostState {
                 layer,
                 backdrop,
                 last_layout: Some(layout),
+                _fonts: fonts,
             },
         );
         self.sync_all_sibling_rects();
@@ -607,6 +653,7 @@ fn run_ui_loop(
         composition,
         desktop_layer,
         tray,
+        hotkeys: HotkeyManager::new(wake_hwnd),
         widgets: HashMap::new(),
         edit_mode: false,
         taskbar_created_msg,
@@ -688,6 +735,18 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == WM_DISPLAYCHANGE {
         let _ = state.win_event_tx.send(WindowEvent::DisplayChanged);
         state.drain_window_events();
+        return LRESULT(0);
+    }
+
+    if msg == WM_HOTKEY {
+        let hk_id = wparam.0 as i32;
+        if let Some(hk) = state.hotkeys.lookup(hk_id).cloned() {
+            let _ = state.win_event_tx.send(WindowEvent::Hotkey {
+                chord: hk.chord,
+                command: hk.command,
+            });
+            state.drain_window_events();
+        }
         return LRESULT(0);
     }
 

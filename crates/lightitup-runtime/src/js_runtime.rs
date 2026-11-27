@@ -6,11 +6,26 @@ use std::time::{Duration, Instant};
 use lightitup_protocol::WidgetNode;
 use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Runtime};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{RuntimeError, transpile_tsx};
 
 const PRELUDE_JS: &str = include_str!("prelude.js");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JsWidgetState {
+    pub ephemeral: Value,
+    pub persisted: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedAction {
+    pub action: String,
+    #[serde(default)]
+    pub args: Value,
+}
 
 #[derive(Debug, Clone)]
 pub struct JsRenderConfig {
@@ -35,6 +50,8 @@ pub struct JsRenderOutput {
     pub console_logs: Vec<String>,
     pub js_memory_bytes: usize,
     pub eval_ms: f64,
+    pub state: JsWidgetState,
+    pub queued_actions: Vec<QueuedAction>,
 }
 
 struct RuntimeGuard<'a>(&'a Runtime);
@@ -67,6 +84,63 @@ pub fn render_pretranspiled_js_widget(
     widget_config: &Value,
     cfg: &JsRenderConfig,
 ) -> Result<JsRenderOutput, RuntimeError> {
+    eval_js_inner(
+        transpiled,
+        sources,
+        theme,
+        widget_config,
+        &JsWidgetState::default(),
+        None,
+        cfg,
+    )
+}
+
+/// Renders a pre-transpiled widget hydrating `useState` / `usePersistedState` from `state`.
+pub fn render_pretranspiled_js_widget_stateful(
+    transpiled: &str,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    state: &JsWidgetState,
+    cfg: &JsRenderConfig,
+) -> Result<JsRenderOutput, RuntimeError> {
+    eval_js_inner(transpiled, sources, theme, widget_config, state, None, cfg)
+}
+
+/// Invokes a widget UI closure (`onClick`, `onWheel`, `onDrag`, `onChange`, `onHover`) inside
+/// a confined QuickJS-NG pass, capturing updated hook state and any queued `useAction()` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_js_event(
+    transpiled: &str,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    state: &JsWidgetState,
+    cb_id: &str,
+    payload: &Value,
+    cfg: &JsRenderConfig,
+) -> Result<JsRenderOutput, RuntimeError> {
+    eval_js_inner(
+        transpiled,
+        sources,
+        theme,
+        widget_config,
+        state,
+        Some((cb_id, payload)),
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_js_inner(
+    transpiled: &str,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    state: &JsWidgetState,
+    dispatch: Option<(&str, &Value)>,
+    cfg: &JsRenderConfig,
+) -> Result<JsRenderOutput, RuntimeError> {
     let rt = Runtime::new().map_err(|e| RuntimeError::Js(e.to_string()))?;
     rt.set_memory_limit(cfg.memory_limit_bytes);
     rt.set_max_stack_size(512 * 1024);
@@ -88,7 +162,7 @@ pub fn render_pretranspiled_js_widget(
 
     let ctx = Context::full(&rt).map_err(|e| RuntimeError::Js(e.to_string()))?;
 
-    let (tree_json, logs_json) = ctx.with(|ctx| -> Result<(String, String), RuntimeError> {
+    let envelope_json = ctx.with(|ctx| -> Result<String, RuntimeError> {
         let mut prelude_opts = EvalOptions::default();
         prelude_opts.filename = Some("@lightitup/ui".to_string());
         ctx.eval_with_options::<(), _>(PRELUDE_JS, prelude_opts)
@@ -104,35 +178,55 @@ pub fn render_pretranspiled_js_widget(
         let sources_json = serde_json::to_string(sources)?;
         let theme_json = serde_json::to_string(theme)?;
         let config_json = serde_json::to_string(widget_config)?;
+        let empty = json!({});
+        let state_json = serde_json::to_string(&json!({
+            "ephemeral": if state.ephemeral.is_object() { &state.ephemeral } else { &empty },
+            "persisted": if state.persisted.is_object() { &state.persisted } else { &empty },
+        }))?;
 
-        let invoke = format!(
-            "globalThis.__lightitup_render({sources_json}, {theme_json}, {config_json})"
-        );
-        let tree_str: String = ctx
+        let invoke = if let Some((cb_id, payload)) = dispatch {
+            let cb_json = serde_json::to_string(cb_id)?;
+            let payload_json = serde_json::to_string(payload)?;
+            format!(
+                "globalThis.__lightitup_dispatch({sources_json}, {theme_json}, {config_json}, {state_json}, {cb_json}, {payload_json})"
+            )
+        } else {
+            format!(
+                "globalThis.__lightitup_render_stateful({sources_json}, {theme_json}, {config_json}, {state_json})"
+            )
+        };
+
+        let out_str: String = ctx
             .eval(invoke)
             .catch(&ctx)
             .map_err(|e| format_caught(e, timed_out.load(Ordering::Relaxed)))?;
-
-        let logs_str: String = ctx
-            .eval("JSON.stringify(globalThis.__lightitup_logs || [])")
-            .catch(&ctx)
-            .map_err(|e| format_caught(e, timed_out.load(Ordering::Relaxed)))?;
-
-        Ok((tree_str, logs_str))
+        Ok(out_str)
     })?;
 
     rt.run_gc();
     let mem = rt.memory_usage().memory_used_size.max(0) as usize;
     let eval_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let tree: WidgetNode = serde_json::from_str(&tree_json)?;
-    let console_logs: Vec<String> = serde_json::from_str(&logs_json)?;
+    #[derive(Deserialize)]
+    struct RawEnvelope {
+        tree: WidgetNode,
+        #[serde(default)]
+        state: JsWidgetState,
+        #[serde(default)]
+        actions: Vec<QueuedAction>,
+        #[serde(default)]
+        logs: Vec<String>,
+    }
+
+    let parsed: RawEnvelope = serde_json::from_str(&envelope_json)?;
 
     Ok(JsRenderOutput {
-        tree,
-        console_logs,
+        tree: parsed.tree,
+        console_logs: parsed.logs,
         js_memory_bytes: mem,
         eval_ms,
+        state: parsed.state,
+        queued_actions: parsed.actions,
     })
 }
 
@@ -235,5 +329,79 @@ export default function SoakWidget() {
                 out.js_memory_bytes
             );
         }
+    }
+
+    #[test]
+    fn stateful_js_closures_persist_hooks_and_queue_actions() {
+        let tsx = r#"
+export default function CounterWidget() {
+  const [count, setCount] = useState(0);
+  const [saved, setSaved] = usePersistedState("saved", 10);
+  const bump = useAction("bump");
+  return (
+    <div style={{ width: 200, height: 60 }}>
+      <span
+        key="btn"
+        onClick={() => {
+          setCount((c) => c + 1);
+          setSaved((s) => s + 5);
+          bump({ step: 1 });
+        }}
+      >
+        {`${count}:${saved}`}
+      </span>
+    </div>
+  );
+}
+"#;
+        let compiled = transpile_tsx(tsx, "counter.tsx").unwrap();
+        let cfg = JsRenderConfig::default();
+        let sources = BTreeMap::new();
+
+        let r0 = render_pretranspiled_js_widget_stateful(
+            &compiled,
+            &sources,
+            &json!({}),
+            &json!({}),
+            &JsWidgetState::default(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(r0.tree.children[0].text.as_deref(), Some("0:10"));
+        let handler = r0.tree.children[0]
+            .handlers
+            .on_click
+            .as_deref()
+            .unwrap()
+            .strip_prefix("cb:")
+            .unwrap();
+
+        let r1 = dispatch_js_event(
+            &compiled,
+            &sources,
+            &json!({}),
+            &json!({}),
+            &r0.state,
+            handler,
+            &json!({}),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(r1.tree.children[0].text.as_deref(), Some("1:15"));
+        assert_eq!(r1.queued_actions.len(), 1);
+        assert_eq!(r1.queued_actions[0].action, "bump");
+
+        let r2 = dispatch_js_event(
+            &compiled,
+            &sources,
+            &json!({}),
+            &json!({}),
+            &r1.state,
+            handler,
+            &json!({}),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(r2.tree.children[0].text.as_deref(), Some("2:20"));
     }
 }

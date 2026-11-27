@@ -7,6 +7,9 @@ globalThis.__lightitup_config = globalThis.__lightitup_config || {};
 globalThis.__lightitup_logs = globalThis.__lightitup_logs || [];
 globalThis.__lightitup_state_store = globalThis.__lightitup_state_store || {};
 globalThis.__lightitup_persisted_store = globalThis.__lightitup_persisted_store || {};
+globalThis.__lightitup_callbacks = {};
+globalThis.__lightitup_action_queue = [];
+globalThis.__lightitup_cb_seq = 0;
 globalThis.__lightitup_hook_idx = 0;
 
 function __pushLog(line) {
@@ -70,7 +73,11 @@ globalThis.useEffect = function useEffect(_fn, _deps) {
 };
 
 globalThis.useAction = function useAction(id) {
-  return { id };
+  const trigger = function trigger(args) {
+    globalThis.__lightitup_action_queue.push({ action: id, args: args || {} });
+  };
+  trigger.id = id;
+  return trigger;
 };
 
 globalThis.__Frag = Symbol.for("lightitup.fragment");
@@ -210,27 +217,27 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
   if (p.max != null) node.max = Number(p.max);
   if (p.placeholder != null) node.placeholder = String(p.placeholder);
 
-  if (typeof p.onClick === "function" || typeof p.onClick === "string") {
-    node.handlers.onClick = typeof p.onClick === "string" ? p.onClick : "cb:click";
-  }
-  if (typeof p.onMiddleClick === "function" || typeof p.onMiddleClick === "string") {
-    node.handlers.onMiddleClick = typeof p.onMiddleClick === "string" ? p.onMiddleClick : "cb:middleClick";
-  }
-  if (typeof p.onDoubleClick === "function" || typeof p.onDoubleClick === "string") {
-    node.handlers.onDoubleClick = typeof p.onDoubleClick === "string" ? p.onDoubleClick : "cb:doubleClick";
-  }
-  if (typeof p.onHover === "function" || typeof p.onHover === "string") {
-    node.handlers.onHover = typeof p.onHover === "string" ? p.onHover : "cb:hover";
-  }
-  if (typeof p.onWheel === "function" || typeof p.onWheel === "string") {
-    node.handlers.onWheel = typeof p.onWheel === "string" ? p.onWheel : "cb:wheel";
-  }
-  if (typeof p.onDrag === "function" || typeof p.onDrag === "string") {
-    node.handlers.onDrag = typeof p.onDrag === "string" ? p.onDrag : "cb:drag";
-  }
-  if (typeof p.onChange === "function" || typeof p.onChange === "string") {
-    node.handlers.onChange = typeof p.onChange === "string" ? p.onChange : "cb:change";
-  }
+  const bindHandler = (propName, handlerName) => {
+    const val = p[propName];
+    if (typeof val === "string") {
+      node.handlers[handlerName] = val;
+    } else if (typeof val === "function") {
+      const seq = ++globalThis.__lightitup_cb_seq;
+      if (!node.key) {
+        node.key = "__node_" + seq;
+      }
+      const cbId = node.key + ":" + handlerName;
+      globalThis.__lightitup_callbacks[cbId] = val;
+      node.handlers[handlerName] = "cb:" + cbId;
+    }
+  };
+  bindHandler("onClick", "onClick");
+  bindHandler("onMiddleClick", "onMiddleClick");
+  bindHandler("onDoubleClick", "onDoubleClick");
+  bindHandler("onHover", "onHover");
+  bindHandler("onWheel", "onWheel");
+  bindHandler("onDrag", "onDrag");
+  bindHandler("onChange", "onChange");
 
   if (kind === "Canvas" && typeof p.draw === "function") {
     const rec = __createCanvasRecorder();
@@ -251,16 +258,60 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
   return node;
 };
 
-globalThis.__lightitup_render = function __lightitup_render(sources, theme, config) {
+function __runWidgetPass(sources, theme, config, state) {
   globalThis.__lightitup_sources = sources || {};
   globalThis.__lightitup_theme = theme || {};
   globalThis.__lightitup_config = config || {};
+  if (state && typeof state === "object") {
+    globalThis.__lightitup_state_store = state.ephemeral ? { ...state.ephemeral } : {};
+    globalThis.__lightitup_persisted_store = state.persisted ? { ...state.persisted } : {};
+  }
+  globalThis.__lightitup_callbacks = {};
+  globalThis.__lightitup_cb_seq = 0;
   globalThis.__lightitup_hook_idx = 0;
 
   const fn = globalThis.__widget_default;
   if (typeof fn !== "function") {
     throw new Error("Widget module must `export default function Widget() { ... }`");
   }
-  const tree = fn({});
+  return fn({});
+}
+
+globalThis.__lightitup_render_stateful = function __lightitup_render_stateful(sources, theme, config, state) {
+  globalThis.__lightitup_action_queue = [];
+  const tree = __runWidgetPass(sources, theme, config, state);
+  return JSON.stringify({
+    tree,
+    state: {
+      ephemeral: globalThis.__lightitup_state_store,
+      persisted: globalThis.__lightitup_persisted_store,
+    },
+    actions: globalThis.__lightitup_action_queue,
+    logs: globalThis.__lightitup_logs,
+  });
+};
+
+globalThis.__lightitup_dispatch = function __lightitup_dispatch(sources, theme, config, state, cbId, payload) {
+  globalThis.__lightitup_action_queue = [];
+  __runWidgetPass(sources, theme, config, state);
+  const cb = globalThis.__lightitup_callbacks[cbId];
+  if (typeof cb === "function") {
+    cb(payload || {});
+  }
+  const tree = __runWidgetPass(sources, theme, config, null);
+  return JSON.stringify({
+    tree,
+    state: {
+      ephemeral: globalThis.__lightitup_state_store,
+      persisted: globalThis.__lightitup_persisted_store,
+    },
+    actions: globalThis.__lightitup_action_queue,
+    logs: globalThis.__lightitup_logs,
+  });
+};
+
+globalThis.__lightitup_render = function __lightitup_render(sources, theme, config) {
+  globalThis.__lightitup_action_queue = [];
+  const tree = __runWidgetPass(sources, theme, config, null);
   return JSON.stringify(tree);
 };

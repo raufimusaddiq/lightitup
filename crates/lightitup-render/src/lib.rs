@@ -11,7 +11,10 @@ pub mod svg_path;
 
 pub use color::{GradientStop, PaintFill, Rgba, ShadowSpec, parse_box_shadow, parse_color, parse_paint};
 pub use composition::{CompositionEngine, WidgetCompositionSurface};
-pub use d2d_headless::{D2dHeadlessRenderer, DWriteTextMeasurer, is_device_lost_error};
+pub use d2d_headless::{
+    D2dHeadlessRenderer, DWriteTextMeasurer, WidgetFontRegistration, is_device_lost_error,
+    resolve_asset_uri,
+};
 pub use layout::{
     ComputedLayout, InteractionState, NodeHitRegion, TextMeasurer, compute_layout,
     compute_layout_with_interaction,

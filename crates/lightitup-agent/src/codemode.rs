@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
+use lightitup_render::D2dHeadlessRenderer;
 use lightitup_runtime::detect_webview2_runtime;
 use lightitup_sources::{
     BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source, read_shm_source,
@@ -17,7 +18,7 @@ use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::preview::{DraftPreviewRequest, render_draft_preview};
+use crate::preview::{DraftPreviewRequest, StateMatrixRequest, render_draft_preview, render_state_matrix};
 
 #[derive(Debug, Clone)]
 pub struct CodemodeConfig {
@@ -55,8 +56,9 @@ globalThis.console = {
 const __SCHEMA = {
   desktop: ["context"],
   sources: ["list", "read", "test", "push"],
-  widgets: ["list", "upsert", "move", "reload", "rollback", "remove", "inspect", "previewDraft", "action"],
+  widgets: ["list", "upsert", "stage", "promote", "move", "reload", "rollback", "remove", "inspect", "previewDraft", "previewStates", "action"],
   groups: ["list", "show", "hide", "toggle", "reload"],
+  hotkeys: ["list", "register", "unregister"],
   policy: ["get", "set", "approve"],
   theme: ["get", "set"],
   daemon: ["status", "editMode"],
@@ -240,12 +242,18 @@ pub fn build_desktop_context(pipe_name: &str) -> Value {
     let monitors = list_monitors().unwrap_or_default();
     let host = discover_desktop_icons_host();
     let wallpaper_path = get_desktop_wallpaper_path();
+    let wallpaper_palette = wallpaper_path.as_deref().and_then(|wp| {
+        let mon = monitors.first()?;
+        let renderer = D2dHeadlessRenderer::new().ok()?;
+        renderer.extract_wallpaper_palette(wp, &mon.work_area, &mon.bounds)
+    });
     let active_widgets = PipeClient::new(pipe_name)
         .call_blocking("widget.list", json!({}))
         .unwrap_or_else(|_| json!([]));
     json!({
         "desktopHost": host,
         "wallpaperPath": wallpaper_path,
+        "wallpaperPalette": wallpaper_palette,
         "webview2": detect_webview2_runtime(),
         "monitors": monitors,
         "activeWidgets": active_widgets,
@@ -352,11 +360,32 @@ fn dispatch_host_call(
             let (report, _) = render_draft_preview(&req)?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
+        ("widgets", "previewStates") => {
+            let req: StateMatrixRequest =
+                serde_json::from_value(args).map_err(|e| format!("invalid previewStates args: {e}"))?;
+            let (report, _) = render_state_matrix(&req)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
         ("widgets", "list") => PipeClient::new(pipe_name)
             .call_blocking("widget.list", json!({}))
             .map_err(|e| e.to_string()),
         ("widgets", "upsert") => PipeClient::new(pipe_name)
             .call_blocking("widget.upsert", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "stage") => PipeClient::new(pipe_name)
+            .call_blocking("widget.stage", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "promote") => PipeClient::new(pipe_name)
+            .call_blocking("widget.promote", args)
+            .map_err(|e| e.to_string()),
+        ("hotkeys", "list") => PipeClient::new(pipe_name)
+            .call_blocking("hotkey.list", json!({}))
+            .map_err(|e| e.to_string()),
+        ("hotkeys", "register") => PipeClient::new(pipe_name)
+            .call_blocking("hotkey.register", args)
+            .map_err(|e| e.to_string()),
+        ("hotkeys", "unregister") => PipeClient::new(pipe_name)
+            .call_blocking("hotkey.unregister", args)
             .map_err(|e| e.to_string()),
         ("widgets", "move") => PipeClient::new(pipe_name)
             .call_blocking("widget.move", args)

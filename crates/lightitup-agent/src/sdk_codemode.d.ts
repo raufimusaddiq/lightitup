@@ -1,6 +1,19 @@
-// LightItUp Confined Codemode SDK (Milestone 2 Preview Surface)
+// LightItUp Confined Codemode SDK (v0.1.0)
+
+export interface WallpaperPalette {
+  dominantHex: string;
+  accentHex: string;
+  averageLuminance: number;
+  isDark: boolean;
+  recommendedTextHex: string;
+  contrastRatio: number;
+}
 
 export interface DesktopContext {
+  desktopHost: Record<string, unknown>;
+  wallpaperPath?: string | null;
+  wallpaperPalette?: WallpaperPalette | null;
+  webview2: { available: boolean; runtimeVersion?: string | null; loaderDllFound: boolean };
   monitors: Array<{
     index: number;
     id: string;
@@ -10,22 +23,57 @@ export interface DesktopContext {
     workArea: { x: number; y: number; width: number; height: number };
     scaleFactor: number;
   }>;
-  suggestedRect?: { x: number; y: number; width: number; height: number };
+  activeWidgets: unknown[];
 }
 
 export interface EngineApi {
   desktop: {
-    context(opts?: { prefer?: string; width?: number; height?: number; wallpaperCrop?: boolean }): Promise<DesktopContext>;
+    context(): DesktopContext;
   };
   widgets: {
-    previewDraft(opts: Record<string, unknown>): Promise<unknown>;
-    upsert(opts: Record<string, unknown>): Promise<unknown>;
-    inspect(id: string, opts?: { screenshot?: boolean }): Promise<unknown>;
-    rollback(id: string): Promise<unknown>;
+    list(): unknown[];
+    previewDraft(opts: Record<string, unknown>): unknown;
+    previewStates(opts: Record<string, unknown>): unknown;
+    upsert(opts: { dir: string }): unknown;
+    move(opts: Record<string, unknown>): unknown;
+    stage(opts: { dir: string }): unknown;
+    promote(opts: { id: string }): unknown;
+    inspect(opts: { id: string; screenshotPath?: string }): unknown;
+    reload(opts: { id: string }): unknown;
+    rollback(opts: { id: string; revision?: number }): unknown;
+    remove(opts: { id: string }): unknown;
+    action(opts: { id: string; action: string; args?: Record<string, unknown> }): unknown;
   };
   sources: {
-    test(spec: Record<string, unknown>): Promise<unknown>;
-    mock(topic: string, data: unknown): Promise<void>;
+    list(): unknown[];
+    read(topic: string): unknown;
+    test(spec: Record<string, unknown>): unknown;
+    push(opts: { topic: string; data: unknown; ttlMs?: number }): unknown;
+  };
+  groups: {
+    list(): Record<string, string[]>;
+    show(opts: { group: string }): unknown;
+    hide(opts: { group: string }): unknown;
+    toggle(opts: { group: string }): unknown;
+    reload(opts: { group: string }): unknown;
+  };
+  policy: {
+    get(): { mode: "balanced" | "strict" | "dev"; grants: Record<string, string[]> };
+    set(opts: { mode: "balanced" | "strict" | "dev" }): unknown;
+    approve(opts: { id: string; capability: string }): unknown;
+  };
+  hotkeys: {
+    list(): unknown[];
+    register(opts: { chord: string; command: string }): unknown;
+    unregister(opts: { chord: string }): unknown;
+  };
+  theme: {
+    get(): Record<string, unknown>;
+    set(tokens: Record<string, unknown>): Record<string, unknown>;
+  };
+  daemon: {
+    status(): Record<string, unknown>;
+    editMode(opts?: { enabled?: boolean }): Record<string, unknown>;
   };
 }
 

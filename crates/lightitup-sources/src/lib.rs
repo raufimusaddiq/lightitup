@@ -102,3 +102,19 @@ pub fn source_topic_name(spec: &SourceSpec) -> &str {
         | SourceSpec::Push { id, .. } => id.as_str(),
     }
 }
+
+/// Loads a shared standalone datasource manifest from `<sources_dir>/<id>/source.toml` or `<sources_dir>/<id>.toml`.
+pub fn load_shared_source_spec(sources_dir: &Path, id: &str) -> Option<SourceSpec> {
+    let candidates = [
+        sources_dir.join(id).join("source.toml"),
+        sources_dir.join(format!("{id}.toml")),
+    ];
+    for p in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(spec) = toml::from_str::<SourceSpec>(&raw)
+        {
+            return Some(spec);
+        }
+    }
+    None
+}

@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use lightitup_protocol::{LayoutTreeReport, NodeKind, Rect, RuntimeKind, ScalarOrPx, StyleProps, WidgetManifest, WidgetNode};
-use lightitup_render::{D2dHeadlessRenderer, compute_layout};
+use lightitup_render::{
+    D2dHeadlessRenderer, InteractionState, compute_layout_with_interaction, resolve_asset_uri,
+};
 use lightitup_runtime::{
     JsRenderConfig, build_webview_bridge_html, detect_webview2_runtime,
     render_declarative_widget, render_js_widget, render_process_widget,
@@ -15,6 +17,20 @@ use lightitup_sources::{
 use lightitup_win::{get_desktop_wallpaper_path, list_monitors, resolve_widget_rect, select_monitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftVariant {
+    pub name: String,
+    #[serde(default)]
+    pub mocks: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub hover_key: Option<String>,
+    #[serde(default)]
+    pub active_key: Option<String>,
+    #[serde(default)]
+    pub out_path: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +57,12 @@ pub struct DraftPreviewRequest {
     pub composite_wallpaper: bool,
     #[serde(default)]
     pub rect: Option<Rect>,
+    #[serde(default)]
+    pub hover_key: Option<String>,
+    #[serde(default)]
+    pub active_key: Option<String>,
+    #[serde(default)]
+    pub variants: Vec<DraftVariant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +79,57 @@ pub struct DraftPreviewResult {
     pub out_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_results: Vec<StateMatrixItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateMatrixRequest {
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub mocks: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub theme: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub include_png_base64: bool,
+    #[serde(default)]
+    pub composite_wallpaper: bool,
+    #[serde(default)]
+    pub hover_key: Option<String>,
+    #[serde(default)]
+    pub active_key: Option<String>,
+    #[serde(default)]
+    pub variants: Vec<DraftVariant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateMatrixItem {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub clipped_count: usize,
+    pub tree: LayoutTreeReport,
+    pub out_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateMatrixResult {
+    pub widget_id: String,
+    pub items: Vec<StateMatrixItem>,
 }
 
 /// Renders either an on-disk widget bundle or an inline TSX draft headlessly via Direct2D.
@@ -137,7 +210,7 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
 
     let data_map = bus.snapshot_data_map();
     let eval_start = Instant::now();
-    let (tree, js_eval_ms, js_memory_bytes, console_logs) = match runtime_kind {
+    let (mut tree, js_eval_ms, js_memory_bytes, console_logs) = match runtime_kind {
         RuntimeKind::Js => {
             let js_out = render_js_widget(
                 &source_code,
@@ -225,9 +298,16 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
         }
     };
 
+    if let Some(dir) = base_dir.as_deref() {
+        resolve_preview_assets(&mut tree, dir);
+    }
     let render_start = Instant::now();
     let renderer = D2dHeadlessRenderer::new().map_err(|e| e.to_string())?;
-    let layout = compute_layout(&tree, viewport_w, viewport_h, &renderer)
+    let interaction = InteractionState {
+        hovered_key: req.hover_key.clone(),
+        active_key: req.active_key.clone(),
+    };
+    let layout = compute_layout_with_interaction(&tree, viewport_w, viewport_h, &renderer, &interaction)
         .map_err(|e| e.to_string())?;
     let width = layout.width.ceil().max(1.0) as u32;
     let height = layout.height.ceil().max(1.0) as u32;
@@ -276,6 +356,39 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
         None
     };
 
+    let mut variant_results = Vec::new();
+    for var in &req.variants {
+        let mut merged_mocks = req.mocks.clone();
+        for (k, v) in &var.mocks {
+            merged_mocks.insert(k.clone(), v.clone());
+        }
+        let sub_req = DraftPreviewRequest {
+            dir: req.dir.clone(),
+            code: req.code.clone(),
+            width: req.width,
+            height: req.height,
+            mocks: merged_mocks,
+            theme: req.theme.clone(),
+            out_path: var.out_path.clone(),
+            include_png_base64: req.include_png_base64,
+            composite_wallpaper: req.composite_wallpaper,
+            rect: req.rect.clone(),
+            hover_key: var.hover_key.clone(),
+            active_key: var.active_key.clone(),
+            variants: Vec::new(),
+        };
+        let (sub_res, _) = render_draft_preview(&sub_req)?;
+        variant_results.push(StateMatrixItem {
+            name: var.name.clone(),
+            width: sub_res.width,
+            height: sub_res.height,
+            clipped_count: sub_res.tree.clipped_nodes.len(),
+            tree: sub_res.tree,
+            out_path: sub_res.out_path,
+            png_base64: sub_res.png_base64,
+        });
+    }
+
     Ok((
         DraftPreviewResult {
             widget_id,
@@ -288,7 +401,140 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
             console_logs,
             out_path: saved_path,
             png_base64,
+            variant_results,
         },
         png_bytes,
     ))
+}
+
+/// Renders a multi-state / multi-mock comparison matrix (`default`, `hover`, `active`, plus custom variants).
+pub fn render_state_matrix(
+    req: &StateMatrixRequest,
+) -> Result<(StateMatrixResult, Vec<(String, Vec<u8>)>), String> {
+    let base_req = DraftPreviewRequest {
+        dir: req.dir.clone(),
+        code: req.code.clone(),
+        width: req.width,
+        height: req.height,
+        mocks: req.mocks.clone(),
+        theme: req.theme.clone(),
+        out_path: req
+            .out_dir
+            .as_ref()
+            .map(|d| Path::new(d).join("default.png").to_string_lossy().into_owned()),
+        include_png_base64: req.include_png_base64,
+        composite_wallpaper: req.composite_wallpaper,
+        rect: None,
+        hover_key: None,
+        active_key: None,
+        variants: Vec::new(),
+    };
+    let (default_res, default_png) = render_draft_preview(&base_req)?;
+    let auto_key = default_res
+        .tree
+        .nodes
+        .iter()
+        .find_map(|n| n.key.clone());
+    let hover_target = req.hover_key.clone().or_else(|| auto_key.clone());
+    let active_target = req.active_key.clone().or(auto_key);
+
+    let mut items = vec![StateMatrixItem {
+        name: "default".into(),
+        width: default_res.width,
+        height: default_res.height,
+        clipped_count: default_res.tree.clipped_nodes.len(),
+        tree: default_res.tree,
+        out_path: default_res.out_path,
+        png_base64: default_res.png_base64,
+    }];
+    let mut pngs = vec![("default".to_string(), default_png)];
+
+    let mut specs = vec![
+        DraftVariant {
+            name: "hover".into(),
+            mocks: BTreeMap::new(),
+            hover_key: hover_target,
+            active_key: None,
+            out_path: req
+                .out_dir
+                .as_ref()
+                .map(|d| Path::new(d).join("hover.png").to_string_lossy().into_owned()),
+        },
+        DraftVariant {
+            name: "active".into(),
+            mocks: BTreeMap::new(),
+            hover_key: None,
+            active_key: active_target,
+            out_path: req
+                .out_dir
+                .as_ref()
+                .map(|d| Path::new(d).join("active.png").to_string_lossy().into_owned()),
+        },
+    ];
+    for mut var in req.variants.clone() {
+        if var.out_path.is_none()
+            && let Some(d) = &req.out_dir
+        {
+            var.out_path = Some(
+                Path::new(d)
+                    .join(format!("{}.png", var.name))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        specs.push(var);
+    }
+
+    for var in specs {
+        let mut merged_mocks = req.mocks.clone();
+        for (k, v) in var.mocks {
+            merged_mocks.insert(k, v);
+        }
+        let v_req = DraftPreviewRequest {
+            dir: req.dir.clone(),
+            code: req.code.clone(),
+            width: req.width,
+            height: req.height,
+            mocks: merged_mocks,
+            theme: req.theme.clone(),
+            out_path: var.out_path,
+            include_png_base64: req.include_png_base64,
+            composite_wallpaper: req.composite_wallpaper,
+            rect: None,
+            hover_key: var.hover_key,
+            active_key: var.active_key,
+            variants: Vec::new(),
+        };
+        let (v_res, v_png) = render_draft_preview(&v_req)?;
+        items.push(StateMatrixItem {
+            name: var.name.clone(),
+            width: v_res.width,
+            height: v_res.height,
+            clipped_count: v_res.tree.clipped_nodes.len(),
+            tree: v_res.tree,
+            out_path: v_res.out_path,
+            png_base64: v_res.png_base64,
+        });
+        pngs.push((var.name, v_png));
+    }
+
+    Ok((
+        StateMatrixResult {
+            widget_id: default_res.widget_id,
+            items,
+        },
+        pngs,
+    ))
+}
+
+fn resolve_preview_assets(node: &mut WidgetNode, dir: &Path) {
+    if let Some(src) = node.image.as_deref()
+        && src.starts_with("asset://")
+        && let Ok(resolved) = resolve_asset_uri(src, Some(dir))
+    {
+        node.image = Some(resolved);
+    }
+    for c in &mut node.children {
+        resolve_preview_assets(c, dir);
+    }
 }

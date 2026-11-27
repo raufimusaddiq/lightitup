@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lightitup_agent::{
-    CodemodeConfig, McpServerConfig, execute_codemode, serve_mcp_http, serve_mcp_stdio,
+    CodemodeConfig, McpServerConfig, build_desktop_context, execute_codemode, serve_mcp_http,
+    serve_mcp_stdio,
 };
 use lightitup_daemon::{
     DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, SecurityPolicyMode, default_data_dir,
@@ -127,6 +128,43 @@ enum Commands {
     Policy {
         #[command(subcommand)]
         cmd: PolicyCmd,
+    },
+    /// Query Windows desktop monitors, wallpaper path, and WCAG wallpaper palette
+    Desktop {
+        #[command(subcommand)]
+        cmd: DesktopCmd,
+    },
+    /// Manage global Windows desktop hotkeys registered on the daemon
+    Hotkey {
+        #[command(subcommand)]
+        cmd: HotkeyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DesktopCmd {
+    Context {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HotkeyCmd {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Register {
+        chord: String,
+        command: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Unregister {
+        chord: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -324,6 +362,12 @@ enum DaemonCmd {
         no_restore: bool,
         #[arg(long, value_enum)]
         policy: Option<PolicyModeArg>,
+        /// Optional loopback HTTP webhook bind address (e.g. 127.0.0.1:7788)
+        #[arg(long)]
+        webhook: Option<SocketAddr>,
+        /// Bearer token required for POST /push/<topic> when --webhook is set
+        #[arg(long)]
+        webhook_token: Option<String>,
     },
     /// Launch the desktop daemon in the background and wait until its Named Pipe is ready
     Start {
@@ -333,6 +377,12 @@ enum DaemonCmd {
         no_tray: bool,
         #[arg(long, value_enum)]
         policy: Option<PolicyModeArg>,
+        /// Optional loopback HTTP webhook bind address (e.g. 127.0.0.1:7788)
+        #[arg(long)]
+        webhook: Option<SocketAddr>,
+        /// Bearer token required for POST /push/<topic> when --webhook is set
+        #[arg(long)]
+        webhook_token: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -381,6 +431,18 @@ enum WidgetCmd {
     /// Load or hot-update a widget bundle onto the live desktop daemon
     Upsert {
         dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stage a widget bundle onto the daemon in hidden state for pre-promotion inspection
+    Stage {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Promote a previously staged widget onto the live Windows desktop
+    Promote {
+        id: String,
         #[arg(long)]
         json: bool,
     },
@@ -834,7 +896,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 no_tray,
                 no_restore,
                 policy,
+                webhook,
+                webhook_token,
             } => {
+                if webhook.is_some() && webhook_token.is_none() {
+                    return Err("--webhook-token is required when --webhook is enabled".into());
+                }
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(
                         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -849,6 +916,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     enforce_single_instance: true,
                     policy_mode: policy.map(Into::into),
                     interactive_prompts: true,
+                    webhook_addr: webhook,
+                    webhook_token,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -859,8 +928,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 data_dir,
                 no_tray,
                 policy,
+                webhook,
+                webhook_token,
                 json,
             } => {
+                if webhook.is_some() && webhook_token.is_none() {
+                    return Err("--webhook-token is required when --webhook is enabled".into());
+                }
                 let client = PipeClient::new(&pipe);
                 if let Ok(status) = client.call_blocking("daemon.status", json!({})) {
                     print_value(&status, json)?;
@@ -882,6 +956,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         PolicyModeArg::Dev => "dev",
                     };
                     cmd.arg("--policy").arg(s);
+                }
+                if let Some(addr) = webhook {
+                    cmd.arg("--webhook").arg(addr.to_string());
+                }
+                if let Some(tok) = webhook_token {
+                    cmd.arg("--webhook-token").arg(tok);
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1160,6 +1240,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 print_value(&res, json)?;
             }
+            WidgetCmd::Stage { dir, json } => {
+                let abs = fs::canonicalize(&dir).unwrap_or(dir);
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking(
+                    "widget.stage",
+                    json!({ "dir": abs.to_string_lossy() }),
+                )?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::Promote { id, json } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking("widget.promote", json!({ "id": id }))?;
+                print_value(&res, json)?;
+            }
             WidgetCmd::List { json } => {
                 let client = PipeClient::new(&pipe);
                 let res = client.call_blocking("widget.list", json!({}))?;
@@ -1365,6 +1459,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "policy.approve",
                     json!({ "id": id, "capability": capability }),
                 )?;
+                print_value(&res, json)?;
+            }
+        },
+        Commands::Desktop { cmd } => match cmd {
+            DesktopCmd::Context { json } => {
+                let ctx = build_desktop_context(&pipe);
+                print_value(&ctx, json)?;
+            }
+        },
+        Commands::Hotkey { cmd } => match cmd {
+            HotkeyCmd::List { json } => {
+                let res = PipeClient::new(&pipe).call_blocking("hotkey.list", json!({}))?;
+                print_value(&res, json)?;
+            }
+            HotkeyCmd::Register {
+                chord,
+                command,
+                json,
+            } => {
+                let res = PipeClient::new(&pipe).call_blocking(
+                    "hotkey.register",
+                    json!({ "chord": chord, "command": command }),
+                )?;
+                print_value(&res, json)?;
+            }
+            HotkeyCmd::Unregister { chord, json } => {
+                let res = PipeClient::new(&pipe)
+                    .call_blocking("hotkey.unregister", json!({ "chord": chord }))?;
                 print_value(&res, json)?;
             }
         },

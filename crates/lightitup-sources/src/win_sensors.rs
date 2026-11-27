@@ -11,11 +11,16 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, InputStreamOptions};
+use windows::Win32::Devices::Bluetooth::{
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
+    BluetoothFindNextDevice, BluetoothFindRadioClose, HBLUETOOTH_DEVICE_FIND,
+};
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
 };
-use windows::Win32::Foundation::{POINT, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1,
@@ -23,13 +28,26 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::NetworkManagement::WiFi::{
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
+    WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_interface_state_connected,
+    wlan_intf_opcode_current_connection,
+};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-use windows::core::{Interface, PCWSTR};
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::UI::Shell::{
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHQUERYRBINFO,
+    SHQueryRecycleBinW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, SW_SHOWNORMAL};
+use windows::core::{Interface, PCWSTR, w};
 
 fn ensure_com() {
     // SAFETY: Idempotent COM initialization; safely ignores STA already initialized (`RPC_E_CHANGED_MODE`).
@@ -567,4 +585,315 @@ pub fn set_display_brightness(percent: u32) -> Result<Value, String> {
         }
     }
     Ok(json!({ "percent": pct }))
+}
+
+struct WlanHandleGuard(HANDLE);
+
+impl Drop for WlanHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = WlanCloseHandle(self.0, None);
+            }
+        }
+    }
+}
+
+struct WlanMemGuard(*mut std::ffi::c_void);
+
+impl Drop for WlanMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WlanFreeMemory(self.0);
+            }
+        }
+    }
+}
+
+/// Reads active Wi-Fi interface SSID and signal strength via native Windows WLAN API (`os.wifi`).
+pub fn read_wifi_status() -> TopicEnvelope {
+    let start = Instant::now();
+    let now_ms = Local::now().timestamp_millis();
+
+    let res = (|| -> Result<Value, String> {
+        // SAFETY: Read-only WLAN API handle/memory queries guarded by RAII `Drop` wrappers.
+        unsafe {
+            let mut neg_ver = 0u32;
+            let mut handle = HANDLE::default();
+            let err = WlanOpenHandle(2, None, &mut neg_ver, &mut handle);
+            if err != 0 {
+                return Err(format!("WlanOpenHandle failed (code {err})"));
+            }
+            let _hguard = WlanHandleGuard(handle);
+
+            let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            let err = WlanEnumInterfaces(handle, None, &mut list_ptr);
+            if err != 0 || list_ptr.is_null() {
+                return Err(format!("WlanEnumInterfaces failed (code {err})"));
+            }
+            let _lguard = WlanMemGuard(list_ptr.cast());
+
+            let list = &*list_ptr;
+            let count = list.dwNumberOfItems as usize;
+            if count == 0 {
+                return Err("no Wi-Fi interfaces present".into());
+            }
+            let ifaces = std::slice::from_raw_parts(list.InterfaceInfo.as_ptr(), count);
+
+            for iface in ifaces {
+                let mut data_sz = 0u32;
+                let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                if WlanQueryInterface(
+                    handle,
+                    &iface.InterfaceGuid,
+                    wlan_intf_opcode_current_connection,
+                    None,
+                    &mut data_sz,
+                    &mut data_ptr,
+                    None,
+                ) == 0
+                    && !data_ptr.is_null()
+                {
+                    let _dguard = WlanMemGuard(data_ptr);
+                    let attrs = &*(data_ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>());
+                    let connected = attrs.isState == wlan_interface_state_connected;
+                    let ssid_raw = &attrs.wlanAssociationAttributes.dot11Ssid;
+                    let ssid_len = (ssid_raw.uSSIDLength as usize).min(ssid_raw.ucSSID.len());
+                    let ssid = String::from_utf8_lossy(&ssid_raw.ucSSID[..ssid_len]).into_owned();
+                    let signal = attrs.wlanAssociationAttributes.wlanSignalQuality;
+                    let desc_len = iface
+                        .strInterfaceDescription
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(iface.strInterfaceDescription.len());
+                    let iface_name =
+                        String::from_utf16_lossy(&iface.strInterfaceDescription[..desc_len]);
+                    return Ok(json!({
+                        "connected": connected,
+                        "ssid": ssid,
+                        "signalPercent": signal,
+                        "interfaceName": iface_name,
+                    }));
+                }
+            }
+
+            Ok(json!({
+                "connected": false,
+                "ssid": "",
+                "signalPercent": 0,
+                "interfaceName": "",
+            }))
+        }
+    })();
+
+    match res {
+        Ok(data) => TopicEnvelope {
+            topic: "os.wifi".into(),
+            status: SourceStatus::Ok,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data,
+            error: None,
+        },
+        Err(err) => TopicEnvelope {
+            topic: "os.wifi".into(),
+            status: SourceStatus::Unavailable,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data: Value::Null,
+            error: Some(err),
+        },
+    }
+}
+
+struct BtDevFindGuard(HBLUETOOTH_DEVICE_FIND);
+
+impl Drop for BtDevFindGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = BluetoothFindDeviceClose(self.0);
+            }
+        }
+    }
+}
+
+/// Reads paired/connected Bluetooth devices on the local host (`os.bluetooth`).
+pub fn read_bluetooth_status() -> TopicEnvelope {
+    let start = Instant::now();
+    let now_ms = Local::now().timestamp_millis();
+
+    let res = (|| -> Result<Value, String> {
+        // SAFETY: Read-only Bluetooth radio & device discovery with RAII close guards.
+        unsafe {
+            let rparams = BLUETOOTH_FIND_RADIO_PARAMS {
+                dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+            };
+            let mut radio_handle = HANDLE::default();
+            let Ok(rfind) = BluetoothFindFirstRadio(&rparams, &mut radio_handle) else {
+                return Err("no Bluetooth radio adapter found".into());
+            };
+            let _ = CloseHandle(radio_handle);
+            let _ = BluetoothFindRadioClose(rfind);
+
+            let sp = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+                fReturnAuthenticated: true.into(),
+                fReturnRemembered: true.into(),
+                fReturnUnknown: false.into(),
+                fReturnConnected: true.into(),
+                fIssueInquiry: false.into(),
+                cTimeoutMultiplier: 0,
+                hRadio: HANDLE::default(),
+            };
+            let mut info = BLUETOOTH_DEVICE_INFO {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            let Ok(dfind) = BluetoothFindFirstDevice(&sp, &mut info) else {
+                return Ok(json!({
+                    "available": true,
+                    "deviceCount": 0,
+                    "connectedCount": 0,
+                    "devices": [],
+                }));
+            };
+            let _dguard = BtDevFindGuard(dfind);
+
+            let mut devices = Vec::new();
+            let mut connected_count = 0usize;
+            loop {
+                let name_len = info
+                    .szName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szName.len());
+                let name = String::from_utf16_lossy(&info.szName[..name_len]);
+                let connected = info.fConnected.as_bool();
+                if connected {
+                    connected_count += 1;
+                }
+                devices.push(json!({
+                    "name": name,
+                    "connected": connected,
+                    "authenticated": info.fAuthenticated.as_bool(),
+                }));
+                if devices.len() >= 32 {
+                    break;
+                }
+                info = BLUETOOTH_DEVICE_INFO {
+                    dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                    ..Default::default()
+                };
+                if BluetoothFindNextDevice(dfind, &mut info).is_err() {
+                    break;
+                }
+            }
+
+            Ok(json!({
+                "available": true,
+                "deviceCount": devices.len(),
+                "connectedCount": connected_count,
+                "devices": devices,
+            }))
+        }
+    })();
+
+    match res {
+        Ok(data) => TopicEnvelope {
+            topic: "os.bluetooth".into(),
+            status: SourceStatus::Ok,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data,
+            error: None,
+        },
+        Err(err) => TopicEnvelope {
+            topic: "os.bluetooth".into(),
+            status: SourceStatus::Unavailable,
+            updated_at_ms: now_ms,
+            latency_ms: start.elapsed().as_millis() as u64,
+            data: Value::Null,
+            error: Some(err),
+        },
+    }
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Copies UTF-8 text onto the Windows clipboard via `CF_UNICODETEXT`.
+pub fn set_clipboard_text(text: &str) -> Result<Value, String> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: Standard Win32 `CF_UNICODETEXT` clipboard transfer with RAII close guard.
+    unsafe {
+        OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+        let _guard = ClipboardGuard;
+        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes)
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return Err("GlobalLock returned null".into());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes);
+        let _ = GlobalUnlock(hmem);
+        // CF_UNICODETEXT = 13
+        SetClipboardData(13, Some(HANDLE(hmem.0))).map_err(|e| format!("SetClipboardData failed: {e}"))?;
+    }
+    Ok(json!({ "copiedChars": text.chars().count() }))
+}
+
+/// Launches an allowlisted file, application, or `http`/`https` URL via `ShellExecuteW`.
+pub fn launch_target(target: &str) -> Result<Value, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
+        return Err("invalid launch target".into());
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Standard Win32 shell verb `"open"` execution.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!("ShellExecuteW failed for `{trimmed}` (code {})", res.0 as isize));
+    }
+    Ok(json!({ "launched": trimmed }))
+}
+
+/// Silently empties the Windows Recycle Bin (`SHEmptyRecycleBinW`).
+pub fn empty_recycle_bin() -> Result<Value, String> {
+    // SAFETY: Non-UI flag empty across all drives.
+    unsafe {
+        SHEmptyRecycleBinW(
+            None,
+            PCWSTR::null(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        )
+        .map_err(|e| format!("SHEmptyRecycleBinW failed: {e}"))?;
+    }
+    Ok(json!({ "emptied": true }))
+}
+
+/// Locks the current Windows desktop session (`LockWorkStation`).
+pub fn lock_workstation() -> Result<Value, String> {
+    // SAFETY: Standard Win32 workstation lock.
+    unsafe { LockWorkStation().map_err(|e| format!("LockWorkStation failed: {e}"))? };
+    Ok(json!({ "locked": true }))
 }

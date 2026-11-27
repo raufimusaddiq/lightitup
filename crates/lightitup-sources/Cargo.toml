@@ -1,0 +1,13 @@
+[package]
+name = "lightitup-sources"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+lightitup-protocol = { path = "../lightitup-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true

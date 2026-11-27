@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.png
+!examples/**/*.png
+.env
+*.log

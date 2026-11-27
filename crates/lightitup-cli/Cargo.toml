@@ -1,0 +1,22 @@
+[package]
+name = "lightitup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lightitup"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+lightitup-agent = { path = "../lightitup-agent" }
+lightitup-daemon = { path = "../lightitup-daemon" }
+lightitup-protocol = { path = "../lightitup-protocol" }
+lightitup-render = { path = "../lightitup-render" }
+lightitup-runtime = { path = "../lightitup-runtime" }
+lightitup-sources = { path = "../lightitup-sources" }
+lightitup-win = { path = "../lightitup-win" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,28 @@
+//! Native Direct2D / DirectWrite renderer, `taffy` layout solver, utility class parser,
+//! and analytic spring engine for LightItUp.
+
+pub mod color;
+pub mod d2d_headless;
+pub mod layout;
+pub mod spring;
+pub mod style_parser;
+
+pub use color::{GradientStop, PaintFill, Rgba, ShadowSpec, parse_box_shadow, parse_color, parse_paint};
+pub use d2d_headless::D2dHeadlessRenderer;
+pub use layout::{TextMeasurer, compute_layout};
+pub use spring::{SpringSpec, SpringState};
+pub use style_parser::{merge_styles, parse_class_list, resolve_node_style};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("Windows graphics API error: {0}")]
+    Windows(#[from] windows::core::Error),
+    #[error("layout error: {0}")]
+    Layout(String),
+    #[error("PNG encoding error: {0}")]
+    Png(String),
+    #[error("renderer error: {0}")]
+    Message(String),
+}

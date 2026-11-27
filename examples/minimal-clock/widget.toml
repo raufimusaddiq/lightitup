@@ -1,0 +1,39 @@
+id = "minimal-clock"
+name = "Minimal Clock"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "essentials"]
+
+[window]
+width = 360
+height = 176
+dynamic_size = true
+monitor = "primary"
+anchor = "top-right"
+self_anchor = ["100%", "0%"]
+offset = [-28, 28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory"]

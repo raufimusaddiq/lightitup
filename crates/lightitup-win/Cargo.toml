@@ -1,0 +1,18 @@
+[package]
+name = "lightitup-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lightitup-protocol = { path = "../lightitup-protocol" }
+thiserror.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+]

@@ -1,0 +1,1012 @@
+use std::f32::consts::PI;
+use std::mem::ManuallyDrop;
+
+use lightitup_protocol::{CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, StyleProps};
+use png::{BitDepth, ColorType, Encoder};
+use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Brush,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread, ID2D1RenderTarget,
+    ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_EXTRA_BOLD,
+    DWRITE_FONT_WEIGHT_EXTRA_LIGHT, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_THIN,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows_core::{Interface, PCWSTR};
+use windows_numerics::Vector2;
+
+use crate::RenderError;
+use crate::color::{PaintFill, Rgba, parse_box_shadow, parse_paint};
+use crate::layout::{ComputedLayout, ResolvedNode, TextMeasurer};
+
+pub struct D2dHeadlessRenderer {
+    _d3d_device: ID3D11Device,
+    d2d_factory: ID2D1Factory1,
+    multithread: ID2D1Multithread,
+    _d2d_device: ID2D1Device,
+    d2d_ctx: ID2D1DeviceContext,
+    dwrite_factory: IDWriteFactory,
+    driver_kind: String,
+    adapter_name: Option<String>,
+}
+
+struct MultithreadGuard<'a>(&'a ID2D1Multithread);
+
+impl Drop for MultithreadGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Paired with `Enter()` in `lock_multithread`.
+        unsafe {
+            self.0.Leave();
+        }
+    }
+}
+
+impl D2dHeadlessRenderer {
+    pub fn new() -> Result<Self, RenderError> {
+        // SAFETY: Initialize COM MTA on the calling thread; ignore RPC_E_CHANGED_MODE if already STA.
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                hr.ok()?;
+            }
+        }
+
+        let (d3d_device, driver_kind) = create_d3d11_device()?;
+        let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+        let adapter_name = unsafe {
+            dxgi_device
+                .GetAdapter()
+                .ok()
+                .and_then(|a: IDXGIAdapter| a.GetDesc().ok())
+                .map(|desc| {
+                    let len = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    String::from_utf16_lossy(&desc.Description[..len])
+                })
+        };
+
+        // SAFETY: Multi-threaded Direct2D factory & device creation over valid DXGI device.
+        let d2d_factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)? };
+        let multithread: ID2D1Multithread = d2d_factory.cast()?;
+        let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
+        let d2d_ctx: ID2D1DeviceContext =
+            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+        let dwrite_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+
+        Ok(Self {
+            _d3d_device: d3d_device,
+            d2d_factory,
+            multithread,
+            _d2d_device: d2d_device,
+            d2d_ctx,
+            dwrite_factory,
+            driver_kind,
+            adapter_name,
+        })
+    }
+
+    pub fn probe_gpu() -> GpuCheckReport {
+        match Self::new() {
+            Ok(r) => GpuCheckReport {
+                ready: true,
+                driver_kind: r.driver_kind,
+                adapter_name: r.adapter_name,
+                d2d_ready: true,
+                dwrite_ready: true,
+                error: None,
+            },
+            Err(err) => GpuCheckReport {
+                ready: false,
+                driver_kind: "unavailable".into(),
+                adapter_name: None,
+                d2d_ready: false,
+                dwrite_ready: false,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    fn lock_multithread(&self) -> MultithreadGuard<'_> {
+        // SAFETY: Released deterministically on guard drop.
+        unsafe {
+            self.multithread.Enter();
+        }
+        MultithreadGuard(&self.multithread)
+    }
+
+    pub fn render_to_png(&self, layout: &ComputedLayout) -> Result<Vec<u8>, RenderError> {
+        let width = layout.width.ceil().max(1.0) as u32;
+        let height = layout.height.ceil().max(1.0) as u32;
+
+        let _guard = self.lock_multithread();
+
+        let pixel_format = D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        let target_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let staging_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: ManuallyDrop::new(None),
+        };
+
+        let size = D2D_SIZE_U { width, height };
+        // SAFETY: Valid D2D1DeviceContext and bitmap properties.
+        let target = unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &target_props)? };
+        let staging = unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &staging_props)? };
+
+        unsafe {
+            self.d2d_ctx.SetTarget(&target);
+            self.d2d_ctx.BeginDraw();
+            self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+
+        let paint_res = self.paint_node(layout, layout.root_idx, 1.0);
+
+        // SAFETY: Always pair BeginDraw with EndDraw and detach target before CPU staging copy.
+        let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) };
+        unsafe {
+            self.d2d_ctx.SetTarget(None);
+        }
+        paint_res?;
+        end_res?;
+
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        // SAFETY: `target` is detached from render context; `staging` is CPU_READ.
+        unsafe {
+            staging.CopyFromBitmap(None, &target, None)?;
+            let mapped = staging.Map(D2D1_MAP_OPTIONS_READ)?;
+            let src_ptr = mapped.bits;
+            let pitch = mapped.pitch as usize;
+
+            for y in 0..height as usize {
+                let row = std::slice::from_raw_parts(src_ptr.add(y * pitch), (width as usize) * 4);
+                for x in 0..width as usize {
+                    let b = row[x * 4];
+                    let g = row[x * 4 + 1];
+                    let r = row[x * 4 + 2];
+                    let a = row[x * 4 + 3];
+                    let dst = (y * width as usize + x) * 4;
+                    if a == 0 {
+                        rgba[dst..dst + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    } else if a == 255 {
+                        rgba[dst] = r;
+                        rgba[dst + 1] = g;
+                        rgba[dst + 2] = b;
+                        rgba[dst + 3] = 255;
+                    } else {
+                        let a32 = a as u32;
+                        let half = a32 / 2;
+                        rgba[dst] = (((r as u32) * 255 + half) / a32).min(255) as u8;
+                        rgba[dst + 1] = (((g as u32) * 255 + half) / a32).min(255) as u8;
+                        rgba[dst + 2] = (((b as u32) * 255 + half) / a32).min(255) as u8;
+                        rgba[dst + 3] = a;
+                    }
+                }
+            }
+            staging.Unmap()?;
+        }
+
+        let mut out = Vec::new();
+        {
+            let mut encoder = Encoder::new(&mut out, width, height);
+            encoder.set_color(ColorType::Rgba);
+            encoder.set_depth(BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| RenderError::Png(e.to_string()))?;
+            writer
+                .write_image_data(&rgba)
+                .map_err(|e| RenderError::Png(e.to_string()))?;
+        }
+
+        Ok(out)
+    }
+
+    fn paint_node(
+        &self,
+        layout: &ComputedLayout,
+        idx: usize,
+        parent_opacity: f32,
+    ) -> Result<(), RenderError> {
+        let n = &layout.nodes[idx];
+        if n.style.display.as_deref() == Some("none") {
+            return Ok(());
+        }
+        let opacity = (parent_opacity * n.style.opacity.unwrap_or(1.0)).clamp(0.0, 1.0);
+        if opacity <= 0.001 {
+            return Ok(());
+        }
+
+        let rect = D2D_RECT_F {
+            left: n.x,
+            top: n.y,
+            right: n.x + n.width,
+            bottom: n.y + n.height,
+        };
+        let radius = n
+            .style
+            .border_radius
+            .unwrap_or(0.0)
+            .min(n.width * 0.5)
+            .min(n.height * 0.5)
+            .max(0.0);
+
+        match n.node.kind {
+            NodeKind::Box | NodeKind::Slider | NodeKind::TextInput => {
+                if let Some(shadow_str) = &n.style.box_shadow
+                    && let Some(shadow) = parse_box_shadow(shadow_str)
+                {
+                    self.draw_soft_shadow(rect, radius, shadow, opacity)?;
+                }
+
+                if let Some(bg_str) = &n.style.background
+                    && let Some(fill) = parse_paint(bg_str)
+                {
+                    let brush = self.make_brush(&fill, rect, opacity)?;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    // SAFETY: Active BeginDraw on `d2d_ctx`.
+                    unsafe {
+                        self.d2d_ctx.FillRoundedRectangle(&rr, &brush);
+                    }
+                }
+
+                if let Some(bw) = n.style.border_width
+                    && bw > 0.0
+                {
+                    let bc_str = n
+                        .style
+                        .border_color
+                        .as_deref()
+                        .unwrap_or("rgba(255,255,255,0.18)");
+                    if let Some(fill) = parse_paint(bc_str) {
+                        let inset = bw * 0.5;
+                        let brect = D2D_RECT_F {
+                            left: rect.left + inset,
+                            top: rect.top + inset,
+                            right: (rect.right - inset).max(rect.left + inset),
+                            bottom: (rect.bottom - inset).max(rect.top + inset),
+                        };
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: brect,
+                            radiusX: (radius - inset).max(0.0),
+                            radiusY: (radius - inset).max(0.0),
+                        };
+                        let brush = self.make_brush(&fill, brect, opacity)?;
+                        // SAFETY: Active BeginDraw on `d2d_ctx`.
+                        unsafe {
+                            self.d2d_ctx.DrawRoundedRectangle(&rr, &brush, bw, None);
+                        }
+                    }
+                }
+
+                let clip = n.style.overflow.as_deref() == Some("hidden");
+                if clip {
+                    unsafe {
+                        self.d2d_ctx
+                            .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+                }
+
+                let mut res = Ok(());
+                for &child_idx in &n.children {
+                    if let Err(e) = self.paint_node(layout, child_idx, opacity) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+
+                if clip {
+                    unsafe {
+                        self.d2d_ctx.PopAxisAlignedClip();
+                    }
+                }
+                res?;
+            }
+            NodeKind::Text => {
+                let text = n.node.text.as_deref().unwrap_or("");
+                if !text.is_empty() && n.width > 0.0 && n.height > 0.0 {
+                    let text_layout =
+                        self.create_text_layout(text, &n.style, n.width.max(1.0), n.height.max(1.0))?;
+                    let color_str = n.style.color.as_deref().unwrap_or("#ffffff");
+                    let fill = parse_paint(color_str).unwrap_or(PaintFill::Solid(Rgba::WHITE));
+                    let brush = self.make_brush(&fill, rect, opacity)?;
+                    // SAFETY: Active BeginDraw on `d2d_ctx`.
+                    unsafe {
+                        self.d2d_ctx.DrawTextLayout(
+                            Vector2 { X: n.x, Y: n.y },
+                            &text_layout,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                }
+            }
+            NodeKind::Canvas => {
+                self.paint_canvas(n, rect, opacity)?;
+            }
+            NodeKind::Svg | NodeKind::Image => {
+                // Placeholder fallback box if border/bg present; full SVG/WIC image decode arrives in M1B.
+                if let Some(bg_str) = &n.style.background
+                    && let Some(fill) = parse_paint(bg_str)
+                {
+                    let brush = self.make_brush(&fill, rect, opacity)?;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    unsafe {
+                        self.d2d_ctx.FillRoundedRectangle(&rr, &brush);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn draw_soft_shadow(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        shadow: crate::color::ShadowSpec,
+        opacity: f32,
+    ) -> Result<(), RenderError> {
+        let steps = 4usize;
+        let max_spread = (shadow.blur * 0.45).max(1.0);
+        for i in (0..steps).rev() {
+            let t = (i + 1) as f32 / steps as f32;
+            let expand = max_spread * t;
+            let step_alpha = (shadow.color.a * opacity) * (1.0 - t * 0.72) / (steps as f32 * 0.75);
+            let srect = D2D_RECT_F {
+                left: rect.left + shadow.offset_x - expand,
+                top: rect.top + shadow.offset_y - expand,
+                right: rect.right + shadow.offset_x + expand,
+                bottom: rect.bottom + shadow.offset_y + expand,
+            };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: srect,
+                radiusX: radius + expand * 0.6,
+                radiusY: radius + expand * 0.6,
+            };
+            let brush = unsafe {
+                self.d2d_ctx.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: shadow.color.r,
+                        g: shadow.color.g,
+                        b: shadow.color.b,
+                        a: step_alpha.clamp(0.0, 1.0),
+                    },
+                    None,
+                )?
+            };
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&rr, &brush);
+            }
+        }
+        Ok(())
+    }
+
+    fn paint_canvas(
+        &self,
+        node: &ResolvedNode,
+        bounds: D2D_RECT_F,
+        opacity: f32,
+    ) -> Result<(), RenderError> {
+        let ox = node.x;
+        let oy = node.y;
+
+        for op in &node.node.canvas_ops {
+            match op {
+                CanvasOp::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    fill,
+                    stroke,
+                    stroke_width,
+                } => {
+                    let r = D2D_RECT_F {
+                        left: ox + x,
+                        top: oy + y,
+                        right: ox + x + w,
+                        bottom: oy + y + h,
+                    };
+                    if let Some(f) = fill.as_deref().and_then(parse_paint) {
+                        let b = self.make_brush(&f, r, opacity)?;
+                        unsafe { self.d2d_ctx.FillRectangle(&r, &b) };
+                    }
+                    if let Some(s) = stroke.as_deref().and_then(parse_paint) {
+                        let b = self.make_brush(&s, r, opacity)?;
+                        unsafe { self.d2d_ctx.DrawRectangle(&r, &b, stroke_width.unwrap_or(1.5), None) };
+                    }
+                }
+                CanvasOp::RoundRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    fill,
+                    stroke,
+                    stroke_width,
+                } => {
+                    let r = D2D_RECT_F {
+                        left: ox + x,
+                        top: oy + y,
+                        right: ox + x + w,
+                        bottom: oy + y + h,
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: *radius,
+                        radiusY: *radius,
+                    };
+                    if let Some(f) = fill.as_deref().and_then(parse_paint) {
+                        let b = self.make_brush(&f, r, opacity)?;
+                        unsafe { self.d2d_ctx.FillRoundedRectangle(&rr, &b) };
+                    }
+                    if let Some(s) = stroke.as_deref().and_then(parse_paint) {
+                        let b = self.make_brush(&s, r, opacity)?;
+                        unsafe {
+                            self.d2d_ctx
+                                .DrawRoundedRectangle(&rr, &b, stroke_width.unwrap_or(1.5), None)
+                        };
+                    }
+                }
+                CanvasOp::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    stroke,
+                    width,
+                } => {
+                    if let Some(f) = parse_paint(stroke) {
+                        let b = self.make_brush(&f, bounds, opacity)?;
+                        unsafe {
+                            self.d2d_ctx.DrawLine(
+                                Vector2 {
+                                    X: ox + x1,
+                                    Y: oy + y1,
+                                },
+                                Vector2 {
+                                    X: ox + x2,
+                                    Y: oy + y2,
+                                },
+                                &b,
+                                *width,
+                                None,
+                            );
+                        }
+                    }
+                }
+                CanvasOp::Circle {
+                    cx,
+                    cy,
+                    r,
+                    fill,
+                    stroke,
+                    stroke_width,
+                } => {
+                    let ellipse = D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: ox + cx,
+                            Y: oy + cy,
+                        },
+                        radiusX: *r,
+                        radiusY: *r,
+                    };
+                    let brect = D2D_RECT_F {
+                        left: ox + cx - r,
+                        top: oy + cy - r,
+                        right: ox + cx + r,
+                        bottom: oy + cy + r,
+                    };
+                    if let Some(f) = fill.as_deref().and_then(parse_paint) {
+                        let b = self.make_brush(&f, brect, opacity)?;
+                        unsafe { self.d2d_ctx.FillEllipse(&ellipse, &b) };
+                    }
+                    if let Some(s) = stroke.as_deref().and_then(parse_paint) {
+                        let b = self.make_brush(&s, brect, opacity)?;
+                        unsafe {
+                            self.d2d_ctx
+                                .DrawEllipse(&ellipse, &b, stroke_width.unwrap_or(1.5), None)
+                        };
+                    }
+                }
+                CanvasOp::Arc {
+                    cx,
+                    cy,
+                    r,
+                    start_rad,
+                    end_rad,
+                    stroke,
+                    width,
+                    cap,
+                } => {
+                    let Some(fill) = parse_paint(stroke) else {
+                        continue;
+                    };
+                    let brect = D2D_RECT_F {
+                        left: ox + cx - r,
+                        top: oy + cy - r,
+                        right: ox + cx + r,
+                        bottom: oy + cy + r,
+                    };
+                    let brush = self.make_brush(&fill, brect, opacity)?;
+                    let stroke_style = self.make_stroke_style(cap.as_deref())?;
+                    let sweep = end_rad - start_rad;
+                    if sweep.abs() >= 2.0 * PI - 0.001 {
+                        let ellipse = D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: ox + cx,
+                                Y: oy + cy,
+                            },
+                            radiusX: *r,
+                            radiusY: *r,
+                        };
+                        unsafe {
+                            self.d2d_ctx
+                                .DrawEllipse(&ellipse, &brush, *width, &stroke_style);
+                        }
+                    } else if sweep.abs() > 0.001 {
+                        let sx = ox + cx + r * start_rad.cos();
+                        let sy = oy + cy + r * start_rad.sin();
+                        let ex = ox + cx + r * end_rad.cos();
+                        let ey = oy + cy + r * end_rad.sin();
+                        let path = unsafe { self.d2d_factory.CreatePathGeometry()? };
+                        let sink = unsafe { path.Open()? };
+                        let arc_size = if sweep.abs() > PI {
+                            D2D1_ARC_SIZE_LARGE
+                        } else {
+                            D2D1_ARC_SIZE_SMALL
+                        };
+                        unsafe {
+                            sink.BeginFigure(
+                                Vector2 { X: sx, Y: sy },
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: Vector2 { X: ex, Y: ey },
+                                size: D2D_SIZE_F {
+                                    width: *r,
+                                    height: *r,
+                                },
+                                rotationAngle: 0.0,
+                                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                arcSize: arc_size,
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink.Close()?;
+                            self.d2d_ctx
+                                .DrawGeometry(&path, &brush, *width, &stroke_style);
+                        }
+                    }
+                }
+                CanvasOp::Bars {
+                    x,
+                    y,
+                    w,
+                    h,
+                    values,
+                    gap,
+                    radius,
+                    fill,
+                } => {
+                    if values.is_empty() {
+                        continue;
+                    }
+                    let Some(paint) = parse_paint(fill) else {
+                        continue;
+                    };
+                    let n_bars = values.len() as f32;
+                    let total_gap = gap * (values.len().saturating_sub(1) as f32);
+                    let bar_w = ((*w - total_gap) / n_bars).max(1.0);
+                    let bar_area = D2D_RECT_F {
+                        left: ox + x,
+                        top: oy + y,
+                        right: ox + x + w,
+                        bottom: oy + y + h,
+                    };
+                    let brush = self.make_brush(&paint, bar_area, opacity)?;
+                    for (i, val) in values.iter().enumerate() {
+                        let norm = val.clamp(0.0, 1.0);
+                        let bh = (h * norm).max(1.0);
+                        let bx = ox + x + (i as f32) * (bar_w + gap);
+                        let by = oy + y + (h - bh);
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bx,
+                                top: by,
+                                right: bx + bar_w,
+                                bottom: by + bh,
+                            },
+                            radiusX: *radius,
+                            radiusY: *radius,
+                        };
+                        unsafe { self.d2d_ctx.FillRoundedRectangle(&rr, &brush) };
+                    }
+                }
+                CanvasOp::Text {
+                    x,
+                    y,
+                    text,
+                    color,
+                    size,
+                } => {
+                    let style = StyleProps {
+                        font_size: Some(*size),
+                        color: Some(color.clone()),
+                        ..Default::default()
+                    };
+                    let tl = self.create_text_layout(text, &style, bounds.right - bounds.left, *size * 2.0)?;
+                    let paint = parse_paint(color).unwrap_or(PaintFill::Solid(Rgba::WHITE));
+                    let brush = self.make_brush(&paint, bounds, opacity)?;
+                    unsafe {
+                        self.d2d_ctx.DrawTextLayout(
+                            Vector2 {
+                                X: ox + x,
+                                Y: oy + y,
+                            },
+                            &tl,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn make_stroke_style(&self, cap: Option<&str>) -> Result<ID2D1StrokeStyle, RenderError> {
+        let cap_style = match cap {
+            Some("round") => D2D1_CAP_STYLE_ROUND,
+            _ => D2D1_CAP_STYLE_FLAT,
+        };
+        let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: cap_style,
+            endCap: cap_style,
+            dashCap: cap_style,
+            ..Default::default()
+        };
+        let style1 = unsafe { self.d2d_factory.CreateStrokeStyle(&props, None)? };
+        Ok(style1.cast()?)
+    }
+
+    fn make_brush(
+        &self,
+        paint: &PaintFill,
+        rect: D2D_RECT_F,
+        opacity: f32,
+    ) -> Result<ID2D1Brush, RenderError> {
+        match paint {
+            PaintFill::Solid(c) => {
+                let d2d = D2D1_COLOR_F {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: (c.a * opacity).clamp(0.0, 1.0),
+                };
+                let b = unsafe { self.d2d_ctx.CreateSolidColorBrush(&d2d, None)? };
+                Ok(b.cast()?)
+            }
+            PaintFill::LinearGradient { angle_deg, stops } => {
+                let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+                    .iter()
+                    .map(|s| D2D1_GRADIENT_STOP {
+                        position: s.offset,
+                        color: D2D1_COLOR_F {
+                            r: s.color.r,
+                            g: s.color.g,
+                            b: s.color.b,
+                            a: (s.color.a * opacity).clamp(0.0, 1.0),
+                        },
+                    })
+                    .collect();
+                let rt: ID2D1RenderTarget = self.d2d_ctx.cast()?;
+                let stop_collection = unsafe {
+                    rt.CreateGradientStopCollection(
+                        &d2d_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )?
+                };
+                let cx = (rect.left + rect.right) * 0.5;
+                let cy = (rect.top + rect.bottom) * 0.5;
+                let hw = ((rect.right - rect.left) * 0.5).max(1.0);
+                let hh = ((rect.bottom - rect.top) * 0.5).max(1.0);
+                // CSS 0deg = bottom->top, 90deg = left->right, 180deg = top->bottom
+                let rad = angle_deg.to_radians();
+                let dx = rad.sin();
+                let dy = -rad.cos();
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: cx - dx * hw,
+                        Y: cy - dy * hh,
+                    },
+                    endPoint: Vector2 {
+                        X: cx + dx * hw,
+                        Y: cy + dy * hh,
+                    },
+                };
+                let b = unsafe {
+                    self.d2d_ctx
+                        .CreateLinearGradientBrush(&props, None, &stop_collection)?
+                };
+                Ok(b.cast()?)
+            }
+        }
+    }
+
+    fn create_text_format(&self, style: &StyleProps) -> Result<IDWriteTextFormat, RenderError> {
+        let family = style.font_family.as_deref().unwrap_or("Segoe UI");
+        let family_u16: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+        let locale_u16: Vec<u16> = "en-US".encode_utf16().chain(Some(0)).collect();
+        let font_size = style.font_size.unwrap_or(14.0).max(1.0);
+        let weight = map_font_weight(style.font_weight.as_ref());
+
+        let fmt = unsafe {
+            self.dwrite_factory.CreateTextFormat(
+                PCWSTR(family_u16.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                PCWSTR(locale_u16.as_ptr()),
+            )?
+        };
+
+        let align = match style.text_align.as_deref() {
+            Some("center") => DWRITE_TEXT_ALIGNMENT_CENTER,
+            Some("right") => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+        };
+        unsafe {
+            fmt.SetTextAlignment(align)?;
+            if style.max_lines == Some(1) {
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let ellipsis = self.dwrite_factory.CreateEllipsisTrimmingSign(&fmt)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                fmt.SetTrimming(&trimming, &ellipsis)?;
+            }
+        }
+
+        Ok(fmt)
+    }
+
+    fn create_text_layout(
+        &self,
+        text: &str,
+        style: &StyleProps,
+        max_width: f32,
+        max_height: f32,
+    ) -> Result<IDWriteTextLayout, RenderError> {
+        let fmt = self.create_text_format(style)?;
+        let text_u16: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe {
+            self.dwrite_factory.CreateTextLayout(
+                &text_u16,
+                &fmt,
+                max_width.max(1.0),
+                max_height.max(1.0),
+            )?
+        };
+        Ok(layout)
+    }
+}
+
+impl TextMeasurer for D2dHeadlessRenderer {
+    fn measure_text(&self, text: &str, style: &StyleProps, max_width: Option<f32>) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, style.font_size.unwrap_or(14.0) * 1.2);
+        }
+        let max_w = max_width.unwrap_or(4096.0).max(1.0);
+        if let Ok(layout) = self.create_text_layout(text, style, max_w, 4096.0) {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                return (
+                    metrics.widthIncludingTrailingWhitespace.ceil(),
+                    metrics.height.ceil(),
+                );
+            }
+        }
+        let fs = style.font_size.unwrap_or(14.0);
+        (text.len() as f32 * fs * 0.55, fs * 1.25)
+    }
+}
+
+fn create_d3d11_device() -> Result<(ID3D11Device, String), RenderError> {
+    let attempts: &[(D3D_DRIVER_TYPE, &str)] = &[
+        (D3D_DRIVER_TYPE_HARDWARE, "hardware"),
+        (D3D_DRIVER_TYPE_WARP, "warp"),
+    ];
+    let mut last_err = None;
+    for &(driver, label) in attempts {
+        let mut device = None;
+        // SAFETY: Valid output pointer for D3D11CreateDevice.
+        let res = unsafe {
+            D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        };
+        match res {
+            Ok(()) => {
+                if let Some(dev) = device {
+                    return Ok((dev, label.to_string()));
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(RenderError::Windows(last_err.unwrap()))
+}
+
+fn map_font_weight(spec: Option<&FontWeightSpec>) -> DWRITE_FONT_WEIGHT {
+    match spec {
+        Some(FontWeightSpec::Numeric(n)) => DWRITE_FONT_WEIGHT(*n as i32),
+        Some(FontWeightSpec::Named(name)) => match name.to_ascii_lowercase().as_str() {
+            "thin" | "100" => DWRITE_FONT_WEIGHT_THIN,
+            "extralight" | "200" => DWRITE_FONT_WEIGHT_EXTRA_LIGHT,
+            "light" | "300" => DWRITE_FONT_WEIGHT_LIGHT,
+            "medium" | "500" => DWRITE_FONT_WEIGHT_MEDIUM,
+            "semibold" | "600" => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            "bold" | "700" => DWRITE_FONT_WEIGHT_BOLD,
+            "extrabold" | "800" => DWRITE_FONT_WEIGHT_EXTRA_BOLD,
+            _ => DWRITE_FONT_WEIGHT_NORMAL,
+        },
+        None => DWRITE_FONT_WEIGHT_NORMAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightitup_protocol::{ScalarOrPx, WidgetNode};
+    use std::io::Cursor;
+
+    #[test]
+    fn renders_styled_widget_to_valid_png() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D headless renderer should initialize");
+
+        let root = WidgetNode {
+            key: Some("root".into()),
+            kind: NodeKind::Box,
+            class_name: Some("flex flex-col p-4 rounded-2xl bg-black/70 border border-white/20".into()),
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(260.0)),
+                height: Some(ScalarOrPx::Px(140.0)),
+                gap: Some(ScalarOrPx::Px(8.0)),
+                box_shadow: Some("0 6 16 rgba(0,0,0,0.4)".into()),
+                ..Default::default()
+            },
+            children: vec![
+                WidgetNode {
+                    key: Some("clock".into()),
+                    kind: NodeKind::Text,
+                    style: StyleProps {
+                        font_size: Some(36.0),
+                        color: Some("linear-gradient(180deg, #ffffff 0%, #7aa2f7 100%)".into()),
+                        ..Default::default()
+                    },
+                    text: Some("17:45".into()),
+                    ..Default::default()
+                },
+                WidgetNode {
+                    key: Some("gauge".into()),
+                    kind: NodeKind::Canvas,
+                    width: Some(220.0),
+                    height: Some(36.0),
+                    canvas_ops: vec![
+                        CanvasOp::Bars {
+                            x: 0.0,
+                            y: 8.0,
+                            w: 140.0,
+                            h: 20.0,
+                            values: vec![0.3, 0.7, 0.5, 0.9],
+                            gap: 4.0,
+                            radius: 2.0,
+                            fill: "#38bdf8".into(),
+                        },
+                        CanvasOp::Arc {
+                            cx: 185.0,
+                            cy: 18.0,
+                            r: 14.0,
+                            start_rad: -PI * 0.5,
+                            end_rad: PI * 0.75,
+                            stroke: "#00f5d4".into(),
+                            width: 4.0,
+                            cap: Some("round".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let computed = crate::compute_layout(&root, 260.0, 140.0, &renderer).expect("layout");
+        assert!(computed.report.clipped_nodes.is_empty());
+
+        let png_bytes = renderer.render_to_png(&computed).expect("png encode");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoder = png::Decoder::new(Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).expect("valid PNG frame");
+        assert_eq!(info.width, 260);
+        assert_eq!(info.height, 140);
+
+        let non_transparent_pixels = buf.chunks_exact(4).filter(|px| px[3] > 0).count();
+        assert!(
+            non_transparent_pixels > 500,
+            "expected visible rendered pixels, found {non_transparent_pixels}"
+        );
+    }
+}

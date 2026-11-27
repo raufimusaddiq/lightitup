@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TrackPopupMenu, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, IDC_ARROW, MA_NOACTIVATE,
 };
 use windows::core::{BOOL, w};
@@ -367,6 +367,12 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_RBUTTONUP => {
             show_widget_context_menu(hwnd, state);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

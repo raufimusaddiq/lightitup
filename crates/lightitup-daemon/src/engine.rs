@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,12 +9,15 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use lightitup_protocol::{
     BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, Rect, RpcRequest,
-    RpcResponse, SensorMockParams, SourceSpec, WidgetInspectParams, WidgetInspectReport,
-    WidgetManifest, WidgetMoveParams, WidgetRollbackParams, WidgetSummary, WidgetUpsertParams,
-    WindowLayer,
+    RpcResponse, RuntimeKind, SensorMockParams, SourceSpec, SourceStatus, TopicEnvelope,
+    WidgetInspectParams, WidgetInspectReport, WidgetManifest, WidgetMoveParams,
+    WidgetRollbackParams, WidgetSummary, WidgetUpsertParams, WindowLayer,
 };
-use lightitup_render::{ComputedLayout, D2dHeadlessRenderer, compute_layout};
-use lightitup_runtime::{JsRenderConfig, render_js_widget};
+use lightitup_render::{ComputedLayout, DWriteTextMeasurer, compute_layout};
+use lightitup_runtime::{
+    JsRenderConfig, render_declarative_widget, render_pretranspiled_js_widget,
+    render_process_widget, transpile_tsx,
+};
 use lightitup_sources::{
     BuiltinCollector, TopicBus, evaluate_source_spec, resolve_source_path, source_topic_name,
 };
@@ -94,6 +99,8 @@ struct LoadedWidget {
     dir: PathBuf,
     manifest: WidgetManifest,
     entry_source: String,
+    transpiled_js: Option<String>,
+    last_render_fingerprint: u64,
     bounds: Rect,
     layer: WindowLayer,
     click_through: ClickThroughMode,
@@ -157,7 +164,7 @@ struct EngineCore {
     theme: serde_json::Map<String, Value>,
     bus: TopicBus,
     collector: BuiltinCollector,
-    layout_measurer: D2dHeadlessRenderer,
+    layout_measurer: DWriteTextMeasurer,
     ui: UiThreadHandle,
     widgets: BTreeMap<String, LoadedWidget>,
     watcher: Option<RecommendedWatcher>,
@@ -181,6 +188,54 @@ impl EngineCore {
                 self.watched_paths.push(canon);
             }
         }
+    }
+
+    fn cleanup_unused_watchers(&mut self) {
+        let mut needed: Vec<PathBuf> = Vec::new();
+        for w in self.widgets.values() {
+            needed.push(w.dir.clone());
+            for src in &w.manifest.sources {
+                if let SourceSpec::Fs { path, .. } = src {
+                    let resolved = resolve_source_path(path, Some(&w.dir));
+                    if let Some(parent) = resolved.parent() {
+                        needed.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+        let stale: Vec<PathBuf> = self
+            .watched_paths
+            .iter()
+            .filter(|p| !needed.contains(*p))
+            .cloned()
+            .collect();
+        if let Some(watcher) = self.watcher.as_mut() {
+            for p in &stale {
+                let _ = watcher.unwatch(p);
+            }
+        }
+        self.watched_paths.retain(|p| !stale.contains(p));
+    }
+
+    fn compute_fingerprint(
+        &self,
+        manifest: &WidgetManifest,
+        entry_source: &str,
+        subscribed_topics: &[String],
+    ) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        entry_source.hash(&mut hasher);
+        if let Ok(w) = serde_json::to_string(&manifest.window) {
+            w.hash(&mut hasher);
+        }
+        Value::Object(self.theme.clone()).to_string().hash(&mut hasher);
+        for topic in subscribed_topics {
+            topic.hash(&mut hasher);
+            if let Some(val) = self.bus.get_data(topic) {
+                val.to_string().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     fn save_state(&self) {
@@ -233,28 +288,100 @@ impl EngineCore {
         }
     }
 
+    fn prepare_transpiled(
+        manifest: &WidgetManifest,
+        entry_source: &str,
+    ) -> Result<Option<String>, String> {
+        match manifest.runtime {
+            RuntimeKind::Js => transpile_tsx(entry_source, &manifest.entry)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            RuntimeKind::Declarative | RuntimeKind::Process => Ok(None),
+            RuntimeKind::Webview => Err("runtime = \"webview\" arrives in Phase 3 opt-in".into()),
+        }
+    }
+
     fn eval_and_layout(
         &self,
         manifest: &WidgetManifest,
+        dir: &Path,
         entry_source: &str,
+        transpiled_js: Option<&str>,
+        bounds: Rect,
     ) -> Result<(ComputedLayout, f64, f64, usize, Vec<String>, Vec<String>), String> {
         let data_map = self.bus.snapshot_data_map();
         let theme_val = Value::Object(self.theme.clone());
-        let js_out = render_js_widget(
-            entry_source,
-            &data_map,
-            &theme_val,
-            &json!({}),
-            &JsRenderConfig {
-                entry_name: manifest.entry.clone(),
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let eval_start = Instant::now();
+
+        let (tree, eval_ms, js_memory_bytes, console_logs) = match manifest.runtime {
+            RuntimeKind::Js => {
+                let compiled = match transpiled_js {
+                    Some(c) => std::borrow::Cow::Borrowed(c),
+                    None => std::borrow::Cow::Owned(
+                        transpile_tsx(entry_source, &manifest.entry).map_err(|e| e.to_string())?,
+                    ),
+                };
+                let js_out = render_pretranspiled_js_widget(
+                    &compiled,
+                    &data_map,
+                    &theme_val,
+                    &json!({}),
+                    &JsRenderConfig {
+                        entry_name: manifest.entry.clone(),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                (
+                    js_out.tree,
+                    js_out.eval_ms,
+                    js_out.js_memory_bytes,
+                    js_out.console_logs,
+                )
+            }
+            RuntimeKind::Declarative => {
+                let tree = render_declarative_widget(
+                    entry_source,
+                    &manifest.entry,
+                    &data_map,
+                    &theme_val,
+                    &json!({}),
+                )
+                .map_err(|e| e.to_string())?;
+                (
+                    tree,
+                    eval_start.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                    Vec::new(),
+                )
+            }
+            RuntimeKind::Process => {
+                let entry_path = dir.join(&manifest.entry);
+                let tree = render_process_widget(
+                    &manifest.id,
+                    &entry_path,
+                    Some(dir),
+                    &data_map,
+                    &json!({}),
+                    bounds,
+                    3000,
+                )
+                .map_err(|e| e.to_string())?;
+                (
+                    tree,
+                    eval_start.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                    Vec::new(),
+                )
+            }
+            RuntimeKind::Webview => {
+                return Err("runtime = \"webview\" is not active in this build".into());
+            }
+        };
 
         let render_start = Instant::now();
         let layout = compute_layout(
-            &js_out.tree,
+            &tree,
             manifest.window.width,
             manifest.window.height,
             &self.layout_measurer,
@@ -265,10 +392,10 @@ impl EngineCore {
         let warnings = layout.report.warnings.clone();
         Ok((
             layout,
-            js_out.eval_ms,
+            eval_ms,
             render_ms,
-            js_out.js_memory_bytes,
-            js_out.console_logs,
+            js_memory_bytes,
+            console_logs,
             warnings,
         ))
     }
@@ -287,10 +414,23 @@ impl EngineCore {
         let entry_path = dir.join(&manifest.entry);
         let entry_source = fs::read_to_string(&entry_path)
             .map_err(|e| format!("failed to read `{}`: {e}", entry_path.display()))?;
+        let transpiled_js = Self::prepare_transpiled(&manifest, &entry_source)?;
 
         self.refresh_sources_for_manifest(&manifest, &dir);
-        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
-            self.eval_and_layout(&manifest, &entry_source)?;
+        let initial_bounds = Rect {
+            x: 0,
+            y: 0,
+            width: manifest.window.width.ceil().max(1.0) as i32,
+            height: manifest.window.height.ceil().max(1.0) as i32,
+        };
+        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) = self
+            .eval_and_layout(
+                &manifest,
+                &dir,
+                &entry_source,
+                transpiled_js.as_deref(),
+                initial_bounds,
+            )?;
 
         let monitors = list_monitors().unwrap_or_default();
         let w = layout.width.ceil().max(1.0) as i32;
@@ -357,11 +497,13 @@ impl EngineCore {
             revisions.pop_front();
         }
 
-        let loaded = LoadedWidget {
+        let mut loaded = LoadedWidget {
             id: id.clone(),
             dir,
             manifest,
             entry_source,
+            transpiled_js,
+            last_render_fingerprint: 0,
             bounds: actual_bounds,
             layer,
             click_through,
@@ -378,6 +520,9 @@ impl EngineCore {
             revisions,
             last_http_poll: HashMap::new(),
         };
+        let topics = loaded.subscribed_topics();
+        loaded.last_render_fingerprint =
+            self.compute_fingerprint(&loaded.manifest, &loaded.entry_source, &topics);
         let summary = loaded.summary();
         self.widgets.insert(id, loaded);
         self.save_state();
@@ -422,7 +567,23 @@ impl EngineCore {
         self.refresh_sources_for_manifest(&manifest, &dir);
 
         // Last-known-good HMR preservation: if compile/eval fails, keep the previous rendered frame!
-        let eval_res = self.eval_and_layout(&manifest, &entry_source);
+        let transpiled_js = match Self::prepare_transpiled(&manifest, &entry_source) {
+            Ok(t) => t,
+            Err(err) => {
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_error = Some(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        let bounds_now = self.widgets[id].bounds.clone();
+        let eval_res = self.eval_and_layout(
+            &manifest,
+            &dir,
+            &entry_source,
+            transpiled_js.as_deref(),
+            bounds_now,
+        );
         let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
             match eval_res {
                 Ok(v) => v,
@@ -443,10 +604,26 @@ impl EngineCore {
             dynamic_size,
         });
 
+        let topics = {
+            let mut t = Vec::new();
+            for src in &manifest.sources {
+                t.push(source_topic_name(src).to_string());
+            }
+            for p in &manifest.permissions.sources {
+                if !t.contains(p) {
+                    t.push(p.clone());
+                }
+            }
+            t
+        };
+        let fp = self.compute_fingerprint(&manifest, &entry_source, &topics);
+
         let w = self.widgets.get_mut(id).unwrap();
         w.revision += 1;
         w.manifest = manifest;
         w.entry_source = entry_source.clone();
+        w.transpiled_js = transpiled_js;
+        w.last_render_fingerprint = fp;
         w.backdrop = backdrop;
         w.bounds.width = layout.width.ceil().max(1.0) as i32;
         w.bounds.height = layout.height.ceil().max(1.0) as i32;
@@ -563,8 +740,22 @@ impl EngineCore {
 
         let manifest =
             WidgetManifest::from_toml_str(&target.manifest_toml).map_err(|e| e.to_string())?;
-        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
-            self.eval_and_layout(&manifest, &target.entry_source)?;
+        let transpiled_js = Self::prepare_transpiled(&manifest, &target.entry_source)?;
+        let dir = existing.dir.clone();
+        let rb_bounds = Rect {
+            x: target.x,
+            y: target.y,
+            width: manifest.window.width.ceil().max(1.0) as i32,
+            height: manifest.window.height.ceil().max(1.0) as i32,
+        };
+        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) = self
+            .eval_and_layout(
+                &manifest,
+                &dir,
+                &target.entry_source,
+                transpiled_js.as_deref(),
+                rb_bounds,
+            )?;
 
         let rect = Rect {
             x: target.x,
@@ -589,9 +780,18 @@ impl EngineCore {
             .await
             .map_err(|_| "UI thread dropped rollback reply".to_string())??;
 
+        let topics: Vec<String> = manifest
+            .sources
+            .iter()
+            .map(|s| source_topic_name(s).to_string())
+            .collect();
+        let fp = self.compute_fingerprint(&manifest, &target.entry_source, &topics);
+
         let w = self.widgets.get_mut(&params.id).unwrap();
         w.manifest = manifest;
         w.entry_source = target.entry_source;
+        w.transpiled_js = transpiled_js;
+        w.last_render_fingerprint = fp;
         w.bounds = actual_bounds;
         w.layer = target.layer;
         w.click_through = target.click_through;
@@ -657,6 +857,7 @@ impl EngineCore {
         let removed = self.widgets.remove(id).is_some();
         if removed {
             let _ = self.ui.send(UiCommand::RemoveWidget { id: id.to_string() });
+            self.cleanup_unused_watchers();
             self.save_state();
         }
         removed
@@ -665,6 +866,9 @@ impl EngineCore {
     fn tick_sources_and_present(&mut self) {
         let fullscreen = is_fullscreen_active();
         self.fullscreen_paused = fullscreen;
+
+        // Always prune expired TTL `data.push` payloads so unused push topics never grow RAM.
+        let _expired = self.bus.prune_expired();
 
         if self.widgets.is_empty() {
             return;
@@ -687,11 +891,11 @@ impl EngineCore {
             self.bus.publish(env);
         }
 
-        // Poll due `http` sources for active non-paused widgets.
+        // Poll due `http` and `shm` sources for active non-paused widgets.
         let now = Instant::now();
         let ids: Vec<String> = self.widgets.keys().cloned().collect();
         for id in ids {
-            let (paused, dir, http_specs) = {
+            let (paused, dir, polled_specs) = {
                 let w = &self.widgets[&id];
                 let paused = fullscreen && w.manifest.window.pause_on_fullscreen;
                 let specs: Vec<(String, SourceSpec, u64)> = w
@@ -704,6 +908,11 @@ impl EngineCore {
                             interval_ms,
                             ..
                         } => Some((sid.clone(), s.clone(), (*interval_ms).max(500))),
+                        SourceSpec::Shm {
+                            id: sid,
+                            interval_ms,
+                            ..
+                        } => Some((sid.clone(), s.clone(), (*interval_ms).max(100))),
                         _ => None,
                     })
                     .collect();
@@ -713,7 +922,7 @@ impl EngineCore {
                 continue;
             }
 
-            for (sid, spec, interval_ms) in http_specs {
+            for (sid, spec, interval_ms) in polled_specs {
                 let due = self.widgets[&id]
                     .last_http_poll
                     .get(&sid)
@@ -728,23 +937,47 @@ impl EngineCore {
                 }
             }
 
-            self.rerender_live_widget(&id);
+            // Skip JS eval, Taffy layout, and GPU present when subscribed inputs are identical.
+            let should_render = if let Some(w) = self.widgets.get(&id) {
+                let topics = w.subscribed_topics();
+                let fp = self.compute_fingerprint(&w.manifest, &w.entry_source, &topics);
+                fp != w.last_render_fingerprint || w.last_error.is_some()
+            } else {
+                false
+            };
+            if should_render {
+                self.rerender_live_widget(&id);
+            }
         }
     }
 
     fn rerender_live_widget(&mut self, id: &str) {
-        let Some((manifest, entry_source, backdrop, dynamic_size)) = self.widgets.get(id).map(|w| {
-            (
-                w.manifest.clone(),
-                w.entry_source.clone(),
-                w.backdrop,
-                w.manifest.window.dynamic_size,
-            )
-        }) else {
+        let Some((manifest, dir, entry_source, transpiled_js, bounds, backdrop, dynamic_size, topics)) =
+            self.widgets.get(id).map(|w| {
+                (
+                    w.manifest.clone(),
+                    w.dir.clone(),
+                    w.entry_source.clone(),
+                    w.transpiled_js.clone(),
+                    w.bounds.clone(),
+                    w.backdrop,
+                    w.manifest.window.dynamic_size,
+                    w.subscribed_topics(),
+                )
+            })
+        else {
             return;
         };
 
-        match self.eval_and_layout(&manifest, &entry_source) {
+        let fp = self.compute_fingerprint(&manifest, &entry_source, &topics);
+
+        match self.eval_and_layout(
+            &manifest,
+            &dir,
+            &entry_source,
+            transpiled_js.as_deref(),
+            bounds,
+        ) {
             Ok((layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings)) => {
                 let _ = self.ui.send(UiCommand::PresentLayout {
                     id: id.to_string(),
@@ -753,6 +986,7 @@ impl EngineCore {
                     dynamic_size,
                 });
                 if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_render_fingerprint = fp;
                     w.last_tree = Some(layout.report.clone());
                     w.last_layout = Some(layout);
                     w.last_error = None;
@@ -839,7 +1073,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let (win_event_tx, mut win_event_rx) = mpsc::unbounded_channel::<WindowEvent>();
     let ui = UiThreadHandle::spawn(config.enable_tray, win_event_tx)?;
     let layout_measurer =
-        D2dHeadlessRenderer::new().map_err(|e| DaemonError::Runtime(e.to_string()))?;
+        DWriteTextMeasurer::new().map_err(|e| DaemonError::Runtime(e.to_string()))?;
 
     let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
     let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
@@ -1143,6 +1377,45 @@ async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcRespo
             }
             Err(e) => Err(format!("invalid sensor.mock params: {e}")),
         },
+        "data.push" => {
+            let Some(topic) = req.params.get("topic").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `topic` parameter for data.push".into()),
+                };
+            };
+            let data = req.params.get("data").cloned().unwrap_or(Value::Null);
+            let ttl_ms = req.params.get("ttlMs").and_then(|v| v.as_u64());
+            let mut guard = core.lock().await;
+            guard.bus.publish_with_ttl(
+                TopicEnvelope {
+                    topic: topic.to_string(),
+                    status: SourceStatus::Ok,
+                    updated_at_ms: Local::now().timestamp_millis(),
+                    latency_ms: 0,
+                    data,
+                    error: None,
+                },
+                ttl_ms,
+            );
+            let matching_ids: Vec<String> = guard
+                .widgets
+                .iter()
+                .filter_map(|(wid, w)| {
+                    if w.subscribed_topics().iter().any(|t| t == topic) {
+                        Some(wid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for wid in matching_ids {
+                guard.rerender_live_widget(&wid);
+            }
+            Ok(json!({ "topic": topic, "pushed": true, "ttlMs": ttl_ms }))
+        }
         other => Err(format!("unknown RPC method `{other}`")),
     };
 
@@ -1274,6 +1547,74 @@ mod tests {
             .expect("daemon task should not panic");
         assert!(res.is_ok(), "daemon exited with error: {res:?}");
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn soak_test_daemon_upsert_remove_cycles_bound_working_set() {
+        let nonce = Local::now().timestamp_nanos_opt().unwrap_or(2);
+        let pipe_name = format!(r"\\.\pipe\lightitup_soak_{nonce}");
+        let temp_dir = std::env::temp_dir().join(format!("lightitup-daemon-soak-{nonce}"));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("minimal-clock");
+
+        let cfg = DaemonConfig {
+            pipe_name: pipe_name.clone(),
+            data_dir: temp_dir.clone(),
+            enable_tray: false,
+            restore_state: false,
+            enforce_single_instance: false,
+        };
+        let server_handle = tokio::spawn(async move { run_daemon(cfg).await });
+
+        let client = PipeClient::new(pipe_name);
+        let mut ready = false;
+        for _ in 0..40 {
+            if client.call("daemon.status", json!({})).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "daemon failed to start for soak test");
+
+        let mut warm_rss = 0u64;
+        for cycle in 0..10u32 {
+            client
+                .call(
+                    "widget.upsert",
+                    json!({ "dir": manifest_dir.to_string_lossy() }),
+                )
+                .await
+                .expect("upsert should succeed");
+            client
+                .call("widget.remove", json!({ "id": "minimal-clock" }))
+                .await
+                .expect("remove should succeed");
+
+            if cycle == 2 {
+                let st = client.call("daemon.status", json!({})).await.unwrap();
+                warm_rss = st["memoryWorkingSetBytes"].as_u64().unwrap_or(0);
+            }
+        }
+
+        let final_st = client.call("daemon.status", json!({})).await.unwrap();
+        let final_rss = final_st["memoryWorkingSetBytes"].as_u64().unwrap_or(0);
+        let delta = final_rss.saturating_sub(warm_rss);
+        assert!(
+            delta < 25 * 1024 * 1024,
+            "working set grew unexpectedly over 10 upsert/remove cycles: warm={warm_rss}, final={final_rss}, delta={delta}"
+        );
+
+        let _ = client.call("daemon.stop", json!({})).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_handle).await;
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

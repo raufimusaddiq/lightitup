@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
-use lightitup_sources::{BuiltinCollector, fetch_http_source, read_fs_source};
+use lightitup_sources::{BuiltinCollector, fetch_http_source, read_fs_source, read_shm_source};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -205,16 +205,18 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "source_test",
-            "description": "Test a builtin, fs, or http datasource and return its live TopicEnvelope payload",
+            "description": "Test a builtin, fs, http, or Windows shared memory (shm) datasource and return its live TopicEnvelope payload",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["builtin", "fs", "http"] },
+                    "kind": { "type": "string", "enum": ["builtin", "fs", "http", "shm"] },
                     "topic": { "type": "string" },
                     "path": { "type": "string" },
                     "parser": { "type": "string" },
                     "url": { "type": "string" },
-                    "method": { "type": "string" }
+                    "method": { "type": "string" },
+                    "name": { "type": "string" },
+                    "maxBytes": { "type": "integer" }
                 },
                 "required": ["kind"]
             }
@@ -317,6 +319,19 @@ fn mcp_tool_definitions() -> Value {
             "inputSchema": { "type": "object" }
         },
         {
+            "name": "data_push",
+            "description": "Push a transient event or structured payload onto a named topic with optional TTL expiry",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string" },
+                    "data": {},
+                    "ttlMs": { "type": "integer" }
+                },
+                "required": ["topic", "data"]
+            }
+        },
+        {
             "name": "execute_code",
             "description": "Run a confined QuickJS-NG Codemode script with access to the Proxy-backed `engine` API",
             "inputSchema": {
@@ -347,6 +362,14 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                     let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
                     let parser = args.get("parser").and_then(|v| v.as_str());
                     fetch_http_source("http-test", url, method, &BTreeMap::new(), parser)
+                }
+                "shm" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing `name`")?;
+                    let max_bytes = args
+                        .get("maxBytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    read_shm_source("shm-test", name, max_bytes)
                 }
                 _ => {
                     let topic = args
@@ -432,6 +455,12 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
         "theme_set" => {
             let v = PipeClient::new(&cfg.pipe_name)
                 .call_blocking("theme.set", args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
+        "data_push" => {
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking("data.push", args)
                 .map_err(|e| e.to_string())?;
             Ok(text_tool_result(&v))
         }

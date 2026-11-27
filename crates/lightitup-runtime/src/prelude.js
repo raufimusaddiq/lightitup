@@ -9,11 +9,19 @@ globalThis.__lightitup_state_store = globalThis.__lightitup_state_store || {};
 globalThis.__lightitup_persisted_store = globalThis.__lightitup_persisted_store || {};
 globalThis.__lightitup_hook_idx = 0;
 
+function __pushLog(line) {
+  const logs = globalThis.__lightitup_logs;
+  if (logs.length >= 200) {
+    logs.shift();
+  }
+  logs.push(line);
+}
+
 globalThis.console = {
-  log: (...args) => globalThis.__lightitup_logs.push(args.map(__fmtLog).join(" ")),
-  info: (...args) => globalThis.__lightitup_logs.push(args.map(__fmtLog).join(" ")),
-  warn: (...args) => globalThis.__lightitup_logs.push("[warn] " + args.map(__fmtLog).join(" ")),
-  error: (...args) => globalThis.__lightitup_logs.push("[error] " + args.map(__fmtLog).join(" ")),
+  log: (...args) => __pushLog(args.map(__fmtLog).join(" ")),
+  info: (...args) => __pushLog(args.map(__fmtLog).join(" ")),
+  warn: (...args) => __pushLog("[warn] " + args.map(__fmtLog).join(" ")),
+  error: (...args) => __pushLog("[error] " + args.map(__fmtLog).join(" ")),
 };
 
 function __fmtLog(v) {

@@ -9,16 +9,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lightitup_agent::{
     CodemodeConfig, McpServerConfig, execute_codemode, serve_mcp_http, serve_mcp_stdio,
 };
-use lightitup_daemon::{DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, default_data_dir, run_daemon};
+use lightitup_daemon::{
+    DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, default_data_dir, export_liup_bundle,
+    import_liup_bundle, run_daemon,
+};
 use lightitup_protocol::{
-    Anchor, BackdropMode, ClickThroughMode, MonitorTarget, SensorMockParams, WidgetInspectParams,
-    WidgetManifest, WidgetMoveParams, WidgetRollbackParams, WindowLayer,
+    Anchor, BackdropMode, ClickThroughMode, MonitorTarget, Rect, RuntimeKind, SensorMockParams,
+    WidgetInspectParams, WidgetManifest, WidgetMoveParams, WidgetRollbackParams, WindowLayer,
 };
 use lightitup_render::{D2dHeadlessRenderer, compute_layout};
-use lightitup_runtime::{JsRenderConfig, render_js_widget};
+use lightitup_runtime::{
+    JsRenderConfig, render_declarative_widget, render_js_widget, render_process_widget,
+};
 use lightitup_sources::{
     BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec, fetch_http_source,
-    list_builtin_topics, read_fs_source,
+    list_builtin_topics, read_fs_source, read_shm_source,
 };
 use lightitup_win::{build_doctor_report, list_monitors};
 use serde::Serialize;
@@ -52,10 +57,15 @@ enum Commands {
         #[command(subcommand)]
         cmd: SensorCmd,
     },
-    /// Test custom datasources (`fs`, `http`) standalone
+    /// Test custom datasources (`fs`, `http`, `shm`) standalone
     Source {
         #[command(subcommand)]
         cmd: SourceCmd,
+    },
+    /// Push TTL-scoped payloads onto named daemon datasource topics
+    Data {
+        #[command(subcommand)]
+        cmd: DataCmd,
     },
     /// Control the native LightItUp background desktop daemon
     Daemon {
@@ -182,6 +192,30 @@ enum SourceTestKind {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a Windows named shared-memory section (`OpenFileMappingW`)
+    Shm {
+        name: String,
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        #[arg(long, default_value = "shm-test")]
+        topic: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataCmd {
+    /// Push a JSON payload to a named topic on the live daemon (with optional TTL expiry)
+    Push {
+        topic: String,
+        #[arg(long)]
+        data: String,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -294,6 +328,22 @@ enum WidgetCmd {
     /// Close and remove a widget from the live desktop daemon
     Remove {
         id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Package a widget bundle directory into a portable `.liup` archive
+    Export {
+        dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract a `.liup` archive safely into a destination directory
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -554,7 +604,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
+                SourceTestKind::Shm {
+                    name,
+                    max_bytes,
+                    topic,
+                    json,
+                } => {
+                    let env = read_shm_source(&topic, &name, max_bytes);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&env)?);
+                    } else {
+                        println!(
+                            "{} [{:?}] ({}ms) -> {}",
+                            env.topic, env.status, env.latency_ms, env.data
+                        );
+                    }
+                }
             },
+        },
+        Commands::Data { cmd } => match cmd {
+            DataCmd::Push {
+                topic,
+                data,
+                ttl_ms,
+                json,
+            } => {
+                let parsed: Value = serde_json::from_str(&data)?;
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking(
+                    "data.push",
+                    json!({ "topic": topic, "data": parsed, "ttlMs": ttl_ms }),
+                )?;
+                print_value(&res, json)?;
+            }
         },
         Commands::Daemon { cmd } => match cmd {
             DaemonCmd::Run {
@@ -645,7 +727,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             WidgetCmd::Preview {
                 dir,
                 out,
-                tree,
+                tree: tree_file,
                 mocks,
                 json,
             } => {
@@ -676,21 +758,65 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     bus.set_mock(topic.trim(), val);
                 }
 
-                let js_out = render_js_widget(
-                    &source_code,
-                    &bus.snapshot_data_map(),
-                    &json!({}),
-                    &json!({}),
-                    &JsRenderConfig {
-                        entry_name: manifest.entry.clone(),
-                        ..Default::default()
-                    },
-                )?;
+                let eval_start = Instant::now();
+                let data_map = bus.snapshot_data_map();
+                let (tree, js_eval_ms, js_memory_bytes, console_logs) = match manifest.runtime {
+                    RuntimeKind::Js => {
+                        let js_out = render_js_widget(
+                            &source_code,
+                            &data_map,
+                            &json!({}),
+                            &json!({}),
+                            &JsRenderConfig {
+                                entry_name: manifest.entry.clone(),
+                                ..Default::default()
+                            },
+                        )?;
+                        (
+                            js_out.tree,
+                            js_out.eval_ms,
+                            js_out.js_memory_bytes,
+                            js_out.console_logs,
+                        )
+                    }
+                    RuntimeKind::Declarative => {
+                        let t = render_declarative_widget(
+                            &source_code,
+                            &manifest.entry,
+                            &data_map,
+                            &json!({}),
+                            &json!({}),
+                        )?;
+                        (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+                    }
+                    RuntimeKind::Process => {
+                        let t = render_process_widget(
+                            &manifest.id,
+                            &entry_path,
+                            Some(&dir),
+                            &data_map,
+                            &json!({}),
+                            Rect {
+                                x: 0,
+                                y: 0,
+                                width: manifest.window.width.ceil().max(1.0) as i32,
+                                height: manifest.window.height.ceil().max(1.0) as i32,
+                            },
+                            3000,
+                        )?;
+                        (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+                    }
+                    RuntimeKind::Webview => {
+                        return Err(
+                            "runtime = \"webview\" cannot be headlessly previewed via Direct2D".into(),
+                        );
+                    }
+                };
 
                 let render_start = Instant::now();
                 let renderer = D2dHeadlessRenderer::new()?;
                 let layout = compute_layout(
-                    &js_out.tree,
+                    &tree,
                     manifest.window.width,
                     manifest.window.height,
                     &renderer,
@@ -707,7 +833,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 fs::write(&out, &png_bytes)?;
 
-                let tree_path_str = if let Some(tree_path) = &tree {
+                let tree_path_str = if let Some(tree_path) = &tree_file {
                     if let Some(parent) = tree_path.parent()
                         && !parent.as_os_str().is_empty()
                     {
@@ -725,13 +851,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     tree_path: tree_path_str,
                     width,
                     height,
-                    js_eval_ms: js_out.eval_ms,
+                    js_eval_ms,
                     render_ms,
-                    js_memory_bytes: js_out.js_memory_bytes,
+                    js_memory_bytes,
                     clipped_nodes: layout.report.clipped_nodes,
                     zero_sized_nodes: layout.report.zero_sized_nodes,
                     warnings: layout.report.warnings,
-                    console_logs: js_out.console_logs,
+                    console_logs,
                 };
 
                 if json {
@@ -828,6 +954,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let client = PipeClient::new(&pipe);
                 let res = client.call_blocking("widget.remove", json!({ "id": id }))?;
                 print_value(&res, json)?;
+            }
+            WidgetCmd::Export { dir, out, json } => {
+                let report = export_liup_bundle(&dir, &out)?;
+                print_value(&serde_json::to_value(report)?, json)?;
+            }
+            WidgetCmd::Import {
+                file,
+                out_dir,
+                json,
+            } => {
+                let report = import_liup_bundle(&file, &out_dir)?;
+                print_value(&serde_json::to_value(report)?, json)?;
             }
         },
         Commands::Sdk { cmd } => match cmd {

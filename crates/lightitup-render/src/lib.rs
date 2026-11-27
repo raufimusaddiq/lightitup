@@ -10,7 +10,7 @@ pub mod style_parser;
 
 pub use color::{GradientStop, PaintFill, Rgba, ShadowSpec, parse_box_shadow, parse_color, parse_paint};
 pub use composition::{CompositionEngine, WidgetCompositionSurface};
-pub use d2d_headless::D2dHeadlessRenderer;
+pub use d2d_headless::{D2dHeadlessRenderer, DWriteTextMeasurer};
 pub use layout::{ComputedLayout, NodeHitRegion, TextMeasurer, compute_layout};
 pub use spring::{SpringSpec, SpringState};
 pub use style_parser::{merge_styles, parse_class_list, resolve_node_style};

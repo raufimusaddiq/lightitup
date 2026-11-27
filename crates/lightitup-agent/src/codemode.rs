@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
 use lightitup_sources::{
-    BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source,
+    BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source, read_shm_source,
 };
 use lightitup_win::{discover_desktop_icons_host, list_monitors};
 use rquickjs::{Context, Function, Runtime};
@@ -52,7 +52,7 @@ globalThis.console = {
 
 const __SCHEMA = {
   desktop: ["context"],
-  sources: ["list", "read", "test"],
+  sources: ["list", "read", "test", "push"],
   widgets: ["list", "upsert", "move", "reload", "rollback", "remove", "inspect", "previewDraft"],
   theme: ["get", "set"],
   daemon: ["status", "editMode"],
@@ -121,6 +121,15 @@ globalThis.engine = new Proxy({}, {
 });
 "#;
 
+struct CodemodeRuntimeGuard<'a>(&'a Runtime);
+
+impl Drop for CodemodeRuntimeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_interrupt_handler(None);
+        self.0.run_gc();
+    }
+}
+
 /// Executes an agent-authored Codemode script in a confined QuickJS-NG sandbox.
 pub fn execute_codemode(script: &str, cfg: &CodemodeConfig) -> Result<CodemodeOutput, String> {
     let start = Instant::now();
@@ -138,6 +147,7 @@ pub fn execute_codemode(script: &str, cfg: &CodemodeConfig) -> Result<CodemodeOu
             false
         }
     })));
+    let _rt_guard = CodemodeRuntimeGuard(&rt);
 
     let pipe_name = cfg.pipe_name.clone();
     let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context init failed: {e}"))?;
@@ -283,6 +293,17 @@ fn dispatch_host_call(
                     let parser = args.get("parser").and_then(|v| v.as_str());
                     fetch_http_source("http-test", url, method, &BTreeMap::new(), parser)
                 }
+                "shm" => {
+                    let name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .ok_or("sources.test(shm) requires `name`")?;
+                    let max_bytes = args
+                        .get("maxBytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    read_shm_source("shm-test", name, max_bytes)
+                }
                 _ => {
                     let topic = args
                         .get("topic")
@@ -294,6 +315,9 @@ fn dispatch_host_call(
             };
             serde_json::to_value(env).map_err(|e| e.to_string())
         }
+        ("sources", "push") => PipeClient::new(pipe_name)
+            .call_blocking("data.push", args)
+            .map_err(|e| e.to_string()),
         ("widgets", "previewDraft") => {
             let req: DraftPreviewRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid previewDraft args: {e}"))?;

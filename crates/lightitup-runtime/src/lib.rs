@@ -1,9 +1,18 @@
-//! Widget runtime adapters (confined QuickJS-NG + `oxc` TSX micro-runtime).
+//! Widget runtime adapters:
+//! - Tier 1: Confined QuickJS-NG + `oxc` TSX micro-runtime (`js_runtime`)
+//! - Tier 2: Polyglot external process NDJSON stdio runtime (`process_runtime`)
+//! - Tier 3: Zero-VM declarative JSON/TOML template runtime (`declarative`)
 
+pub mod declarative;
 pub mod js_runtime;
+pub mod process_runtime;
 pub mod transpile;
 
-pub use js_runtime::{JsRenderConfig, JsRenderOutput, render_js_widget};
+pub use declarative::render_declarative_widget;
+pub use js_runtime::{
+    JsRenderConfig, JsRenderOutput, render_js_widget, render_pretranspiled_js_widget,
+};
+pub use process_runtime::{render_process_widget, resolve_process_command};
 pub use transpile::transpile_tsx;
 
 use thiserror::Error;
@@ -14,6 +23,10 @@ pub enum RuntimeError {
     Transpile(String),
     #[error("QuickJS execution error: {0}")]
     Js(String),
+    #[error("declarative template error: {0}")]
+    Declarative(String),
+    #[error("process widget error: {0}")]
+    Process(String),
     #[error("widget scene JSON error: {0}")]
     Scene(#[from] serde_json::Error),
 }

@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    ID2D1DeviceContext,
+    ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::WinRT::Composition::{
@@ -218,12 +218,13 @@ impl CompositionEngine {
         children.InsertAtTop(&fg_visual)?;
 
         Ok(WidgetCompositionSurface {
-            _target: target,
+            target,
             root,
             backdrop_visual,
             clip_geom,
             fg_visual,
             drawing_surface,
+            cached_bitmap: None,
             width: width.max(1),
             height: height.max(1),
             backdrop,
@@ -260,7 +261,8 @@ impl CompositionEngine {
         }
     }
 
-    /// Presents `layout` onto `surface` via GPU-only Direct2D bitmap draw (zero CPU readback).
+    /// Presents `layout` onto `surface` via GPU-only Direct2D bitmap reuse (zero per-frame GPU
+    /// allocation churn and zero CPU readback).
     pub fn present(
         &self,
         surface: &mut WidgetCompositionSurface,
@@ -269,7 +271,23 @@ impl CompositionEngine {
         backdrop: BackdropMode,
     ) -> Result<(), RenderError> {
         let _guard = renderer.lock_multithread();
-        let (bitmap, w, h) = renderer.render_to_gpu_bitmap(layout)?;
+        let w = layout.width.ceil().max(1.0) as u32;
+        let h = layout.height.ceil().max(1.0) as u32;
+
+        // Reuse the GPU target bitmap when widget dimensions are unchanged.
+        let need_new_bitmap = match &surface.cached_bitmap {
+            Some((_, bw, bh)) => *bw != w || *bh != h,
+            None => true,
+        };
+        if need_new_bitmap {
+            let bmp = renderer.create_gpu_bitmap(w, h)?;
+            surface.cached_bitmap = Some((bmp, w, h));
+        }
+        let (bitmap, _, _) = surface
+            .cached_bitmap
+            .as_ref()
+            .expect("cached bitmap populated above");
+        renderer.paint_into_gpu_bitmap(bitmap, layout)?;
 
         if surface.width != w || surface.height != h {
             let interop: ICompositionDrawingSurfaceInterop = surface.drawing_surface.cast()?;
@@ -304,7 +322,7 @@ impl CompositionEngine {
 
         let interop: ICompositionDrawingSurfaceInterop = surface.drawing_surface.cast()?;
         let mut offset = POINT::default();
-        // SAFETY: Shared ID2D1Device renders GPU bitmap directly into the Composition surface.
+        // SAFETY: Shared ID2D1Device renders cached GPU bitmap directly into Composition surface.
         unsafe {
             let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             ctx.SetTransform(&Matrix3x2::identity());
@@ -321,7 +339,7 @@ impl CompositionEngine {
                 bottom: offset.y as f32 + h as f32,
             };
             ctx.DrawBitmap(
-                &bitmap,
+                bitmap,
                 Some(&dest),
                 1.0,
                 D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -335,15 +353,33 @@ impl CompositionEngine {
     }
 }
 
-/// Per-widget `Windows.UI.Composition` visual tree & drawing surface.
+/// Per-widget `Windows.UI.Composition` visual tree & drawing surface with deterministic
+/// server-side WinRT `Close()` teardown on drop.
 pub struct WidgetCompositionSurface {
-    _target: DesktopWindowTarget,
+    target: DesktopWindowTarget,
     root: ContainerVisual,
     backdrop_visual: SpriteVisual,
     clip_geom: CompositionRoundedRectangleGeometry,
     fg_visual: SpriteVisual,
     drawing_surface: CompositionDrawingSurface,
+    cached_bitmap: Option<(ID2D1Bitmap1, u32, u32)>,
     width: u32,
     height: u32,
     backdrop: BackdropMode,
+}
+
+impl Drop for WidgetCompositionSurface {
+    fn drop(&mut self) {
+        self.cached_bitmap = None;
+        let _ = self.target.SetRoot(None);
+        if let Ok(children) = self.root.Children() {
+            let _ = children.RemoveAll();
+        }
+        let _ = self.drawing_surface.Close();
+        let _ = self.fg_visual.Close();
+        let _ = self.backdrop_visual.Close();
+        let _ = self.clip_geom.Close();
+        let _ = self.root.Close();
+        let _ = self.target.Close();
+    }
 }

@@ -1,11 +1,17 @@
 //! LightItUp core desktop widget daemon: STA Win32 + `Windows.UI.Composition` UI thread,
-//! Tokio Named Pipe JSON-RPC server, HMR file watcher, revision snapshots, and state persistence.
+//! Tokio Named Pipe JSON-RPC server, HMR file watcher, revision snapshots, `.liup` archives,
+//! and state persistence.
 
+pub mod bundle;
 pub mod engine;
 pub mod ipc;
 pub mod state;
 pub mod ui_thread;
 
+pub use bundle::{
+    BUNDLE_FORMAT, BundleFileEntry, BundleReport, LiupBundleArchive, export_liup_bundle,
+    import_liup_bundle,
+};
 pub use engine::{DaemonConfig, run_daemon};
 pub use ipc::PipeClient;
 pub use state::{

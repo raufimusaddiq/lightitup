@@ -3,9 +3,11 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use lightitup_protocol::{LayoutTreeReport, WidgetManifest};
+use lightitup_protocol::{LayoutTreeReport, Rect, RuntimeKind, WidgetManifest};
 use lightitup_render::{D2dHeadlessRenderer, compute_layout};
-use lightitup_runtime::{JsRenderConfig, render_js_widget};
+use lightitup_runtime::{
+    JsRenderConfig, render_declarative_widget, render_js_widget, render_process_widget,
+};
 use lightitup_sources::{BuiltinCollector, TopicBus, encode_b64, evaluate_source_spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,51 +56,55 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
     let mut bus = TopicBus::new();
     let mut collector = BuiltinCollector::new();
 
-    let (widget_id, entry_name, source_code, viewport_w, viewport_h) = if let Some(dir_str) =
-        &req.dir
-    {
-        let dir = Path::new(dir_str);
-        let manifest_str = fs::read_to_string(dir.join("widget.toml"))
-            .map_err(|e| format!("failed to read `{}/widget.toml`: {e}", dir.display()))?;
-        let manifest = WidgetManifest::from_toml_str(&manifest_str).map_err(|e| e.to_string())?;
-        let code = if let Some(inline) = &req.code {
-            inline.clone()
+    let (widget_id, runtime_kind, base_dir, entry_name, source_code, viewport_w, viewport_h) =
+        if let Some(dir_str) = &req.dir {
+            let dir = Path::new(dir_str);
+            let manifest_str = fs::read_to_string(dir.join("widget.toml"))
+                .map_err(|e| format!("failed to read `{}/widget.toml`: {e}", dir.display()))?;
+            let manifest =
+                WidgetManifest::from_toml_str(&manifest_str).map_err(|e| e.to_string())?;
+            let code = if let Some(inline) = &req.code {
+                inline.clone()
+            } else {
+                fs::read_to_string(dir.join(&manifest.entry))
+                    .map_err(|e| format!("failed to read `{}`: {e}", manifest.entry))?
+            };
+            for src in &manifest.sources {
+                bus.publish(evaluate_source_spec(src, &mut collector, Some(dir)));
+            }
+            for perm in &manifest.permissions.sources {
+                if bus.get_data(perm).is_none() && perm.starts_with("system.") {
+                    bus.publish(collector.read(perm));
+                }
+            }
+            (
+                manifest.id,
+                manifest.runtime,
+                Some(dir.to_path_buf()),
+                manifest.entry,
+                code,
+                req.width.unwrap_or(manifest.window.width),
+                req.height.unwrap_or(manifest.window.height),
+            )
+        } else if let Some(code) = &req.code {
+            // Pre-populate core builtin sensors for zero-manifest inline drafts.
+            for topic in ["system.time", "system.cpu", "system.memory"] {
+                if !req.mocks.contains_key(topic) {
+                    bus.publish(collector.read(topic));
+                }
+            }
+            (
+                "draft-widget".to_string(),
+                RuntimeKind::Js,
+                None,
+                "draft.tsx".to_string(),
+                code.clone(),
+                req.width.unwrap_or(360.0),
+                req.height.unwrap_or(180.0),
+            )
         } else {
-            fs::read_to_string(dir.join(&manifest.entry))
-                .map_err(|e| format!("failed to read `{}`: {e}", manifest.entry))?
+            return Err("provide either `dir` or `code` for widget preview".into());
         };
-        for src in &manifest.sources {
-            bus.publish(evaluate_source_spec(src, &mut collector, Some(dir)));
-        }
-        for perm in &manifest.permissions.sources {
-            if bus.get_data(perm).is_none() && perm.starts_with("system.") {
-                bus.publish(collector.read(perm));
-            }
-        }
-        (
-            manifest.id,
-            manifest.entry,
-            code,
-            req.width.unwrap_or(manifest.window.width),
-            req.height.unwrap_or(manifest.window.height),
-        )
-    } else if let Some(code) = &req.code {
-        // Pre-populate core builtin sensors for zero-manifest inline drafts.
-        for topic in ["system.time", "system.cpu", "system.memory"] {
-            if !req.mocks.contains_key(topic) {
-                bus.publish(collector.read(topic));
-            }
-        }
-        (
-            "draft-widget".to_string(),
-            "draft.tsx".to_string(),
-            code.clone(),
-            req.width.unwrap_or(360.0),
-            req.height.unwrap_or(180.0),
-        )
-    } else {
-        return Err("provide either `dir` or `code` for widget preview".into());
-    };
 
     for (topic, val) in &req.mocks {
         bus.set_mock(topic.clone(), val.clone());
@@ -111,21 +117,68 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
             .collect(),
     );
 
-    let js_out = render_js_widget(
-        &source_code,
-        &bus.snapshot_data_map(),
-        &theme_val,
-        &json!({}),
-        &JsRenderConfig {
-            entry_name,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let data_map = bus.snapshot_data_map();
+    let eval_start = Instant::now();
+    let (tree, js_eval_ms, js_memory_bytes, console_logs) = match runtime_kind {
+        RuntimeKind::Js => {
+            let js_out = render_js_widget(
+                &source_code,
+                &data_map,
+                &theme_val,
+                &json!({}),
+                &JsRenderConfig {
+                    entry_name: entry_name.clone(),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            (
+                js_out.tree,
+                js_out.eval_ms,
+                js_out.js_memory_bytes,
+                js_out.console_logs,
+            )
+        }
+        RuntimeKind::Declarative => {
+            let t = render_declarative_widget(
+                &source_code,
+                &entry_name,
+                &data_map,
+                &theme_val,
+                &json!({}),
+            )
+            .map_err(|e| e.to_string())?;
+            (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+        }
+        RuntimeKind::Process => {
+            let dir_ref = base_dir
+                .as_deref()
+                .ok_or("process runtime preview requires `dir`")?;
+            let t = render_process_widget(
+                &widget_id,
+                &dir_ref.join(&entry_name),
+                Some(dir_ref),
+                &data_map,
+                &json!({}),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: viewport_w.ceil().max(1.0) as i32,
+                    height: viewport_h.ceil().max(1.0) as i32,
+                },
+                3000,
+            )
+            .map_err(|e| e.to_string())?;
+            (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+        }
+        RuntimeKind::Webview => {
+            return Err("runtime = \"webview\" cannot be headlessly previewed via Direct2D".into());
+        }
+    };
 
     let render_start = Instant::now();
     let renderer = D2dHeadlessRenderer::new().map_err(|e| e.to_string())?;
-    let layout = compute_layout(&js_out.tree, viewport_w, viewport_h, &renderer)
+    let layout = compute_layout(&tree, viewport_w, viewport_h, &renderer)
         .map_err(|e| e.to_string())?;
     let width = layout.width.ceil().max(1.0) as u32;
     let height = layout.height.ceil().max(1.0) as u32;
@@ -158,11 +211,11 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
             widget_id,
             width,
             height,
-            js_eval_ms: js_out.eval_ms,
+            js_eval_ms,
             render_ms,
-            js_memory_bytes: js_out.js_memory_bytes,
+            js_memory_bytes,
             tree: layout.report,
-            console_logs: js_out.console_logs,
+            console_logs,
             out_path: saved_path,
             png_base64,
         },

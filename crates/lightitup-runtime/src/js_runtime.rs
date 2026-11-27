@@ -37,7 +37,16 @@ pub struct JsRenderOutput {
     pub eval_ms: f64,
 }
 
-/// Executes a TSX/JSX/JS widget inside a confined QuickJS-NG VM with memory & CPU limits.
+struct RuntimeGuard<'a>(&'a Runtime);
+
+impl Drop for RuntimeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_interrupt_handler(None);
+        self.0.run_gc();
+    }
+}
+
+/// Executes a TSX/JSX/JS widget by first transpiling with `oxc` then running in QuickJS-NG.
 pub fn render_js_widget(
     source_code: &str,
     sources: &BTreeMap<String, Value>,
@@ -46,7 +55,18 @@ pub fn render_js_widget(
     cfg: &JsRenderConfig,
 ) -> Result<JsRenderOutput, RuntimeError> {
     let transpiled = transpile_tsx(source_code, &cfg.entry_name)?;
+    render_pretranspiled_js_widget(&transpiled, sources, theme, widget_config, cfg)
+}
 
+/// Executes pre-transpiled ES2020 JavaScript inside a confined QuickJS-NG VM with memory & CPU
+/// limits and explicit `run_gc()` cleanup on every exit path.
+pub fn render_pretranspiled_js_widget(
+    transpiled: &str,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    cfg: &JsRenderConfig,
+) -> Result<JsRenderOutput, RuntimeError> {
     let rt = Runtime::new().map_err(|e| RuntimeError::Js(e.to_string()))?;
     rt.set_memory_limit(cfg.memory_limit_bytes);
     rt.set_max_stack_size(512 * 1024);
@@ -64,6 +84,7 @@ pub fn render_js_widget(
             false
         }
     })));
+    let _rt_guard = RuntimeGuard(&rt);
 
     let ctx = Context::full(&rt).map_err(|e| RuntimeError::Js(e.to_string()))?;
 
@@ -100,7 +121,7 @@ pub fn render_js_widget(
         Ok((tree_str, logs_str))
     })?;
 
-    rt.set_interrupt_handler(None);
+    rt.run_gc();
     let mem = rt.memory_usage().memory_used_size.max(0) as usize;
     let eval_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -182,5 +203,37 @@ export default function Hang() {
         let err = render_js_widget(js, &BTreeMap::new(), &json!({}), &json!({}), &cfg)
             .expect_err("infinite loop should abort");
         assert!(err.to_string().contains("timeout") || err.to_string().contains("interrupted"));
+    }
+
+    #[test]
+    fn soak_test_repeated_js_evals_stay_bounded() {
+        let tsx = r#"
+export default function SoakWidget() {
+  const t = useSource("system.time");
+  return (
+    <div style={{ width: 200, height: 80 }}>
+      <span style={{ fontSize: 20 }}>{t?.timeHm ?? "00:00"}</span>
+    </div>
+  );
+}
+"#;
+        let compiled = transpile_tsx(tsx, "soak.tsx").expect("transpile");
+        let mut sources = BTreeMap::new();
+        for i in 0..100u32 {
+            sources.insert("system.time".to_string(), json!({ "timeHm": format!("09:{:02}", i % 60) }));
+            let out = render_pretranspiled_js_widget(
+                &compiled,
+                &sources,
+                &json!({}),
+                &json!({}),
+                &JsRenderConfig::default(),
+            )
+            .expect("eval should succeed");
+            assert!(
+                out.js_memory_bytes < 2 * 1024 * 1024,
+                "JS heap exceeded 2 MB bound: {} bytes",
+                out.js_memory_bytes
+            );
+        }
     }
 }

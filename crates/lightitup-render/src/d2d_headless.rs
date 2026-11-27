@@ -151,16 +151,12 @@ impl D2dHeadlessRenderer {
         MultithreadGuard(&self.multithread)
     }
 
-    /// Renders `layout` into a GPU-resident premultiplied BGRA `ID2D1Bitmap1` on the shared
-    /// `ID2D1Device`, allowing zero-CPU-readback presentation onto `Windows.UI.Composition`
-    /// drawing surfaces.
-    pub(crate) fn render_to_gpu_bitmap(
+    /// Allocates a GPU-resident premultiplied BGRA `ID2D1Bitmap1` target on the shared `ID2D1Device`.
+    pub(crate) fn create_gpu_bitmap(
         &self,
-        layout: &ComputedLayout,
-    ) -> Result<(ID2D1Bitmap1, u32, u32), RenderError> {
-        let width = layout.width.ceil().max(1.0) as u32;
-        let height = layout.height.ceil().max(1.0) as u32;
-
+        width: u32,
+        height: u32,
+    ) -> Result<ID2D1Bitmap1, RenderError> {
         let pixel_format = D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -172,13 +168,23 @@ impl D2dHeadlessRenderer {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             colorContext: ManuallyDrop::new(None),
         };
+        let size = D2D_SIZE_U {
+            width: width.max(1),
+            height: height.max(1),
+        };
+        // SAFETY: Valid D2D1DeviceContext and bitmap properties.
+        Ok(unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &target_props)? })
+    }
 
-        let size = D2D_SIZE_U { width, height };
-        // SAFETY: Caller holds `lock_multithread` or executes on the owning device context.
-        let target = unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &target_props)? };
-
+    /// Paints `layout` into an existing GPU `ID2D1Bitmap1` without allocating a new GPU texture.
+    pub(crate) fn paint_into_gpu_bitmap(
+        &self,
+        target: &ID2D1Bitmap1,
+        layout: &ComputedLayout,
+    ) -> Result<(), RenderError> {
+        // SAFETY: Caller holds `lock_multithread` or executes exclusively on the owning device context.
         unsafe {
-            self.d2d_ctx.SetTarget(&target);
+            self.d2d_ctx.SetTarget(target);
             self.d2d_ctx.BeginDraw();
             self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -195,7 +201,18 @@ impl D2dHeadlessRenderer {
         }
         paint_res?;
         end_res?;
+        Ok(())
+    }
 
+    /// Renders `layout` into a newly allocated GPU-resident premultiplied BGRA `ID2D1Bitmap1`.
+    pub(crate) fn render_to_gpu_bitmap(
+        &self,
+        layout: &ComputedLayout,
+    ) -> Result<(ID2D1Bitmap1, u32, u32), RenderError> {
+        let width = layout.width.ceil().max(1.0) as u32;
+        let height = layout.height.ceil().max(1.0) as u32;
+        let target = self.create_gpu_bitmap(width, height)?;
+        self.paint_into_gpu_bitmap(&target, layout)?;
         Ok((target, width, height))
     }
 
@@ -1002,47 +1019,6 @@ impl D2dHeadlessRenderer {
         }
     }
 
-    fn create_text_format(&self, style: &StyleProps) -> Result<IDWriteTextFormat, RenderError> {
-        let family = style.font_family.as_deref().unwrap_or("Segoe UI");
-        let family_u16: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
-        let locale_u16: Vec<u16> = "en-US".encode_utf16().chain(Some(0)).collect();
-        let font_size = style.font_size.unwrap_or(14.0).max(1.0);
-        let weight = map_font_weight(style.font_weight.as_ref());
-
-        let fmt = unsafe {
-            self.dwrite_factory.CreateTextFormat(
-                PCWSTR(family_u16.as_ptr()),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_size,
-                PCWSTR(locale_u16.as_ptr()),
-            )?
-        };
-
-        let align = match style.text_align.as_deref() {
-            Some("center") => DWRITE_TEXT_ALIGNMENT_CENTER,
-            Some("right") => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
-        };
-        unsafe {
-            fmt.SetTextAlignment(align)?;
-            if style.max_lines == Some(1) {
-                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                let ellipsis = self.dwrite_factory.CreateEllipsisTrimmingSign(&fmt)?;
-                let trimming = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                fmt.SetTrimming(&trimming, &ellipsis)?;
-            }
-        }
-
-        Ok(fmt)
-    }
-
     fn create_text_layout(
         &self,
         text: &str,
@@ -1050,38 +1026,127 @@ impl D2dHeadlessRenderer {
         max_width: f32,
         max_height: f32,
     ) -> Result<IDWriteTextLayout, RenderError> {
-        let fmt = self.create_text_format(style)?;
-        let text_u16: Vec<u16> = text.encode_utf16().collect();
-        let layout = unsafe {
-            self.dwrite_factory.CreateTextLayout(
-                &text_u16,
-                &fmt,
-                max_width.max(1.0),
-                max_height.max(1.0),
-            )?
-        };
-        Ok(layout)
+        build_text_layout(&self.dwrite_factory, text, style, max_width, max_height)
+    }
+}
+
+/// Lightweight DirectWrite-only `TextMeasurer` requiring zero D3D11 or Direct2D device
+/// allocation — used by the async daemon thread so the entire process keeps a single GPU device.
+pub struct DWriteTextMeasurer {
+    dwrite_factory: IDWriteFactory,
+}
+
+impl DWriteTextMeasurer {
+    pub fn new() -> Result<Self, RenderError> {
+        // SAFETY: Initializes shared COM MTA and a lightweight DirectWrite factory.
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                hr.ok()?;
+            }
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            Ok(Self { dwrite_factory })
+        }
+    }
+}
+
+impl TextMeasurer for DWriteTextMeasurer {
+    fn measure_text(&self, text: &str, style: &StyleProps, max_width: Option<f32>) -> (f32, f32) {
+        measure_with_dwrite(&self.dwrite_factory, text, style, max_width)
     }
 }
 
 impl TextMeasurer for D2dHeadlessRenderer {
     fn measure_text(&self, text: &str, style: &StyleProps, max_width: Option<f32>) -> (f32, f32) {
-        if text.is_empty() {
-            return (0.0, style.font_size.unwrap_or(14.0) * 1.2);
-        }
-        let max_w = max_width.unwrap_or(4096.0).max(1.0);
-        if let Ok(layout) = self.create_text_layout(text, style, max_w, 4096.0) {
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-                return (
-                    metrics.widthIncludingTrailingWhitespace.ceil(),
-                    metrics.height.ceil(),
-                );
-            }
-        }
-        let fs = style.font_size.unwrap_or(14.0);
-        (text.len() as f32 * fs * 0.55, fs * 1.25)
+        measure_with_dwrite(&self.dwrite_factory, text, style, max_width)
     }
+}
+
+fn build_text_format(
+    dwrite_factory: &IDWriteFactory,
+    style: &StyleProps,
+) -> Result<IDWriteTextFormat, RenderError> {
+    let family = style.font_family.as_deref().unwrap_or("Segoe UI");
+    let family_u16: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+    let locale_u16: Vec<u16> = "en-US".encode_utf16().chain(Some(0)).collect();
+    let font_size = style.font_size.unwrap_or(14.0).max(1.0);
+    let weight = map_font_weight(style.font_weight.as_ref());
+
+    let fmt = unsafe {
+        dwrite_factory.CreateTextFormat(
+            PCWSTR(family_u16.as_ptr()),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size,
+            PCWSTR(locale_u16.as_ptr()),
+        )?
+    };
+
+    let align = match style.text_align.as_deref() {
+        Some("center") => DWRITE_TEXT_ALIGNMENT_CENTER,
+        Some("right") => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+    };
+    unsafe {
+        fmt.SetTextAlignment(align)?;
+        if style.max_lines == Some(1) {
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = dwrite_factory.CreateEllipsisTrimmingSign(&fmt)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            fmt.SetTrimming(&trimming, &ellipsis)?;
+        }
+    }
+
+    Ok(fmt)
+}
+
+fn build_text_layout(
+    dwrite_factory: &IDWriteFactory,
+    text: &str,
+    style: &StyleProps,
+    max_width: f32,
+    max_height: f32,
+) -> Result<IDWriteTextLayout, RenderError> {
+    let fmt = build_text_format(dwrite_factory, style)?;
+    let text_u16: Vec<u16> = text.encode_utf16().collect();
+    let layout = unsafe {
+        dwrite_factory.CreateTextLayout(
+            &text_u16,
+            &fmt,
+            max_width.max(1.0),
+            max_height.max(1.0),
+        )?
+    };
+    Ok(layout)
+}
+
+fn measure_with_dwrite(
+    dwrite_factory: &IDWriteFactory,
+    text: &str,
+    style: &StyleProps,
+    max_width: Option<f32>,
+) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, style.font_size.unwrap_or(14.0) * 1.2);
+    }
+    let max_w = max_width.unwrap_or(4096.0).max(1.0);
+    if let Ok(layout) = build_text_layout(dwrite_factory, text, style, max_w, 4096.0) {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+            return (
+                metrics.widthIncludingTrailingWhitespace.ceil(),
+                metrics.height.ceil(),
+            );
+        }
+    }
+    let fs = style.font_size.unwrap_or(14.0);
+    (text.len() as f32 * fs * 0.55, fs * 1.25)
 }
 
 fn create_d3d11_device() -> Result<(ID3D11Device, String), RenderError> {
@@ -1219,5 +1284,40 @@ mod tests {
             non_transparent_pixels > 500,
             "expected visible rendered pixels, found {non_transparent_pixels}"
         );
+    }
+
+    #[test]
+    fn soak_test_repeated_renders_reuse_memory_cleanly() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer should initialize");
+        let measurer = DWriteTextMeasurer::new().expect("DWrite measurer should initialize");
+        let bmp = renderer.create_gpu_bitmap(240, 90).expect("GPU bitmap should allocate");
+
+        for i in 0..100u32 {
+            let root = WidgetNode {
+                kind: NodeKind::Box,
+                class_name: Some("p-3 rounded-xl bg-black/70".into()),
+                style: StyleProps {
+                    width: Some(ScalarOrPx::Px(240.0)),
+                    height: Some(ScalarOrPx::Px(90.0)),
+                    ..Default::default()
+                },
+                children: vec![WidgetNode {
+                    kind: NodeKind::Text,
+                    text: Some(format!("tick-{i}")),
+                    style: StyleProps {
+                        font_size: Some(24.0),
+                        color: Some("#ffffff".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let computed = crate::compute_layout(&root, 240.0, 90.0, &measurer).expect("layout");
+            let _guard = renderer.lock_multithread();
+            renderer
+                .paint_into_gpu_bitmap(&bmp, &computed)
+                .expect("cached bitmap paint should succeed across 100 iterations");
+        }
     }
 }

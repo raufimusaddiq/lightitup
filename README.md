@@ -2,7 +2,7 @@
 
 **A native Windows desktop widget engine built in Rust** combining Rainmeter's ultra-light footprint and wallpaper-pinned ergonomics with JSX/TSX and polyglot authoring, universal custom datasources, and an agent-first Co-Design control plane.
 
-> **Status:** Active development. **Milestone 1A, 1B, and 2** (live Win32 desktop-pinned daemon, `Windows.UI.Composition` `HostBackdropBrush` frosted glass, Helper-Window `Win+D` Z-order stack, Named Pipe IPC, HMR file watcher, Direct2D/DirectWrite + Taffy renderer, `oxc` + QuickJS-NG micro-runtime, built-in + `fs`/`http` datasources, native MCP server, confined Codemode sandbox, Windows DPAPI secret vault, and shared `useTheme()` store) are implemented and passing tests. Milestone 3 (polyglot NDJSON `process` runtime, `shm`/`stream`/`push` sources, WASAPI FFT, opt-in WebView2) is next.
+> **Status:** Active development. **Milestone 1A, 1B, 2, and Milestone 3 Core** (live Win32 desktop daemon, single-GPU `Windows.UI.Composition` `HostBackdropBrush` frosted glass with cached bitmaps + `Close()` teardown, Helper-Window `Win+D` Z-order stack, Named Pipe IPC, zero-allocation idle tick fingerprinting, HMR file watcher, `oxc` + QuickJS-NG / polyglot `process` NDJSON / zero-VM `declarative` runtimes, `builtin`/`fs`/`http`/`shm`/`data.push` datasources, `.liup` archives, native MCP server, confined Codemode sandbox, DPAPI vault, and shared `useTheme()` store) are implemented and verified with automated memory-leak soak tests.
 
 <p align="center">
   <img src="examples/atelier-desk/preview.png" alt="Atelier Desk transparent frosted widget rendered natively by LightItUp Direct2D" width="780" />
@@ -56,8 +56,9 @@ cargo run -p lightitup-cli -- widget preview examples/atelier-desk `
   --tree target/atelier-desk.tree.json `
   --json
 
-# Test custom filesystem and WinHTTP datasources standalone
+# Test custom filesystem, WinHTTP, and Windows shared memory (`shm`) datasources standalone
 cargo run -p lightitup-cli -- source test fs examples/atelier-desk/notes.md --parser markdown-tasks --json
+cargo run -p lightitup-cli -- source test shm Local\\MySharedMem --max-bytes 256 --json
 cargo run -p lightitup-cli -- sensor read system.cpu --json
 ```
 
@@ -90,7 +91,10 @@ cargo run -p lightitup-cli -- mcp --http 127.0.0.1:7777 --token dev-secret
 # Run a confined QuickJS-NG Codemode script (`engine.*` Proxy sandbox)
 cargo run -p lightitup-cli -- exec --inline "return engine.desktop.context().monitors.length;" --json
 
-# Store user-scoped DPAPI encrypted secrets (`${secret:KEY}`) and shared theme tokens
+# Push TTL-scoped events, export/import `.liup` bundles, or update shared theme tokens
+cargo run -p lightitup-cli -- data push push.build --data '{"state":"passing"}' --ttl-ms 30000 --json
+cargo run -p lightitup-cli -- widget export examples/atelier-desk --out target/atelier-desk.liup --json
+cargo run -p lightitup-cli -- widget import target/atelier-desk.liup --out-dir target/imported-atelier --json
 cargo run -p lightitup-cli -- secret set OLLAMA_TOKEN "local-token"
 cargo run -p lightitup-cli -- theme set accent "#FF5A36" --json
 ```
@@ -113,11 +117,11 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, COM/WinRT thre
 | `lightitup-protocol` | `WidgetManifest`, `WidgetNode` scene IR, style structs, JSON-RPC / NDJSON schemas |
 | `lightitup-win` | Win32 desktop host (`SHELLDLL_DefView`), Helper-Window `Win+D` stack, anchor placement, `WM_NCHITTEST` click-through, fullscreen detection, System Tray |
 | `lightitup-render` | Taffy Flexbox/Grid layout, utility class & color parser, analytic springs, Direct2D / DirectWrite / `Windows.UI.Composition` live presenter + headless PNG |
-| `lightitup-sources` | Topic bus, mock overrides, built-in OS telemetry, `fs` (`raw`/`json`/`lines`/`markdown-tasks`), and native WinHTTP `http` datasources |
-| `lightitup-runtime` | `oxc` TypeScript/JSX transpiler + QuickJS-NG (`rquickjs`) JSX/DOM micro-runtime |
-| `lightitup-daemon` | STA UI thread + Tokio Named Pipe IPC (`\\.\pipe\lightitup`), HMR file watcher, revision snapshots, `state.json` persistence |
-| `lightitup-agent` | Agent SDK `.d.ts` / authoring guides, upcoming MCP server (`stdio` + HTTP), and confined Codemode |
-| `lightitup-cli` | Unified `lightitup` binary (`doctor`, `monitor`, `sensor`, `source`, `daemon`, `widget`, `sdk`) |
+| `lightitup-sources` | Topic bus (TTL expiry), mock overrides, built-in telemetry, `fs`, WinHTTP `http`, RAII `shm`, DPAPI secret vault |
+| `lightitup-runtime` | `oxc` + QuickJS-NG `js` micro-runtime, polyglot NDJSON `process` runtime, zero-VM `declarative` JSON/TOML runtime |
+| `lightitup-daemon` | Single-GPU STA UI + `DWriteTextMeasurer`, Named Pipe IPC, idle-skip HMR, snapshots, `.liup` bundles |
+| `lightitup-agent` | Agent SDK `.d.ts` / authoring guides, native MCP server (`stdio` + HTTP), confined Codemode |
+| `lightitup-cli` | Unified `lightitup` binary (`doctor`, `monitor`, `sensor`, `source`, `data`, `daemon`, `widget`, `mcp`, `exec`, `secret`, `theme`, `sdk`) |
 
 ---
 
@@ -143,11 +147,11 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, COM/WinRT thre
 - [x] Confined Codemode (`execute_code` / `lightitup exec`) with lazy `Proxy` namespaces, Levenshtein typo suggestions, and hard heap/CPU watchdogs
 - [x] Windows DPAPI secret vault (`${secret:...}` via `CryptProtectData`/`CryptUnprotectData`) and shared persistent `useTheme()` workspace store
 
-### Milestone 3 — Polyglot Runtimes & Full Windows Parity (Next)
-- [ ] External `process` NDJSON runtime (Python, PowerShell, Go/Rust) & zero-VM `declarative` TOML/JSON runtime
-- [ ] `shm` shared memory (`Uint8Array`/`DataView`), `stream` (WebSocket/SSE), `script` transformers, `push` webhooks
-- [ ] Expanded Windows providers (WASAPI loopback `audio.fft`, GPU, SMTC media, brightness, Wi-Fi/Bluetooth)
-- [ ] Lazy opt-in `webview` (shared WebView2 DirectComposition host, 0 MB when unused) & `.liup` bundle export/import
+### Milestone 3 — Polyglot Runtimes, Leak Hardening & Full Windows Parity
+- [x] External `process` NDJSON runtime (Python, PowerShell, Bun/Node, cmd, native executables with RAII child reap) & zero-VM `declarative` TOML/JSON runtime
+- [x] Generic Windows `shm` shared-memory datasource (`OpenFileMappingW` + `VirtualQuery` with RAII handle/view guards), TTL `data.push` topics, and `.liup` bundle export/import
+- [x] Single-GPU daemon (`DWriteTextMeasurer` + cached `ID2D1Bitmap1` + WinRT `.Close()` + zero-alloc idle ticks + QuickJS GC + watcher unwatch + automated memory-leak soak tests)
+- [ ] `stream` (WebSocket/SSE), `script` transformers, expanded Windows providers (WASAPI `audio.fft`, GPU, SMTC, brightness), and lazy opt-in `webview`
 
 ---
 

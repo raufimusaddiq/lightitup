@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use lightitup_protocol::TopicEnvelope;
 use serde_json::Value;
 
-/// Stores latest datasource envelopes alongside per-topic mock overrides for agent testing.
+/// Stores latest datasource envelopes alongside per-topic mock overrides and optional TTL expiry.
 #[derive(Debug, Default)]
 pub struct TopicBus {
     live: BTreeMap<String, TopicEnvelope>,
+    ttl_deadlines: BTreeMap<String, Instant>,
     mocks: BTreeMap<String, Value>,
 }
 
@@ -16,7 +18,39 @@ impl TopicBus {
     }
 
     pub fn publish(&mut self, env: TopicEnvelope) {
+        self.ttl_deadlines.remove(&env.topic);
         self.live.insert(env.topic.clone(), env);
+    }
+
+    /// Publishes a pushed topic payload with an optional time-to-live so transient events
+    /// automatically expire instead of accumulating in RAM.
+    pub fn publish_with_ttl(&mut self, env: TopicEnvelope, ttl_ms: Option<u64>) {
+        let topic = env.topic.clone();
+        self.live.insert(topic.clone(), env);
+        match ttl_ms {
+            Some(ms) if ms > 0 => {
+                self.ttl_deadlines
+                    .insert(topic, Instant::now() + Duration::from_millis(ms));
+            }
+            _ => {
+                self.ttl_deadlines.remove(&topic);
+            }
+        }
+    }
+
+    /// Removes expired TTL topics and returns the list of expired topic names.
+    pub fn prune_expired(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .ttl_deadlines
+            .iter()
+            .filter_map(|(k, &deadline)| if now >= deadline { Some(k.clone()) } else { None })
+            .collect();
+        for k in &expired {
+            self.ttl_deadlines.remove(k);
+            self.live.remove(k);
+        }
+        expired
     }
 
     pub fn set_mock(&mut self, topic: impl Into<String>, data: Value) {
@@ -76,5 +110,27 @@ mod tests {
 
         bus.clear_mock("system.cpu");
         assert_eq!(bus.get_data("system.cpu"), Some(&json!({ "usage": 12.0 })));
+    }
+
+    #[test]
+    fn ttl_expires_pushed_topics_cleanly() {
+        let mut bus = TopicBus::new();
+        bus.publish_with_ttl(
+            TopicEnvelope {
+                topic: "push.build".into(),
+                status: SourceStatus::Ok,
+                updated_at_ms: 1,
+                latency_ms: 0,
+                data: json!({ "state": "passing" }),
+                error: None,
+            },
+            Some(25),
+        );
+        assert!(bus.get_data("push.build").is_some());
+
+        std::thread::sleep(Duration::from_millis(40));
+        let expired = bus.prune_expired();
+        assert_eq!(expired, vec!["push.build".to_string()]);
+        assert!(bus.get_data("push.build").is_none());
     }
 }

@@ -111,6 +111,85 @@ export interface CanvasContext2D {
   radialGlow(cx: number, cy: number, rx: number, ry: number, opts?: { inner?: string; outer?: string }): void;
 }
 
+export type Primitive3D =
+  | "cube"
+  | "box"
+  | "sphere"
+  | "icosphere"
+  | "torus"
+  | "cylinder"
+  | "cone"
+  | "octahedron"
+  | "plane"
+  | "ring";
+
+export interface Camera3dSpec {
+  position?: [number, number, number];
+  target?: [number, number, number];
+  up?: [number, number, number];
+  fovDeg?: number;
+  near?: number;
+  far?: number;
+}
+
+export interface Light3dSpec {
+  position?: [number, number, number];
+  color?: string;
+  intensity?: number;
+  kind?: "directional" | "point";
+}
+
+export interface Mesh3dSpec {
+  primitive?: Primitive3D | string;
+  position?: [number, number, number];
+  rotationDeg?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: [number, number, number] | number;
+  color?: string;
+  emissive?: string;
+  metallic?: number;
+  roughness?: number;
+  opacity?: number;
+  wireframe?: boolean;
+  segments?: number;
+}
+
+export interface Shader3dSpec {
+  wgsl: string;
+  time?: number;
+  uniforms?: number[];
+  audioBands?: number[];
+}
+
+export interface Scene3dSpec {
+  clearColor?: string;
+  ambientColor?: string;
+  ambientIntensity?: number;
+  camera?: Camera3dSpec;
+  lights?: Light3dSpec[];
+  meshes?: Mesh3dSpec[];
+  shader?: Shader3dSpec | null;
+}
+
+export interface CanvasContext3D {
+  clear(color: string | null): void;
+  ambient(color?: string, intensity?: number): void;
+  camera(position: [number, number, number], target?: [number, number, number], opts?: Partial<Camera3dSpec>): void;
+  light(position: [number, number, number], opts?: Partial<Light3dSpec>): void;
+  mesh(primitive: Primitive3D | string, opts?: Omit<Mesh3dSpec, "primitive">): void;
+  cube(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  box(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  sphere(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  icosphere(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  torus(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  cylinder(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  cone(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  octahedron(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  plane(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  ring(opts?: Omit<Mesh3dSpec, "primitive">): void;
+  shader(wgsl: string, opts?: { time?: number; uniforms?: number[]; audioBands?: number[] }): void;
+}
+
 export declare function useSource(topic: "system.time"): TimeSourceData;
 export declare function useSource(topic: "system.cpu"): CpuSourceData;
 export declare function useSource(topic: "system.memory"): MemorySourceData;

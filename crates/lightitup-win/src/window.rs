@@ -46,6 +46,7 @@ pub enum MenuAction {
     ToggleEditMode,
     RemoveWidget,
     ReloadAll,
+    OpenShowcase,
     ExitDaemon,
 }
 

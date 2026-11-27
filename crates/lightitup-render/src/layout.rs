@@ -89,7 +89,12 @@ impl ComputedLayout {
                 .as_deref()
                 .map(|t| !t.is_empty())
                 .unwrap_or(false),
-            NodeKind::Canvas | NodeKind::Svg | NodeKind::Image | NodeKind::Slider | NodeKind::TextInput => true,
+            NodeKind::Canvas
+            | NodeKind::Canvas3d
+            | NodeKind::Svg
+            | NodeKind::Image
+            | NodeKind::Slider
+            | NodeKind::TextInput => true,
         };
 
         let opacity = node.style.opacity.unwrap_or(1.0);
@@ -200,7 +205,10 @@ pub fn compute_layout_with_interaction(
                                     height: h,
                                 }
                             }
-                            NodeKind::Canvas | NodeKind::Image | NodeKind::Svg => Size {
+                            NodeKind::Canvas
+                            | NodeKind::Canvas3d
+                            | NodeKind::Image
+                            | NodeKind::Svg => Size {
                                 width: item.node.width.unwrap_or(0.0),
                                 height: item.node.height.unwrap_or(0.0),
                             },
@@ -463,16 +471,20 @@ fn to_taffy_style(node: &WidgetNode, s: &StyleProps) -> Style {
 
     if let Some(w) = &s.width {
         out.size.width = to_dim(w);
-    } else if matches!(node.kind, NodeKind::Canvas | NodeKind::Image | NodeKind::Svg)
-        && let Some(w) = node.width
+    } else if matches!(
+        node.kind,
+        NodeKind::Canvas | NodeKind::Canvas3d | NodeKind::Image | NodeKind::Svg
+    ) && let Some(w) = node.width
     {
         out.size.width = Dimension::length(w);
     }
 
     if let Some(h) = &s.height {
         out.size.height = to_dim(h);
-    } else if matches!(node.kind, NodeKind::Canvas | NodeKind::Image | NodeKind::Svg)
-        && let Some(h) = node.height
+    } else if matches!(
+        node.kind,
+        NodeKind::Canvas | NodeKind::Canvas3d | NodeKind::Image | NodeKind::Svg
+    ) && let Some(h) = node.height
     {
         out.size.height = Dimension::length(h);
     }

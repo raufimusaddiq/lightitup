@@ -235,9 +235,9 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
                             "content": {
                                 "type": "text",
                                 "text": format!(
-                                    "Co-design a native Windows LightItUp widget for: {goal}.\n\
-                                     1. Call `desktop_context` to inspect monitors, DPI, and active widgets.\n\
-                                     2. Read `lightitup://sdk/widget.d.ts` if you need exact style/canvas signatures.\n\
+                                    "Co-design a native Windows 2D + 3D LightItUp widget for: {goal}.\n\
+                                     1. Call `desktop_context` and `render_capabilities` to inspect monitors, DPI, DX12 3D GPU support, and active widgets.\n\
+                                     2. Read `lightitup://sdk/widget.d.ts` if you need exact 2D (`<canvas>`) or 3D (`<canvas3d>`, `<scene3d>`, `<shader>`) signatures.\n\
                                      3. Use `widget_preview_draft` to render a headless PNG + layout tree and inspect for 0 clipped/zero-sized nodes.\n\
                                      4. Deploy with `widget_upsert` only after verifying the rendered PNG."
                                 )
@@ -294,7 +294,12 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "desktop_context",
-            "description": "Inspect Windows desktop host (SHELLDLL_DefView), monitors/DPI, and active widgets",
+            "description": "Inspect Windows desktop host (SHELLDLL_DefView), monitors/DPI, DX12 3D GPU capabilities, and active widgets",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "render_capabilities",
+            "description": "Inspect supported 2D Direct2D canvas primitives, 3D wgpu DX12 scene primitives, and WGSL shader uniforms",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -320,7 +325,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "widget_preview_draft",
-            "description": "Render a widget bundle directory or inline TSX draft headlessly via Direct2D and return the PNG image + layout tree report",
+            "description": "Render a 2D or 3D (<canvas3d>, <scene3d>, <shader>) widget bundle or inline TSX draft headlessly via Direct2D + wgpu DX12 and return the PNG image + layout tree report",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -533,6 +538,18 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
         "desktop_context" => {
             let ctx = build_desktop_context(&cfg.pipe_name);
             Ok(text_tool_result(&ctx))
+        }
+        "render_capabilities" => {
+            let caps = json!({
+                "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
+                "canvas3d": {
+                    "gpu": lightitup_render::probe_3d_gpu(),
+                    "tags": ["canvas3d", "scene3d", "shader", "camera", "light", "mesh"],
+                    "primitives": lightitup_render::SUPPORTED_3D_PRIMITIVES,
+                    "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) }",
+                }
+            });
+            Ok(text_tool_result(&caps))
         }
         "source_test" => {
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("builtin");

@@ -4,3 +4,8 @@
 !examples/**/*.png
 .env
 *.log
+*.pfx
+*.p12
+*.pvk
+*.key
+*.cer

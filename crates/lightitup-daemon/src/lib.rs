@@ -6,6 +6,7 @@ pub mod bundle;
 pub mod engine;
 pub mod ipc;
 pub mod policy;
+pub mod showcase;
 pub mod state;
 pub mod ui_thread;
 pub mod webhook;

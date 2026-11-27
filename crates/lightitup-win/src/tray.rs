@@ -19,7 +19,8 @@ pub const WM_APP_TRAY: u32 = 0x8000 + 41;
 const TRAY_UID: u32 = 1;
 const CMD_TRAY_EDIT_MODE: usize = 2001;
 const CMD_TRAY_RELOAD_ALL: usize = 2002;
-const CMD_TRAY_EXIT: usize = 2003;
+const CMD_TRAY_SHOWCASE: usize = 2003;
+const CMD_TRAY_EXIT: usize = 2004;
 
 /// Manages the native Windows System Tray icon (`Shell_NotifyIconW`) for `lightitup-daemon`.
 pub struct TrayIcon {
@@ -81,6 +82,7 @@ impl TrayIcon {
             } else {
                 w!("Enable Edit Mode (Drag Widgets)")
             };
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOWCASE, w!("Open Widget Showcase"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_EDIT_MODE, edit_label);
             let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_RELOAD_ALL, w!("Reload All Widgets"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -101,6 +103,7 @@ impl TrayIcon {
             let _ = DestroyMenu(menu);
 
             let action = match cmd.0 as usize {
+                CMD_TRAY_SHOWCASE => Some(MenuAction::OpenShowcase),
                 CMD_TRAY_EDIT_MODE => Some(MenuAction::ToggleEditMode),
                 CMD_TRAY_RELOAD_ALL => Some(MenuAction::ReloadAll),
                 CMD_TRAY_EXIT => Some(MenuAction::ExitDaemon),

@@ -10,6 +10,7 @@ pub enum NodeKind {
     Svg,
     Image,
     Canvas,
+    Canvas3d,
     Slider,
     TextInput,
 }
@@ -35,6 +36,7 @@ pub struct WidgetNode {
     pub max: Option<f64>,
     pub placeholder: Option<String>,
     pub canvas_ops: Vec<CanvasOp>,
+    pub scene3d: Option<Scene3dSpec>,
     pub children: Vec<WidgetNode>,
 }
 
@@ -325,6 +327,200 @@ fn default_canvas_font_size() -> f32 {
     12.0
 }
 
+fn default_ambient_intensity() -> f32 {
+    0.35
+}
+
+fn default_cam_pos() -> [f32; 3] {
+    [0.0, 1.6, 4.2]
+}
+
+fn default_cam_up() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_fov_deg() -> f32 {
+    42.0
+}
+
+fn default_near() -> f32 {
+    0.05
+}
+
+fn default_far() -> f32 {
+    100.0
+}
+
+fn default_light_pos() -> [f32; 3] {
+    [3.0, 5.0, 4.0]
+}
+
+fn default_white() -> String {
+    "#ffffff".to_string()
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_light_kind() -> String {
+    "directional".to_string()
+}
+
+fn default_primitive() -> String {
+    "cube".to_string()
+}
+
+fn default_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_mesh_color() -> String {
+    "#ff5a36".to_string()
+}
+
+fn default_metallic() -> f32 {
+    0.2
+}
+
+fn default_roughness() -> f32 {
+    0.45
+}
+
+/// Hardware-accelerated 3D (`wgpu` DX12 + WGSL) scene description for `<canvas3d>`, `<scene3d>`, and `<shader>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Scene3dSpec {
+    pub clear_color: Option<String>,
+    pub ambient_color: Option<String>,
+    #[serde(default = "default_ambient_intensity")]
+    pub ambient_intensity: f32,
+    pub camera: Camera3dSpec,
+    pub lights: Vec<Light3dSpec>,
+    pub meshes: Vec<Mesh3dSpec>,
+    pub shader: Option<Shader3dSpec>,
+}
+
+impl Default for Scene3dSpec {
+    fn default() -> Self {
+        Self {
+            clear_color: None,
+            ambient_color: None,
+            ambient_intensity: default_ambient_intensity(),
+            camera: Camera3dSpec::default(),
+            lights: Vec::new(),
+            meshes: Vec::new(),
+            shader: None,
+        }
+    }
+}
+
+/// Perspective camera configuration for a `Scene3dSpec`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Camera3dSpec {
+    #[serde(default = "default_cam_pos")]
+    pub position: [f32; 3],
+    pub target: [f32; 3],
+    #[serde(default = "default_cam_up")]
+    pub up: [f32; 3],
+    #[serde(default = "default_fov_deg")]
+    pub fov_deg: f32,
+    #[serde(default = "default_near")]
+    pub near: f32,
+    #[serde(default = "default_far")]
+    pub far: f32,
+}
+
+impl Default for Camera3dSpec {
+    fn default() -> Self {
+        Self {
+            position: default_cam_pos(),
+            target: [0.0, 0.0, 0.0],
+            up: default_cam_up(),
+            fov_deg: default_fov_deg(),
+            near: default_near(),
+            far: default_far(),
+        }
+    }
+}
+
+/// Dynamic directional or point light source for a `Scene3dSpec`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Light3dSpec {
+    #[serde(default = "default_light_pos")]
+    pub position: [f32; 3],
+    #[serde(default = "default_white")]
+    pub color: String,
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default = "default_light_kind")]
+    pub kind: String,
+}
+
+impl Default for Light3dSpec {
+    fn default() -> Self {
+        Self {
+            position: default_light_pos(),
+            color: default_white(),
+            intensity: default_one(),
+            kind: default_light_kind(),
+        }
+    }
+}
+
+/// Procedural 3D mesh primitive instance inside a `Scene3dSpec`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Mesh3dSpec {
+    #[serde(default = "default_primitive")]
+    pub primitive: String,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    #[serde(default = "default_scale")]
+    pub scale: [f32; 3],
+    #[serde(default = "default_mesh_color")]
+    pub color: String,
+    pub emissive: Option<String>,
+    #[serde(default = "default_metallic")]
+    pub metallic: f32,
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    pub wireframe: bool,
+    pub segments: Option<u32>,
+}
+
+impl Default for Mesh3dSpec {
+    fn default() -> Self {
+        Self {
+            primitive: default_primitive(),
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: default_scale(),
+            color: default_mesh_color(),
+            emissive: None,
+            metallic: default_metallic(),
+            roughness: default_roughness(),
+            opacity: default_one(),
+            wireframe: false,
+            segments: None,
+        }
+    }
+}
+
+/// Custom WGSL shader pass rendered natively on `wgpu` DX12.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Shader3dSpec {
+    pub wgsl: String,
+    pub time: f32,
+    pub uniforms: Vec<f32>,
+    pub audio_bands: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutNodeReport {
@@ -376,6 +572,49 @@ mod tests {
 
         let raw = serde_json::to_string(&node).expect("serialize");
         let back: WidgetNode = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(node, back);
+    }
+
+    #[test]
+    fn roundtrips_canvas3d_scene_spec_json() {
+        let node = WidgetNode {
+            key: Some("orbit".into()),
+            kind: NodeKind::Canvas3d,
+            width: Some(240.0),
+            height: Some(240.0),
+            scene3d: Some(Scene3dSpec {
+                clear_color: Some("rgba(0,0,0,0)".into()),
+                ambient_color: Some("#89b4fa".into()),
+                ambient_intensity: 0.4,
+                camera: Camera3dSpec {
+                    position: [0.0, 2.0, 5.0],
+                    ..Default::default()
+                },
+                lights: vec![Light3dSpec {
+                    position: [4.0, 6.0, 3.0],
+                    color: "#ff5a36".into(),
+                    intensity: 1.4,
+                    kind: "point".into(),
+                }],
+                meshes: vec![Mesh3dSpec {
+                    primitive: "torus".into(),
+                    rotation_deg: [25.0, 45.0, 0.0],
+                    metallic: 0.85,
+                    roughness: 0.2,
+                    ..Default::default()
+                }],
+                shader: Some(Shader3dSpec {
+                    wgsl: "return vec4<f32>(in.uv, 0.5, 1.0);".into(),
+                    time: 1.5,
+                    uniforms: vec![0.42],
+                    audio_bands: vec![0.1, 0.2],
+                }),
+            }),
+            ..Default::default()
+        };
+
+        let raw = serde_json::to_string(&node).expect("serialize 3d");
+        let back: WidgetNode = serde_json::from_str(&raw).expect("deserialize 3d");
         assert_eq!(node, back);
     }
 }

@@ -19,7 +19,7 @@ use lightitup_protocol::{
     ScalarOrPx, SensorMockParams, StyleProps, WidgetInspectParams, WidgetManifest, WidgetMoveParams,
     WidgetNode, WidgetRollbackParams, WindowLayer,
 };
-use lightitup_render::{D2dHeadlessRenderer, compute_layout};
+use lightitup_render::{D2dHeadlessRenderer, compute_layout, probe_3d_gpu};
 use lightitup_runtime::{
     JsRenderConfig, detect_webview2_runtime, render_declarative_widget, render_js_widget,
     render_process_widget,
@@ -138,6 +138,15 @@ enum Commands {
     Hotkey {
         #[command(subcommand)]
         cmd: HotkeyCmd,
+    },
+    /// Query or open the interactive HTML Widget Showcase dashboard served by the daemon
+    Showcase {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        open: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -368,6 +377,12 @@ enum DaemonCmd {
         /// Bearer token required for POST /push/<topic> when --webhook is set
         #[arg(long)]
         webhook_token: Option<String>,
+        /// Loopback HTTP Widget Showcase bind address (defaults to 127.0.0.1:7780)
+        #[arg(long)]
+        showcase: Option<SocketAddr>,
+        /// Disable the built-in loopback HTTP Widget Showcase server
+        #[arg(long)]
+        no_showcase: bool,
     },
     /// Launch the desktop daemon in the background and wait until its Named Pipe is ready
     Start {
@@ -383,6 +398,12 @@ enum DaemonCmd {
         /// Bearer token required for POST /push/<topic> when --webhook is set
         #[arg(long)]
         webhook_token: Option<String>,
+        /// Loopback HTTP Widget Showcase bind address (defaults to 127.0.0.1:7780)
+        #[arg(long)]
+        showcase: Option<SocketAddr>,
+        /// Disable the built-in loopback HTTP Widget Showcase server
+        #[arg(long)]
+        no_showcase: bool,
         #[arg(long)]
         json: bool,
     },
@@ -656,17 +677,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Doctor { json } => {
             let gpu = D2dHeadlessRenderer::probe_gpu();
+            let gpu3d = probe_3d_gpu();
             let report = build_doctor_report(gpu)?;
             let webview2 = detect_webview2_runtime();
             if json {
                 let mut val = serde_json::to_value(&report)?;
                 if let Some(obj) = val.as_object_mut() {
+                    obj.insert("gpu3d".into(), serde_json::to_value(&gpu3d)?);
                     obj.insert("webview2".into(), serde_json::to_value(&webview2)?);
                 }
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 println!(
-                    "Platform: {}\nDesktop Host: {:?} ({}) hwnd={} def_view={}\nMonitors: {}\nGPU Ready: {} ({}, {})\nWebView2: available={} version={} loader_dll={}",
+                    "Platform: {}\nDesktop Host: {:?} ({}) hwnd={} def_view={}\nMonitors: {}\nGPU 2D: {} ({}, {})\nGPU 3D (wgpu): available={} backend={} adapter={}\nWebView2: available={} version={} loader_dll={}",
                     report.platform,
                     report.desktop_host.kind,
                     report.desktop_host.class_name,
@@ -676,6 +699,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     report.gpu.ready,
                     report.gpu.driver_kind,
                     report.gpu.adapter_name.as_deref().unwrap_or("unknown"),
+                    gpu3d.available,
+                    gpu3d.backend,
+                    gpu3d.adapter_name.as_deref().unwrap_or("none"),
                     webview2.available,
                     webview2.runtime_version.as_deref().unwrap_or("none"),
                     webview2.loader_dll_found,
@@ -898,10 +924,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 policy,
                 webhook,
                 webhook_token,
+                showcase,
+                no_showcase,
             } => {
                 if webhook.is_some() && webhook_token.is_none() {
                     return Err("--webhook-token is required when --webhook is enabled".into());
                 }
+                let showcase_addr = if no_showcase {
+                    None
+                } else {
+                    Some(
+                        showcase
+                            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7780))),
+                    )
+                };
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(
                         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -918,6 +954,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     interactive_prompts: true,
                     webhook_addr: webhook,
                     webhook_token,
+                    showcase_addr,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -930,6 +967,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 policy,
                 webhook,
                 webhook_token,
+                showcase,
+                no_showcase,
                 json,
             } => {
                 if webhook.is_some() && webhook_token.is_none() {
@@ -962,6 +1001,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(tok) = webhook_token {
                     cmd.arg("--webhook-token").arg(tok);
+                }
+                if no_showcase {
+                    cmd.arg("--no-showcase");
+                } else if let Some(addr) = showcase {
+                    cmd.arg("--showcase").arg(addr.to_string());
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1490,6 +1534,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print_value(&res, json)?;
             }
         },
+        Commands::Showcase { port, open, json } => {
+            let client = PipeClient::new(&pipe);
+            let status = match client.call_blocking("daemon.status", json!({})) {
+                Ok(v) => v,
+                Err(_) => {
+                    let exe = std::env::current_exe()?;
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port.unwrap_or(7780)));
+                    let mut cmd = Command::new(exe);
+                    cmd.arg("--pipe")
+                        .arg(&pipe)
+                        .arg("daemon")
+                        .arg("run")
+                        .arg("--showcase")
+                        .arg(addr.to_string())
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let _child = cmd.spawn()?;
+                    let mut found = None;
+                    for _ in 0..40 {
+                        if let Ok(st) = client.call_blocking("daemon.status", json!({})) {
+                            found = Some(st);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    found.ok_or("timed out waiting for daemon showcase server")?
+                }
+            };
+            let url = status
+                .get("showcaseUrl")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .ok_or("daemon is running with showcase disabled (`--no-showcase`)")?;
+            if open {
+                let _ = Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "showcaseUrl": url, "opened": open }))?);
+            } else {
+                println!("{url}");
+            }
+        }
     }
 
     Ok(())

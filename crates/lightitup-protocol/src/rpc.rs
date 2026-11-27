@@ -133,6 +133,8 @@ pub struct DaemonStatusReport {
     pub fullscreen_paused: bool,
     pub memory_working_set_bytes: u64,
     pub data_dir: String,
+    #[serde(default)]
+    pub showcase_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

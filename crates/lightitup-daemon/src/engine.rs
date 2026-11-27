@@ -62,6 +62,7 @@ pub struct DaemonConfig {
     pub interactive_prompts: bool,
     pub webhook_addr: Option<std::net::SocketAddr>,
     pub webhook_token: Option<String>,
+    pub showcase_addr: Option<std::net::SocketAddr>,
 }
 
 impl Default for DaemonConfig {
@@ -76,6 +77,7 @@ impl Default for DaemonConfig {
             interactive_prompts: !cfg!(test),
             webhook_addr: None,
             webhook_token: None,
+            showcase_addr: None,
         }
     }
 }
@@ -183,11 +185,12 @@ impl LoadedWidget {
     }
 }
 
-struct EngineCore {
+pub(crate) struct EngineCore {
     config: DaemonConfig,
     started_at: Instant,
     edit_mode: bool,
     fullscreen_paused: bool,
+    showcase_url: Option<String>,
     theme: serde_json::Map<String, Value>,
     bus: TopicBus,
     collector: BuiltinCollector,
@@ -299,7 +302,7 @@ impl EngineCore {
         }
     }
 
-    fn status_report(&self) -> DaemonStatusReport {
+    pub(crate) fn status_report(&self) -> DaemonStatusReport {
         DaemonStatusReport {
             running: true,
             pid: std::process::id(),
@@ -310,7 +313,57 @@ impl EngineCore {
             fullscreen_paused: self.fullscreen_paused,
             memory_working_set_bytes: current_working_set_bytes(),
             data_dir: self.config.data_dir.to_string_lossy().into_owned(),
+            showcase_url: self.showcase_url.clone(),
         }
+    }
+
+    pub(crate) fn widget_summaries(&self) -> Vec<WidgetSummary> {
+        self.widgets.values().map(|w| w.summary()).collect()
+    }
+
+    pub(crate) fn apply_theme_tokens(
+        &mut self,
+        obj: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        for (k, v) in obj {
+            if v.is_null() {
+                self.theme.remove(k);
+            } else {
+                self.theme.insert(k.clone(), v.clone());
+            }
+        }
+        let ids: Vec<String> = self.widgets.keys().cloned().collect();
+        for wid in ids {
+            self.rerender_live_widget(&wid);
+        }
+        self.save_state();
+        self.theme.clone()
+    }
+
+    pub(crate) async fn capture_live_png(
+        core: &Arc<Mutex<EngineCore>>,
+        id: &str,
+    ) -> Result<Vec<u8>, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let guard = core.lock().await;
+            let Some(w) = guard.widgets.get(id) else {
+                return Err(format!("widget `{id}` is not loaded"));
+            };
+            let Some(layout) = w.last_layout.clone() else {
+                return Err(format!("widget `{id}` has no rendered layout yet"));
+            };
+            guard
+                .ui
+                .send(UiCommand::RenderPng {
+                    layout,
+                    reply: reply_tx,
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        reply_rx
+            .await
+            .map_err(|_| "UI thread dropped PNG capture reply".to_string())?
     }
 
     fn check_manifest_sources(
@@ -717,12 +770,12 @@ impl EngineCore {
         ))
     }
 
-    async fn stage_widget(&mut self, dir_str: &str) -> Result<WidgetSummary, String> {
+    pub(crate) async fn stage_widget(&mut self, dir_str: &str) -> Result<WidgetSummary, String> {
         self.upsert_widget_with_options(dir_str, None, None, true)
             .await
     }
 
-    async fn promote_widget(&mut self, id: &str) -> Result<WidgetSummary, String> {
+    pub(crate) async fn promote_widget(&mut self, id: &str) -> Result<WidgetSummary, String> {
         let Some(w) = self.widgets.get_mut(id) else {
             return Err(format!("widget `{id}` is not loaded"));
         };
@@ -739,7 +792,7 @@ impl EngineCore {
         Ok(summary)
     }
 
-    async fn upsert_widget(
+    pub(crate) async fn upsert_widget(
         &mut self,
         dir_str: &str,
         override_pos: Option<(i32, i32)>,
@@ -933,7 +986,7 @@ impl EngineCore {
         Ok(summary)
     }
 
-    async fn reload_widget(&mut self, id: &str) -> Result<WidgetSummary, String> {
+    pub(crate) async fn reload_widget(&mut self, id: &str) -> Result<WidgetSummary, String> {
         let Some(existing) = self.widgets.get(id) else {
             return Err(format!("widget `{id}` is not loaded"));
         };
@@ -1314,7 +1367,7 @@ impl EngineCore {
         })
     }
 
-    fn remove_widget(&mut self, id: &str) -> bool {
+    pub(crate) fn remove_widget(&mut self, id: &str) -> bool {
         self.process_workers.remove(id);
         let removed = self.widgets.remove(id).is_some();
         if removed {
@@ -2179,6 +2232,12 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         drop(wh_tx);
         None
     };
+    let showcase_bound = if let Some(addr) = config.showcase_addr {
+        Some(crate::showcase::bind_showcase_listener(addr).await?)
+    } else {
+        None
+    };
+    let showcase_url = showcase_bound.as_ref().map(|(_, url)| url.clone());
     let anim_notify = Arc::new(Notify::new());
 
     let persisted_init = if config.restore_state {
@@ -2200,6 +2259,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         started_at: Instant::now(),
         edit_mode: false,
         fullscreen_paused: false,
+        showcase_url,
         theme: serde_json::Map::new(),
         bus: TopicBus::new(),
         collector: BuiltinCollector::new(),
@@ -2239,6 +2299,17 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             }
         }
     }
+
+    // Spawn live HTTP Widget Showcase when enabled (`--showcase`).
+    let showcase_task = showcase_bound.map(|(listener, _)| {
+        let sc_core = Arc::clone(&core);
+        let sc_sd = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::showcase::serve_showcase_http(listener, sc_core, sc_sd).await {
+                warn!("showcase HTTP server exited with error: {err}");
+            }
+        })
+    });
 
     // Spawn telemetry & fullscreen-pause loop.
     let tick_core = Arc::clone(&core);
@@ -2458,6 +2529,15 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                     guard.remove_widget(&wid);
                                 }
                             }
+                            MenuAction::OpenShowcase => {
+                                if let Some(url) = guard.showcase_url.clone() {
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/C", "start", "", &url])
+                                        .spawn();
+                                } else {
+                                    warn!("OpenShowcase triggered but showcase server is disabled");
+                                }
+                            }
                             MenuAction::ExitDaemon => {
                                 let _ = guard.shutdown_tx.send(true);
                             }
@@ -2627,6 +2707,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let _ = anim_task.await;
     let _ = ev_task.await;
     if let Some(t) = webhook_task {
+        let _ = t.await;
+    }
+    if let Some(t) = showcase_task {
         let _ = t.await;
     }
 

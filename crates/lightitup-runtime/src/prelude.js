@@ -147,6 +147,90 @@ function __createCanvasRecorder() {
   };
 }
 
+function __createCanvas3dRecorder(p) {
+  const baseScene = (p && p.scene && typeof p.scene === "object") ? p.scene : {};
+  const scene = {
+    clearColor: p.clearColor ?? baseScene.clearColor ?? null,
+    ambientColor: p.ambientColor ?? baseScene.ambientColor ?? null,
+    ambientIntensity: p.ambientIntensity ?? baseScene.ambientIntensity ?? 0.35,
+    camera: p.camera ? { ...p.camera } : (baseScene.camera ? { ...baseScene.camera } : { position: [0, 1.6, 4.2], target: [0, 0, 0], up: [0, 1, 0], fovDeg: 42 }),
+    lights: Array.isArray(p.lights) ? p.lights.slice() : (Array.isArray(baseScene.lights) ? baseScene.lights.slice() : []),
+    meshes: Array.isArray(p.meshes) ? p.meshes.slice() : (Array.isArray(baseScene.meshes) ? baseScene.meshes.slice() : []),
+    shader: (typeof p.wgsl === "string")
+      ? {
+          wgsl: p.wgsl,
+          time: Number(p.time ?? 0),
+          uniforms: Array.isArray(p.uniforms) ? p.uniforms.map(Number) : [],
+          audioBands: Array.isArray(p.audioBands) ? p.audioBands.map(Number) : [],
+        }
+      : (baseScene.shader ? { ...baseScene.shader } : null),
+  };
+
+  const addMesh = (primitive, opts = {}) => {
+    scene.meshes.push({
+      primitive: String(primitive || "cube"),
+      position: Array.isArray(opts.position) ? opts.position.map(Number) : [0, 0, 0],
+      rotationDeg: Array.isArray(opts.rotationDeg)
+        ? opts.rotationDeg.map(Number)
+        : (Array.isArray(opts.rotation) ? opts.rotation.map(Number) : [0, 0, 0]),
+      scale: Array.isArray(opts.scale)
+        ? opts.scale.map(Number)
+        : (typeof opts.scale === "number" ? [opts.scale, opts.scale, opts.scale] : [1, 1, 1]),
+      color: opts.color ?? "#ff5a36",
+      emissive: opts.emissive ?? null,
+      metallic: opts.metallic != null ? Number(opts.metallic) : 0.2,
+      roughness: opts.roughness != null ? Number(opts.roughness) : 0.45,
+      opacity: opts.opacity != null ? Number(opts.opacity) : 1.0,
+      wireframe: Boolean(opts.wireframe),
+      segments: opts.segments != null ? Number(opts.segments) : null,
+    });
+  };
+
+  const ctx = {
+    clear(color) { scene.clearColor = color == null ? null : String(color); },
+    ambient(color, intensity) {
+      if (color != null) scene.ambientColor = String(color);
+      if (intensity != null) scene.ambientIntensity = Number(intensity);
+    },
+    camera(position, target, opts = {}) {
+      scene.camera = {
+        ...scene.camera,
+        ...(opts || {}),
+        position: Array.isArray(position) ? position.map(Number) : scene.camera.position,
+        target: Array.isArray(target) ? target.map(Number) : scene.camera.target,
+      };
+    },
+    light(position, opts = {}) {
+      scene.lights.push({
+        position: Array.isArray(position) ? position.map(Number) : [3, 5, 4],
+        color: (opts && opts.color) ?? "#ffffff",
+        intensity: (opts && opts.intensity != null) ? Number(opts.intensity) : 1.0,
+        kind: (opts && opts.kind) ?? "directional",
+      });
+    },
+    mesh: addMesh,
+    cube: (opts) => addMesh("cube", opts),
+    box: (opts) => addMesh("box", opts),
+    sphere: (opts) => addMesh("sphere", opts),
+    icosphere: (opts) => addMesh("icosphere", opts),
+    torus: (opts) => addMesh("torus", opts),
+    cylinder: (opts) => addMesh("cylinder", opts),
+    cone: (opts) => addMesh("cone", opts),
+    octahedron: (opts) => addMesh("octahedron", opts),
+    plane: (opts) => addMesh("plane", opts),
+    ring: (opts) => addMesh("ring", opts),
+    shader(wgsl, opts = {}) {
+      scene.shader = {
+        wgsl: String(wgsl || ""),
+        time: Number((opts && opts.time) ?? 0),
+        uniforms: Array.isArray(opts && opts.uniforms) ? opts.uniforms.map(Number) : [],
+        audioBands: Array.isArray(opts && opts.audioBands) ? opts.audioBands.map(Number) : [],
+      };
+    },
+  };
+  return { scene, ctx };
+}
+
 function __flattenChildren(raw, out) {
   for (const item of raw) {
     if (item === null || item === undefined || item === false || item === true) continue;
@@ -176,6 +260,10 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
   }
 
   const tag = String(type).toLowerCase();
+  if (tag === "mesh" || tag === "light" || tag === "camera") {
+    return { __sceneItem: tag, props: p };
+  }
+
   const kindMap = {
     div: "Box",
     box: "Box",
@@ -194,6 +282,9 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
     img: "Image",
     image: "Image",
     canvas: "Canvas",
+    canvas3d: "Canvas3d",
+    scene3d: "Canvas3d",
+    shader: "Canvas3d",
     slider: "Slider",
     input: "TextInput",
   };
@@ -243,6 +334,26 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
     const rec = __createCanvasRecorder();
     p.draw(rec.ctx);
     node.canvasOps = rec.ops;
+  }
+
+  if (kind === "Canvas3d") {
+    const rec = __createCanvas3dRecorder(p);
+    for (const child of flat) {
+      if (!child || !child.__sceneItem) continue;
+      const cp = child.props || {};
+      if (child.__sceneItem === "camera") {
+        rec.ctx.camera(cp.position, cp.target, cp);
+      } else if (child.__sceneItem === "light") {
+        rec.ctx.light(cp.position, cp);
+      } else if (child.__sceneItem === "mesh") {
+        rec.ctx.mesh(cp.primitive || "cube", cp);
+      }
+    }
+    if (typeof p.draw === "function") {
+      p.draw(rec.ctx);
+    }
+    node.scene3d = rec.scene;
+    return node;
   }
 
   if (kind === "Text") {

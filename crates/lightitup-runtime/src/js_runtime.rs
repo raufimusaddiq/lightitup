@@ -404,4 +404,51 @@ export default function CounterWidget() {
         .unwrap();
         assert_eq!(r2.tree.children[0].text.as_deref(), Some("2:20"));
     }
+
+    #[test]
+    fn executes_3d_canvas_scene3d_and_wgsl_shader_tsx() {
+        let tsx = r##"
+export default function ThreeD() {
+  return (
+    <div style={{ width: 320, height: 180, display: "flex", flexDirection: "row" }}>
+      <canvas3d
+        width={160}
+        height={180}
+        draw={(ctx) => {
+          ctx.camera([0, 1.5, 4.0], [0, 0, 0]);
+          ctx.light([4, 5, 3], { color: "#ffffff", intensity: 1.3 });
+          ctx.torus({ color: "#ff5a36", metallic: 0.8 });
+        }}
+      />
+      <shader
+        width={160}
+        height={180}
+        time={1.25}
+        audioBands={[0.2, 0.5, 0.8]}
+        wgsl="return vec4<f32>(in.uv, u.resolution_time.z * 0.2, 1.0);"
+      />
+    </div>
+  );
+}
+"##;
+        let out = render_js_widget(
+            tsx,
+            &BTreeMap::new(),
+            &json!({}),
+            &json!({}),
+            &JsRenderConfig::default(),
+        )
+        .expect("3D TSX should eval cleanly");
+        assert_eq!(out.tree.children.len(), 2);
+        assert_eq!(out.tree.children[0].kind, lightitup_protocol::NodeKind::Canvas3d);
+        assert_eq!(
+            out.tree.children[0].scene3d.as_ref().unwrap().meshes[0].primitive,
+            "torus"
+        );
+        assert_eq!(out.tree.children[1].kind, lightitup_protocol::NodeKind::Canvas3d);
+        assert_eq!(
+            out.tree.children[1].scene3d.as_ref().unwrap().shader.as_ref().unwrap().time,
+            1.25
+        );
+    }
 }

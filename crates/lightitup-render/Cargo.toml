@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 lightitup-protocol = { path = "../lightitup-protocol" }
 png.workspace = true
+pollster.workspace = true
+serde.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
+wgpu.workspace = true
 windows-core.workspace = true
 windows-numerics.workspace = true
 

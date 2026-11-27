@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
-use lightitup_render::D2dHeadlessRenderer;
+use lightitup_render::{D2dHeadlessRenderer, SUPPORTED_3D_PRIMITIVES, probe_3d_gpu};
 use lightitup_runtime::detect_webview2_runtime;
 use lightitup_sources::{
     BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source, read_shm_source,
@@ -55,6 +55,7 @@ globalThis.console = {
 
 const __SCHEMA = {
   desktop: ["context"],
+  render: ["capabilities"],
   sources: ["list", "read", "test", "push"],
   widgets: ["list", "upsert", "stage", "promote", "move", "reload", "rollback", "remove", "inspect", "previewDraft", "previewStates", "action"],
   groups: ["list", "show", "hide", "toggle", "reload"],
@@ -254,6 +255,7 @@ pub fn build_desktop_context(pipe_name: &str) -> Value {
         "desktopHost": host,
         "wallpaperPath": wallpaper_path,
         "wallpaperPalette": wallpaper_palette,
+        "gpu3d": probe_3d_gpu(),
         "webview2": detect_webview2_runtime(),
         "monitors": monitors,
         "activeWidgets": active_widgets,
@@ -268,6 +270,15 @@ fn dispatch_host_call(
 ) -> Result<Value, String> {
     match (ns, method) {
         ("desktop", "context") => Ok(build_desktop_context(pipe_name)),
+        ("render", "capabilities") => Ok(json!({
+            "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
+            "canvas3d": {
+                "gpu": probe_3d_gpu(),
+                "tags": ["canvas3d", "scene3d", "shader", "camera", "light", "mesh"],
+                "primitives": SUPPORTED_3D_PRIMITIVES,
+                "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) }",
+            }
+        })),
         ("sources", "list") => {
             serde_json::to_value(list_builtin_topics()).map_err(|e| e.to_string())
         }

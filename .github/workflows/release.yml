@@ -1,0 +1,160 @@
+name: Release Signed Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag name if dispatching manually (e.g. v0.2.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-release:
+    name: Build, Test, Sign & Package (windows-x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace
+
+      - name: Build release binary (LTO-stripped)
+        run: cargo build --release -p lightitup-cli
+
+      - name: Digitally sign lightitup.exe (zero-leak PFX or ephemeral Authenticode)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target\release\lightitup.exe').Path
+
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw 'signtool.exe was not found in Windows Kits 10 bin directory'
+          }
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          $pfxPath = Join-Path $env:RUNNER_TEMP ('codesign-' + [guid]::NewGuid().ToString('N') + '.pfx')
+          $ephemeralThumb = $null
+          $passPlain = $null
+
+          try {
+            $hasCustomCert = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD))
+            if ($hasCustomCert) {
+              $passPlain = $env:WINDOWS_CERT_PASSWORD
+              Write-Output "::add-mask::$passPlain"
+              $pfxBytes = [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64.Trim())
+              [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+              Write-Host 'Signing lightitup.exe with configured repository certificate secret...'
+            } else {
+              # Ephemeral self-signed code-signing cert (public .cer only exported; private .pfx shredded after signing).
+              $rnd = New-Object byte[] 32
+              [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rnd)
+              $passPlain = [Convert]::ToBase64String($rnd)
+              Write-Output "::add-mask::$passPlain"
+
+              $cert = New-SelfSignedCertificate `
+                -Type Custom `
+                -Subject 'CN=LightItUp' `
+                -KeyUsage DigitalSignature `
+                -FriendlyName 'LightItUp' `
+                -CertStoreLocation 'Cert:\CurrentUser\My' `
+                -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+              $ephemeralThumb = $cert.Thumbprint
+
+              $secure = ConvertTo-SecureString -String $passPlain -Force -AsPlainText
+              $null = Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$ephemeralThumb" -FilePath $pfxPath -Password $secure
+              $null = Export-Certificate -Cert "Cert:\CurrentUser\My\$ephemeralThumb" -FilePath 'dist\lightitup-signing-public.cer'
+              Write-Host "Signing lightitup.exe with ephemeral self-signed certificate (Thumbprint: $ephemeralThumb; public .cer included)..."
+            }
+
+            & $signtool sign /f $pfxPath /p $passPlain /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d 'LightItUp' $exe
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool exited with code $LASTEXITCODE"
+            }
+
+            $sig = Get-AuthenticodeSignature -FilePath $exe
+            if (-not $sig.SignerCertificate -or $sig.Status -eq 'HashMismatch') {
+              throw "Signature verification failed (Status=$($sig.Status))"
+            }
+            Write-Host "Verified signature: Subject=$($sig.SignerCertificate.Subject) Thumbprint=$($sig.SignerCertificate.Thumbprint) Status=$($sig.Status)"
+          } finally {
+            $passPlain = $null
+            if (Test-Path $pfxPath) {
+              Remove-Item -Force $pfxPath
+            }
+            if ($ephemeralThumb) {
+              Remove-Item -Force -ErrorAction SilentlyContinue "Cert:\CurrentUser\My\$ephemeralThumb"
+            }
+          }
+
+      - name: Scrub any lingering temporary signing material
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP '*.pfx')
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP '*.p12')
+
+      - name: Package signed Windows release archive and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP 'lightitup-pkg'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item 'target\release\lightitup.exe' 'dist\lightitup-windows-x86_64.exe'
+          Copy-Item 'target\release\lightitup.exe' (Join-Path $stage 'lightitup.exe')
+          Copy-Item -Recurse 'examples' (Join-Path $stage 'examples')
+          Copy-Item 'README.md' (Join-Path $stage 'README.md')
+          if (Test-Path 'CHANGELOG.md') { Copy-Item 'CHANGELOG.md' (Join-Path $stage 'CHANGELOG.md') }
+          if (Test-Path 'dist\lightitup-signing-public.cer') {
+            Copy-Item 'dist\lightitup-signing-public.cer' (Join-Path $stage 'lightitup-signing-public.cer')
+          }
+
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'dist\lightitup-windows-x86_64.zip' -Force
+          Remove-Item -Recurse -Force $stage
+
+          $files = Get-ChildItem 'dist' -File | Sort-Object Name
+          $hashes = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $hashes | Out-File -FilePath 'dist\SHA256SUMS.txt' -Encoding ascii
+
+      - name: Upload signed release workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightitup-windows-x86_64
+          path: dist/*
+
+      - name: Publish signed assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/lightitup-windows-x86_64.exe
+            dist/lightitup-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+            dist/lightitup-signing-public.cer

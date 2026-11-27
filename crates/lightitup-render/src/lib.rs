@@ -8,6 +8,7 @@ pub mod layout;
 pub mod spring;
 pub mod style_parser;
 pub mod svg_path;
+pub mod wgpu_3d;
 
 pub use color::{GradientStop, PaintFill, Rgba, ShadowSpec, parse_box_shadow, parse_color, parse_paint};
 pub use composition::{CompositionEngine, WidgetCompositionSurface};
@@ -21,6 +22,7 @@ pub use layout::{
 };
 pub use spring::{SpringSpec, SpringState, WidgetSpringAnimator};
 pub use style_parser::{merge_styles, parse_class_list, resolve_node_style};
+pub use wgpu_3d::{SUPPORTED_3D_PRIMITIVES, Wgpu3dInfo, Wgpu3dRenderer, probe_3d_gpu};
 
 use thiserror::Error;
 

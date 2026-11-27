@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
@@ -69,6 +70,7 @@ pub struct D2dHeadlessRenderer {
     d2d_ctx: ID2D1DeviceContext,
     dwrite_factory: IDWriteFactory,
     wic_factory: Option<IWICImagingFactory>,
+    wgpu_3d: std::sync::Mutex<Option<crate::wgpu_3d::Wgpu3dRenderer>>,
     driver_kind: String,
     adapter_name: Option<String>,
 }
@@ -131,6 +133,7 @@ impl D2dHeadlessRenderer {
             d2d_ctx,
             dwrite_factory,
             wic_factory,
+            wgpu_3d: std::sync::Mutex::new(None),
             driver_kind,
             adapter_name,
         })
@@ -906,6 +909,90 @@ impl D2dHeadlessRenderer {
                     };
                     unsafe {
                         self.d2d_ctx.FillRoundedRectangle(&rr, &brush);
+                    }
+                }
+            }
+            NodeKind::Canvas3d => {
+                if let Some(scene) = &n.node.scene3d
+                    && n.width >= 1.0
+                    && n.height >= 1.0
+                {
+                    let w_px = n.width.ceil().clamp(1.0, 4096.0) as u32;
+                    let h_px = n.height.ceil().clamp(1.0, 4096.0) as u32;
+                    let bgra = {
+                        let mut slot = self.wgpu_3d.lock().map_err(|_| {
+                            RenderError::Message("wgpu_3d mutex poisoned".into())
+                        })?;
+                        if slot.is_none() {
+                            *slot = Some(crate::wgpu_3d::Wgpu3dRenderer::new()?);
+                        }
+                        slot.as_mut()
+                            .unwrap()
+                            .render_scene_bgra(scene, w_px, h_px)?
+                    };
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: ManuallyDrop::new(None),
+                    };
+                    let size = D2D_SIZE_U {
+                        width: w_px,
+                        height: h_px,
+                    };
+                    // SAFETY: `bgra` contains `w_px * h_px * 4` valid premultiplied BGRA bytes.
+                    unsafe {
+                        let bmp = self.d2d_ctx.CreateBitmap(
+                            size,
+                            Some(bgra.as_ptr() as *const _),
+                            w_px * 4,
+                            &props,
+                        )?;
+                        if radius > 0.5 {
+                            let geom = self.d2d_factory.CreateRoundedRectangleGeometry(
+                                &D2D1_ROUNDED_RECT {
+                                    rect,
+                                    radiusX: radius,
+                                    radiusY: radius,
+                                },
+                            )?;
+                            let layer = self.d2d_ctx.CreateLayer(None)?;
+                            let mut params =
+                                windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
+                                    contentBounds: rect,
+                                    geometricMask: ManuallyDrop::new(Some(geom.cast()?)),
+                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    maskTransform: windows_numerics::Matrix3x2::identity(),
+                                    opacity: 1.0,
+                                    opacityBrush: ManuallyDrop::new(None),
+                                    layerOptions:
+                                        windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                                };
+                            self.d2d_ctx.PushLayer(&params, &layer);
+                            self.d2d_ctx.DrawBitmap(
+                                &bmp,
+                                Some(&rect),
+                                opacity,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                            self.d2d_ctx.PopLayer();
+                            ManuallyDrop::drop(&mut params.geometricMask);
+                        } else {
+                            self.d2d_ctx.DrawBitmap(
+                                &bmp,
+                                Some(&rect),
+                                opacity,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -2188,5 +2275,39 @@ mod tests {
         let layout = crate::compute_layout(&root, 220.0, 90.0, &renderer).unwrap();
         let png = renderer.render_to_png(&layout).expect("slider+input png");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn renders_canvas3d_node_to_png_through_d2d() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer");
+        let root = WidgetNode {
+            kind: NodeKind::Canvas3d,
+            width: Some(128.0),
+            height: Some(128.0),
+            style: StyleProps {
+                border_radius: Some(14.0),
+                ..Default::default()
+            },
+            scene3d: Some(lightitup_protocol::Scene3dSpec {
+                meshes: vec![lightitup_protocol::Mesh3dSpec {
+                    primitive: "icosphere".into(),
+                    color: "#7aa2f7".into(),
+                    metallic: 0.6,
+                    roughness: 0.3,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let layout = crate::compute_layout(&root, 128.0, 128.0, &renderer).unwrap();
+        let png = renderer.render_to_png(&layout).expect("canvas3d png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let dec = png::Decoder::new(Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let lit = buf.chunks_exact(4).filter(|p| p[3] > 200).count();
+        assert!(lit > 400, "expected 3D icosphere pixels in D2D PNG, got {lit}");
     }
 }

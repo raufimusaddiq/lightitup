@@ -9,10 +9,20 @@ export interface WallpaperPalette {
   contrastRatio: number;
 }
 
+export interface Gpu3dCapabilities {
+  available: boolean;
+  adapterName?: string | null;
+  backend: string;
+  features: string[];
+  primitives: string[];
+  error?: string | null;
+}
+
 export interface DesktopContext {
   desktopHost: Record<string, unknown>;
   wallpaperPath?: string | null;
   wallpaperPalette?: WallpaperPalette | null;
+  gpu3d: Gpu3dCapabilities;
   webview2: { available: boolean; runtimeVersion?: string | null; loaderDllFound: boolean };
   monitors: Array<{
     index: number;
@@ -70,6 +80,12 @@ export interface EngineApi {
   theme: {
     get(): Record<string, unknown>;
     set(tokens: Record<string, unknown>): Record<string, unknown>;
+  };
+  render: {
+    capabilities(): {
+      canvas2d: string[];
+      canvas3d: Gpu3dCapabilities & { tags: string[]; wgslUniforms: string };
+    };
   };
   daemon: {
     status(): Record<string, unknown>;

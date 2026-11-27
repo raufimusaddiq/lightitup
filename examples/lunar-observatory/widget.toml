@@ -1,0 +1,30 @@
+id = "lunar-observatory"
+name = "Lunar Observatory"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "3d"]
+
+[window]
+width = 440
+height = 232
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-left"
+self_anchor = ["0%", "100%"]
+offset = [28, -28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[permissions]
+sources = ["system.time"]

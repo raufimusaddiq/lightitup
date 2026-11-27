@@ -44,6 +44,41 @@ struct MeshU {
 @group(2) @binding(6) var ao_tex: texture_2d<f32>;         // linear, R channel
 
 const FLAG_NORMAL_MAP: u32 = 1u;
+const FLAG_RECEIVE_SHADOW: u32 = 2u;
+
+struct ShadowU {
+    vp: array<mat4x4<f32>, 2>,
+    params: array<vec4<f32>, 2>,   // x depth bias, y normal bias, z PCF radius (texels), w texel size
+    count: vec4<u32>,
+};
+@group(3) @binding(0) var shadow_tex: texture_depth_2d_array;
+@group(3) @binding(1) var shadow_cmp: sampler_comparison;
+@group(3) @binding(2) var<uniform> shadow: ShadowU;
+
+fn shadow_factor(slot: u32, world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    let prm = shadow.params[slot];
+    let clip = shadow.vp[slot] * vec4<f32>(world_pos + n * prm.y, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z > 1.0 || ndc.z < 0.0) {
+        return 1.0;
+    }
+    var poisson = array<vec2<f32>, 16>(
+        vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
+        vec2<f32>(-0.09418410, -0.92938870), vec2<f32>(0.34495938, 0.29387760),
+        vec2<f32>(-0.91588581, 0.45771432), vec2<f32>(-0.81544232, -0.87912464),
+        vec2<f32>(-0.38277543, 0.27676845), vec2<f32>(0.97484398, 0.75648379),
+        vec2<f32>(0.44323325, -0.97511554), vec2<f32>(0.53742981, -0.47373420),
+        vec2<f32>(-0.26496911, -0.41893023), vec2<f32>(0.79197514, 0.19090188),
+        vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),
+        vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790));
+    let depth = ndc.z + prm.x;
+    var lit = 0.0;
+    for (var i = 0; i < 16; i = i + 1) {
+        lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + poisson[i] * prm.z * prm.w, i32(slot), depth);
+    }
+    return lit / 16.0;
+}
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -232,6 +267,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
         let n_o_l = saturate(dot(n, l));
         if (n_o_l <= 0.0) {
             continue;
+        }
+        let slot = lt.spot_decay.w;
+        if (slot >= 0.0 && (u32(mesh.material.w) & FLAG_RECEIVE_SHADOW) != 0u && u32(slot) < shadow.count.x) {
+            color = color * shadow_factor(u32(slot), in.world_pos, geo_n);
         }
         let irradiance = n_o_l * color;
         let h = normalize(l + v);

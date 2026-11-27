@@ -12,12 +12,14 @@ use wgpu::util::DeviceExt;
 mod camera;
 mod geometry;
 mod hooks;
+mod shadows;
 mod textures;
 
 pub(crate) use camera::{cross3, dot3, norm3, sub3};
-use camera::{mat4_trs, normal_matrix, resolve_camera, world_matrix};
+use camera::{Aabb, mat4_trs, normal_matrix, resolve_camera, world_matrix};
 use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
 use hooks::{assemble_surface_wgsl, validate_wgsl};
+use shadows::{MAX_SHADOW_CASTERS, light_view_proj};
 use textures::{GpuTexture, TextureCache, upload_rgba8};
 
 use crate::RenderError;
@@ -38,6 +40,24 @@ const MAX_HOOK_MODULES: usize = 32;
 const MAX_INSTANCES: usize = 16_384;
 
 const PBR_WGSL: &str = include_str!("shaders/pbr.wgsl");
+const SHADOW_WGSL: &str = r#"
+struct ShadowPassU { light_vp: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> sp: ShadowPassU;
+struct MeshModel { model: mat4x4<f32> };
+@group(1) @binding(0) var<uniform> mesh: MeshModel;
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(4) i_m0: vec4<f32>,
+    @location(5) i_m1: vec4<f32>,
+    @location(6) i_m2: vec4<f32>,
+    @location(7) i_m3: vec4<f32>,
+};
+@vertex
+fn vs_main(in: VsIn) -> @builtin(position) vec4<f32> {
+    let im = mat4x4<f32>(in.i_m0, in.i_m1, in.i_m2, in.i_m3);
+    return sp.light_vp * mesh.model * im * vec4<f32>(in.pos, 1.0);
+}
+"#;
 const POST_WGSL: &str = include_str!("shaders/post.wgsl");
 const DEFAULT_SURFACE_HOOK: &str = "fn surface(s: SurfaceIn) -> Surface { return default_surface(s); }";
 
@@ -170,6 +190,15 @@ const IDENTITY_INSTANCE: InstanceRaw = InstanceRaw {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
+struct ShadowUniforms {
+    vp: [[[f32; 4]; 4]; MAX_SHADOW_CASTERS],
+    /// x depth bias, y normal bias (world units), z PCF radius (texels), w texel size.
+    params: [[f32; 4]; MAX_SHADOW_CASTERS],
+    count: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 struct ShaderUniforms {
     resolution_time: [f32; 4],
     params0: [f32; 4],
@@ -278,6 +307,12 @@ struct Targets {
     out_view: wgpu::TextureView,
 }
 
+struct ShadowMaps {
+    size: u32,
+    sample_view: wgpu::TextureView,
+    layer_views: Vec<wgpu::TextureView>,
+}
+
 /// Hardware-accelerated lazy `wgpu` DX12 3D & custom WGSL renderer.
 pub struct Wgpu3dRenderer {
     device: wgpu::Device,
@@ -292,6 +327,11 @@ pub struct Wgpu3dRenderer {
     textures: TextureCache,
     white_tex: GpuTexture,
     flat_normal_tex: GpuTexture,
+    shadow_bgl: wgpu::BindGroupLayout,
+    shadow_pass_bgl: wgpu::BindGroupLayout,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_sampler: wgpu::Sampler,
+    shadow_maps: Option<ShadowMaps>,
     mesh_layout: wgpu::PipelineLayout,
     pbr_module: wgpu::ShaderModule,
     mesh_pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
@@ -453,7 +493,84 @@ impl Wgpu3dRenderer {
                 immediate_size: 0,
             })
         };
-        let mesh_layout = pl("mesh_pl", &[Some(&scene_bgl), Some(&mesh_bgl), Some(&mat_bgl)]);
+        let shadow_bgl = bgl(
+            "shadow_bgl",
+            &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                uniform_entry(2, false, None),
+            ],
+        );
+        let shadow_pass_bgl = bgl("shadow_pass_bgl", &[uniform_entry(0, false, None)]);
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_cmp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
+        });
+        let shadow_layout = pl("shadow_pl", &[Some(&shadow_pass_bgl), Some(&mesh_bgl)]);
+        let shadow_pipeline = {
+            let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4];
+            let inst_attrs = wgpu::vertex_attr_array![
+                4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
+                8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4
+            ];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow"),
+                layout: Some(&shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex3d>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &attrs,
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &inst_attrs,
+                        }),
+                    ],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let mesh_layout = pl("mesh_pl", &[Some(&scene_bgl), Some(&mesh_bgl), Some(&mat_bgl), Some(&shadow_bgl)]);
         let module = |label: &str, src: String| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -494,6 +611,11 @@ impl Wgpu3dRenderer {
             textures: TextureCache::default(),
             white_tex,
             flat_normal_tex,
+            shadow_bgl,
+            shadow_pass_bgl,
+            shadow_pipeline,
+            shadow_sampler,
+            shadow_maps: None,
             mesh_layout,
             pbr_module,
             mesh_pipelines: HashMap::new(),
@@ -725,7 +847,9 @@ impl Wgpu3dRenderer {
             _ => None,
         };
 
-        let su = pack_scene_uniforms(scene, w as f32 / h as f32, &mut diags);
+        let (su, casters) = pack_scene_uniforms(scene, w as f32 / h as f32, &mut diags);
+        let map_size = casters.first().map(|l| l.shadow_map_size.clamp(256, 4096)).unwrap_or(1);
+        self.ensure_shadow_maps(map_size);
         let scene_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_u"),
             contents: bytemuck::bytes_of(&su),
@@ -748,6 +872,9 @@ impl Wgpu3dRenderer {
             mat_bg: wgpu::BindGroup,
             depth: f32,
             transparent: bool,
+            casts: bool,
+            receives: bool,
+            aabb: Option<Aabb>,
         }
         let mut draws: Vec<Draw> = Vec::with_capacity(scene.meshes.len());
         let mut mesh_bytes = vec![0u8; (scene.meshes.len().max(1) as u64 * self.uniform_stride) as usize];
@@ -782,6 +909,9 @@ impl Wgpu3dRenderer {
                 None => Ok(0),
             };
             let mut mu = pack_mesh_uniforms(m, &model, &src, &mut diags);
+            if m.receive_shadow {
+                mu.material[3] += 2.0; // FLAG_RECEIVE_SHADOW
+            }
             if hook.is_err() {
                 // Failed hook: unmistakable magenta debug material for this mesh only.
                 mu.base_color = [0.0, 0.0, 0.0, 1.0];
@@ -840,6 +970,21 @@ impl Wgpu3dRenderer {
                 mat_bg,
                 depth: dot3(d, d),
                 transparent,
+                casts: m.cast_shadow && !m.wireframe,
+                receives: m.receive_shadow,
+                aabb: Aabb::from_points(geo.vertices.iter().map(|v| v.position)).map(|local| {
+                    if m.instances.is_empty() {
+                        local.transform(&model)
+                    } else {
+                        m.instances
+                            .iter()
+                            .take(MAX_INSTANCES)
+                            .map(|i| local.transform(&camera::mat4_mul(&model, &mat4_trs(i.position, i.rotation_deg, i.scale))))
+                            .filter(|b| b.min.iter().chain(&b.max).all(|v| v.is_finite()))
+                            .reduce(Aabb::union)
+                            .unwrap_or_else(|| local.transform(&model))
+                    }
+                }),
             });
         }
         // Opaque first, then transparent back-to-front.
@@ -902,6 +1047,67 @@ impl Wgpu3dRenderer {
         });
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3d_encoder") });
+
+        // Shadow maps: fit each caster's projection to everything that casts or receives.
+        let bounds = draws.iter().filter(|d| d.casts || d.receives).filter_map(|d| d.aabb).reduce(Aabb::union);
+        let mut shadow_u = ShadowUniforms { vp: [camera::IDENTITY; MAX_SHADOW_CASTERS], params: [[0.0; 4]; MAX_SHADOW_CASTERS], count: [0; 4] };
+        if let Some(bounds) = bounds.filter(|_| !casters.is_empty()) {
+            shadow_u.count[0] = casters.len() as u32;
+            for (slot, l) in casters.iter().enumerate() {
+                let vp = light_view_proj(l, bounds);
+                shadow_u.vp[slot] = vp;
+                shadow_u.params[slot] = [l.shadow_bias, l.shadow_normal_bias, l.shadow_radius.max(0.0), 1.0 / map_size as f32];
+                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("shadow_pass_u"),
+                    contents: bytemuck::bytes_of(&vp),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let pass_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow_pass_bg"),
+                    layout: &self.shadow_pass_bgl,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+                });
+                let maps = self.shadow_maps.as_ref().expect("shadow maps ensured");
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow_pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &maps.layer_views[slot],
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, &pass_bg, &[]);
+                for d in draws.iter().filter(|d| d.casts) {
+                    pass.set_bind_group(1, &mesh_bg, &[d.dyn_offset]);
+                    pass.set_vertex_buffer(0, d.vbuf.slice(..));
+                    pass.set_vertex_buffer(1, d.inst.as_ref().unwrap_or(&self.identity_instance).slice(..));
+                    pass.set_index_buffer(d.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..d.idx_count, 0, 0..d.inst_count);
+                }
+            }
+        }
+        let shadow_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow_u"),
+            contents: bytemuck::bytes_of(&shadow_u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_bg"),
+            layout: &self.shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_maps.as_ref().expect("shadow maps").sample_view),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: shadow_buf.as_entire_binding() },
+            ],
+        });
         let bg_tex_bg = bg_pipeline.as_ref().map(|(pipe, sh)| {
             let su = pack_shader_uniforms(w as f32, h as f32, sh);
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -962,6 +1168,7 @@ impl Wgpu3dRenderer {
                 pass.draw(0..3, 0..1);
             }
             pass.set_bind_group(0, &scene_bg, &[]);
+            pass.set_bind_group(3, &shadow_bg, &[]);
             for d in &draws {
                 pass.set_pipeline(&d.pipeline);
                 pass.set_bind_group(1, &mesh_bg, &[d.dyn_offset]);
@@ -994,6 +1201,37 @@ impl Wgpu3dRenderer {
         let bgra = self.read_back(encoder, w, h)?;
         stats.render3d_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Rendered3d { bgra, diagnostics: diags, stats })
+    }
+
+    fn ensure_shadow_maps(&mut self, size: u32) {
+        if self.shadow_maps.as_ref().is_some_and(|m| m.size == size) {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow_maps"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: MAX_SHADOW_CASTERS as u32 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let layer_views = (0..MAX_SHADOW_CASTERS as u32)
+            .map(|i| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let sample_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        self.shadow_maps = Some(ShadowMaps { size, sample_view, layer_views });
     }
 
     /// Instance buffer for `m` (`None` buffer = shared identity). `None` result = nothing to draw.
@@ -1126,7 +1364,7 @@ fn hook_time() -> f32 {
     (now.as_secs_f64() % 86400.0) as f32
 }
 
-fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnostic>) -> SceneUniforms {
+fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnostic>) -> (SceneUniforms, Vec<lightitup_protocol::Light3dSpec>) {
     let cam = resolve_camera(&scene.camera, aspect);
     let mut ambient = [0.0f32; 3];
     if let Some(c) = scene.ambient_color.as_deref() {
@@ -1139,6 +1377,8 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnos
     let mut lights = [GpuLight::default(); MAX_LIGHTS];
     let mut count = 0usize;
     let mut dropped = 0usize;
+    let mut casters = Vec::new();
+    let mut extra_casters = 0usize;
     for (i, l) in scene.lights.iter().enumerate() {
         let src = format!("light:{i}");
         let col = parse_color_linear(&l.color, &format!("{src}.color"), diags);
@@ -1161,12 +1401,27 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnos
         };
         let dir = norm3(sub3(l.target, l.position));
         let angle = l.angle_deg.clamp(0.1, 89.9).to_radians();
+        let mut shadow_slot = -1.0f32;
+        if l.cast_shadow {
+            match l.kind {
+                LightKind::Directional | LightKind::Spot if casters.len() < MAX_SHADOW_CASTERS => {
+                    shadow_slot = casters.len() as f32;
+                    casters.push(l.clone());
+                }
+                LightKind::Directional | LightKind::Spot => extra_casters += 1,
+                _ => diags.push(
+                    Diagnostic::warning("unsupported_shadow", format!("{:?} lights can't cast shadows in v0.2.0", l.kind))
+                        .with_hint("use a directional or spot light for shadows")
+                        .with_source(src.clone()),
+                ),
+            }
+        }
         let ground = l.ground_color.as_deref().map(|g| parse_color_linear(g, &format!("{src}.groundColor"), diags)).unwrap_or([0.0; 4]);
         lights[count] = GpuLight {
             pos_kind: [l.position[0], l.position[1], l.position[2], kind],
             dir_range: [dir[0], dir[1], dir[2], l.distance.max(0.0)],
             color_intensity: [col[0], col[1], col[2], intensity],
-            spot_decay: [angle.cos(), (angle * (1.0 - l.penumbra.clamp(0.0, 1.0))).cos(), l.decay.max(0.0), -1.0],
+            spot_decay: [angle.cos(), (angle * (1.0 - l.penumbra.clamp(0.0, 1.0))).cos(), l.decay.max(0.0), shadow_slot],
             ground: [ground[0], ground[1], ground[2], 0.0],
         };
         count += 1;
@@ -1177,14 +1432,24 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnos
                 .with_hint("merge lights or use an environment for fill light"),
         );
     }
+    if extra_casters > 0 {
+        diags.push(
+            Diagnostic::warning(
+                "too_many_shadow_casters",
+                format!("{extra_casters} shadow-casting light(s) beyond the {MAX_SHADOW_CASTERS}-caster limit render unshadowed"),
+            )
+            .with_hint("keep castShadow on the one or two lights that matter"),
+        );
+    }
     let p = cam.position;
-    SceneUniforms {
+    let su = SceneUniforms {
         view_proj: cam.view_proj,
         camera_pos: [p[0], p[1], p[2], hook_time()],
         ambient: [ambient[0], ambient[1], ambient[2], 0.0],
         counts: [count as u32, 0, 0, 0],
         lights,
-    }
+    };
+    (su, casters)
 }
 
 fn pack_mesh_uniforms(m: &Mesh3dSpec, model: &camera::M4, src: &str, diags: &mut Vec<Diagnostic>) -> MeshUniforms {

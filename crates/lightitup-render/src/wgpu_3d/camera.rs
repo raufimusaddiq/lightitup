@@ -117,7 +117,7 @@ pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32) -> ResolvedCamera 
     ResolvedCamera { view_proj: mat4_mul(&proj, &view), position: cam.position }
 }
 
-#[allow(dead_code)] // consumed by shadows/fit/glTF (Tasks 8, 11, 12)
+#[allow(dead_code)] // fit/glTF use the rest (Tasks 11, 12)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Aabb {
     pub min: [f32; 3],

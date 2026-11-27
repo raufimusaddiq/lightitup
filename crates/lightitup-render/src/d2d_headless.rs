@@ -1,9 +1,11 @@
 use std::f32::consts::PI;
 use std::mem::ManuallyDrop;
 
-use lightitup_protocol::{CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, StyleProps};
+use lightitup_protocol::{
+    CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, StyleProps, decode_b64,
+};
 use png::{BitDepth, ColorType, Encoder};
-use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{GENERIC_READ, HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -15,11 +17,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
     D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_MAP_OPTIONS_READ, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread,
-    ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -39,7 +41,13 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows_core::{Interface, PCWSTR};
 use windows_numerics::Vector2;
 
@@ -54,6 +62,7 @@ pub struct D2dHeadlessRenderer {
     _d2d_device: ID2D1Device,
     d2d_ctx: ID2D1DeviceContext,
     dwrite_factory: IDWriteFactory,
+    wic_factory: Option<IWICImagingFactory>,
     driver_kind: String,
     adapter_name: Option<String>,
 }
@@ -105,6 +114,8 @@ impl D2dHeadlessRenderer {
             unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let wic_factory: Option<IWICImagingFactory> =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
 
         Ok(Self {
             _d3d_device: d3d_device,
@@ -113,6 +124,7 @@ impl D2dHeadlessRenderer {
             _d2d_device: d2d_device,
             d2d_ctx,
             dwrite_factory,
+            wic_factory,
             driver_kind,
             adapter_name,
         })
@@ -413,9 +425,86 @@ impl D2dHeadlessRenderer {
             NodeKind::Canvas => {
                 self.paint_canvas(n, rect, opacity)?;
             }
-            NodeKind::Svg | NodeKind::Image => {
-                // Placeholder fallback box if border/bg present; full SVG/WIC image decode arrives in M1B.
-                if let Some(bg_str) = &n.style.background
+            NodeKind::Svg => {
+                if let Some(d_str) = &n.node.svg {
+                    let fill_paint = n
+                        .style
+                        .background
+                        .as_deref()
+                        .or(n.style.color.as_deref())
+                        .and_then(parse_paint);
+                    let filled = fill_paint.is_some();
+                    if let Some(geom) =
+                        crate::svg_path::build_d2d_svg_geometry(&self.d2d_factory, d_str, rect, filled)?
+                    {
+                        if let Some(paint) = fill_paint {
+                            let brush = self.make_brush(&paint, rect, opacity)?;
+                            unsafe {
+                                self.d2d_ctx.FillGeometry(&geom, &brush, None);
+                            }
+                        }
+                        if let Some(bc_str) = &n.style.border_color
+                            && let Some(stroke_paint) = parse_paint(bc_str)
+                        {
+                            let bw = n.style.border_width.unwrap_or(1.5).max(0.5);
+                            let brush = self.make_brush(&stroke_paint, rect, opacity)?;
+                            unsafe {
+                                self.d2d_ctx.DrawGeometry(&geom, &brush, bw, None);
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::Image => {
+                let mut painted = false;
+                if let (Some(src), Some(wic)) = (n.node.image.as_deref(), &self.wic_factory) {
+                    if let Ok(bmp) = self.load_wic_bitmap(wic, src) {
+                        unsafe {
+                            if radius > 0.5 {
+                                let geom = self.d2d_factory.CreateRoundedRectangleGeometry(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect,
+                                        radiusX: radius,
+                                        radiusY: radius,
+                                    },
+                                )?;
+                                let layer = self.d2d_ctx.CreateLayer(None)?;
+                                let mut params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
+                                    contentBounds: rect,
+                                    geometricMask: ManuallyDrop::new(Some(geom.cast()?)),
+                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    maskTransform: windows_numerics::Matrix3x2::identity(),
+                                    opacity: 1.0,
+                                    opacityBrush: ManuallyDrop::new(None),
+                                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                                };
+                                self.d2d_ctx.PushLayer(&params, &layer);
+                                self.d2d_ctx.DrawBitmap(
+                                    &bmp,
+                                    Some(&rect),
+                                    opacity,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                                self.d2d_ctx.PopLayer();
+                                ManuallyDrop::drop(&mut params.geometricMask);
+                            } else {
+                                self.d2d_ctx.DrawBitmap(
+                                    &bmp,
+                                    Some(&rect),
+                                    opacity,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                        painted = true;
+                    }
+                }
+                if !painted
+                    && let Some(bg_str) = &n.style.background
                     && let Some(fill) = parse_paint(bg_str)
                 {
                     let brush = self.make_brush(&fill, rect, opacity)?;
@@ -939,6 +1028,54 @@ impl D2dHeadlessRenderer {
         Ok(())
     }
 
+    fn load_wic_bitmap(
+        &self,
+        wic: &IWICImagingFactory,
+        src: &str,
+    ) -> Result<ID2D1Bitmap1, RenderError> {
+        let trimmed = src.trim();
+        let decoder = if let Some(after) = trimmed.strip_prefix("data:") {
+            let Some((_, b64)) = after.split_once(";base64,") else {
+                return Err(RenderError::Message("expected base64 data URI".into()));
+            };
+            let bytes = decode_b64(b64).map_err(RenderError::Message)?;
+            let stream = unsafe { wic.CreateStream()? };
+            unsafe {
+                stream.InitializeFromMemory(&bytes)?;
+                wic.CreateDecoderFromStream(
+                    &stream,
+                    std::ptr::null(),
+                    WICDecodeMetadataCacheOnDemand,
+                )?
+            }
+        } else {
+            let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                wic.CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )?
+            }
+        };
+
+        let frame = unsafe { decoder.GetFrame(0)? };
+        let converter = unsafe { wic.CreateFormatConverter()? };
+        unsafe {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let src_iface: IWICBitmapSource = converter.cast()?;
+            Ok(self.d2d_ctx.CreateBitmapFromWicBitmap(&src_iface, None)?)
+        }
+    }
+
     fn make_stroke_style(&self, cap: Option<&str>) -> Result<ID2D1StrokeStyle, RenderError> {
         let cap_style = match cap {
             Some("round") => D2D1_CAP_STYLE_ROUND,
@@ -1319,5 +1456,68 @@ mod tests {
                 .paint_into_gpu_bitmap(&bmp, &computed)
                 .expect("cached bitmap paint should succeed across 100 iterations");
         }
+    }
+
+    #[test]
+    fn renders_svg_path_and_wic_data_uri_image_to_png() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer");
+
+        // Encode a tiny 4x4 opaque vermilion PNG via `png` crate for a genuine data:image/png test.
+        let mut tiny_png = Vec::new();
+        {
+            let mut enc = Encoder::new(&mut tiny_png, 4, 4);
+            enc.set_color(ColorType::Rgba);
+            enc.set_depth(BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let px: Vec<u8> = [255u8, 90, 54, 255].repeat(16);
+            w.write_image_data(&px).unwrap();
+        }
+        let data_uri = format!("data:image/png;base64,{}", lightitup_protocol::encode_b64(&tiny_png));
+
+        let root = WidgetNode {
+            kind: NodeKind::Box,
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(120.0)),
+                height: Some(ScalarOrPx::Px(60.0)),
+                display: Some("flex".into()),
+                flex_direction: Some("row".into()),
+                gap: Some(ScalarOrPx::Px(12.0)),
+                ..Default::default()
+            },
+            children: vec![
+                WidgetNode {
+                    kind: NodeKind::Svg,
+                    width: Some(40.0),
+                    height: Some(40.0),
+                    svg: Some("M 0 0 L 20 0 L 10 20 Z".into()),
+                    style: StyleProps {
+                        color: Some("#38bdf8".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                WidgetNode {
+                    kind: NodeKind::Image,
+                    width: Some(40.0),
+                    height: Some(40.0),
+                    image: Some(data_uri),
+                    style: StyleProps {
+                        border_radius: Some(8.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let computed = crate::compute_layout(&root, 120.0, 60.0, &renderer).expect("layout");
+        let png_bytes = renderer.render_to_png(&computed).expect("render SVG+Image PNG");
+        let decoder = png::Decoder::new(Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let lit = buf.chunks_exact(4).filter(|p| p[3] > 200).count();
+        assert!(lit > 1000, "expected SVG + Image pixels, got {lit}");
     }
 }

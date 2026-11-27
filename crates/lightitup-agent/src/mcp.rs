@@ -7,7 +7,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
-use lightitup_sources::{BuiltinCollector, fetch_http_source, read_fs_source, read_shm_source};
+use lightitup_sources::{
+    BuiltinCollector, fetch_http_source, read_fs_source, read_shm_source, run_command_source,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -205,18 +207,19 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "source_test",
-            "description": "Test a builtin, fs, http, or Windows shared memory (shm) datasource and return its live TopicEnvelope payload",
+            "description": "Test a builtin, fs, http, shm, or structured argv command datasource and return its live TopicEnvelope payload",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["builtin", "fs", "http", "shm"] },
+                    "kind": { "type": "string", "enum": ["builtin", "fs", "http", "shm", "command"] },
                     "topic": { "type": "string" },
                     "path": { "type": "string" },
                     "parser": { "type": "string" },
                     "url": { "type": "string" },
                     "method": { "type": "string" },
                     "name": { "type": "string" },
-                    "maxBytes": { "type": "integer" }
+                    "maxBytes": { "type": "integer" },
+                    "cmd": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["kind"]
             }
@@ -332,6 +335,31 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "widget_action",
+            "description": "Execute a declared action (`builtin`, `fs`, `http`, `command`, `emit`) on a live widget",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "action": { "type": "string" },
+                    "args": { "type": "object" }
+                },
+                "required": ["id", "action"]
+            }
+        },
+        {
+            "name": "group_control",
+            "description": "List or control widget groups atomically (`list`, `show`, `hide`, `toggle`, `reload`)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["list", "show", "hide", "toggle", "reload"] },
+                    "group": { "type": "string" }
+                },
+                "required": ["op"]
+            }
+        },
+        {
             "name": "execute_code",
             "description": "Run a confined QuickJS-NG Codemode script with access to the Proxy-backed `engine` API",
             "inputSchema": {
@@ -370,6 +398,14 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                         .and_then(|v| v.as_u64())
                         .map(|n| n as usize);
                     read_shm_source("shm-test", name, max_bytes)
+                }
+                "command" => {
+                    let argv: Vec<String> = args
+                        .get("cmd")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .ok_or("missing string[] `cmd`")?;
+                    let parser = args.get("parser").and_then(|v| v.as_str()).unwrap_or("raw");
+                    run_command_source("cmd-test", &argv, parser, None, 4000)
                 }
                 _ => {
                     let topic = args
@@ -461,6 +497,27 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
         "data_push" => {
             let v = PipeClient::new(&cfg.pipe_name)
                 .call_blocking("data.push", args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
+        "widget_action" => {
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking("widget.action", args)
+                .map_err(|e| e.to_string())?;
+            Ok(text_tool_result(&v))
+        }
+        "group_control" => {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("list");
+            let method = match op {
+                "list" => "group.list",
+                "show" => "group.show",
+                "hide" => "group.hide",
+                "toggle" => "group.toggle",
+                "reload" => "group.reload",
+                other => return Err(format!("unsupported group op `{other}`")),
+            };
+            let v = PipeClient::new(&cfg.pipe_name)
+                .call_blocking(method, args)
                 .map_err(|e| e.to_string())?;
             Ok(text_tool_result(&v))
         }

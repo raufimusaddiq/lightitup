@@ -16,10 +16,11 @@ use lightitup_protocol::{
 use lightitup_render::{ComputedLayout, DWriteTextMeasurer, compute_layout};
 use lightitup_runtime::{
     JsRenderConfig, render_declarative_widget, render_pretranspiled_js_widget,
-    render_process_widget, transpile_tsx,
+    render_process_widget, run_script_transformer, transpile_tsx,
 };
 use lightitup_sources::{
-    BuiltinCollector, TopicBus, evaluate_source_spec, resolve_source_path, source_topic_name,
+    BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec_with_vault, execute_action,
+    is_builtin_topic, resolve_source_path, source_topic_name,
 };
 use lightitup_win::{
     MenuAction, WindowEvent, is_fullscreen_active, list_monitors, resolve_widget_rect,
@@ -105,6 +106,7 @@ struct LoadedWidget {
     layer: WindowLayer,
     click_through: ClickThroughMode,
     backdrop: BackdropMode,
+    visible: bool,
     last_layout: Option<ComputedLayout>,
     last_tree: Option<LayoutTreeReport>,
     last_error: Option<String>,
@@ -164,6 +166,7 @@ struct EngineCore {
     theme: serde_json::Map<String, Value>,
     bus: TopicBus,
     collector: BuiltinCollector,
+    vault: SecretVault,
     layout_measurer: DWriteTextMeasurer,
     ui: UiThreadHandle,
     widgets: BTreeMap<String, LoadedWidget>,
@@ -277,14 +280,85 @@ impl EngineCore {
 
     fn refresh_sources_for_manifest(&mut self, manifest: &WidgetManifest, dir: &Path) {
         for src in &manifest.sources {
-            let env = evaluate_source_spec(src, &mut self.collector, Some(dir));
-            self.bus.publish(env);
+            match src {
+                SourceSpec::Script { .. } => {}
+                _ => {
+                    let env = evaluate_source_spec_with_vault(
+                        src,
+                        &mut self.collector,
+                        Some(dir),
+                        Some(&self.vault),
+                    );
+                    self.bus.publish(env);
+                }
+            }
         }
         for perm in &manifest.permissions.sources {
-            if self.bus.get_data(perm).is_none() && perm.starts_with("system.") {
+            if self.bus.get_data(perm).is_none() && is_builtin_topic(perm) {
                 let env = self.collector.read(perm);
                 self.bus.publish(env);
             }
+        }
+        // Evaluate derived `script` transformers after upstream sources are populated.
+        self.evaluate_script_sources(manifest, dir);
+    }
+
+    fn evaluate_script_sources(&mut self, manifest: &WidgetManifest, dir: &Path) {
+        let mut scripts: Vec<(String, String, Vec<String>)> = Vec::new();
+        for src in &manifest.sources {
+            if let SourceSpec::Script { id, entry, inputs } = src {
+                scripts.push((id.clone(), entry.clone(), inputs.clone()));
+            }
+        }
+        if scripts.is_empty() {
+            return;
+        }
+        let snapshot = self.bus.snapshot_data_map();
+        for (sid, entry, inputs) in scripts {
+            let start = Instant::now();
+            let now_ms = Local::now().timestamp_millis();
+            let mut sub_inputs = BTreeMap::new();
+            if inputs.is_empty() {
+                for (k, v) in &snapshot {
+                    sub_inputs.insert(k.clone(), v.clone());
+                }
+            } else {
+                for inp in &inputs {
+                    if let Some(v) = snapshot.get(inp) {
+                        sub_inputs.insert(inp.clone(), v.clone());
+                    }
+                }
+            }
+            let path = resolve_source_path(&entry, Some(dir));
+            let env = match fs::read_to_string(&path) {
+                Ok(code) => match run_script_transformer(&code, &entry, &sub_inputs, 100) {
+                    Ok(data) => TopicEnvelope {
+                        topic: sid,
+                        status: SourceStatus::Ok,
+                        updated_at_ms: now_ms,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        data,
+                        error: None,
+                    },
+                    Err(err) => TopicEnvelope {
+                        topic: sid,
+                        status: SourceStatus::Error,
+                        updated_at_ms: now_ms,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        data: Value::Null,
+                        error: Some(err.to_string()),
+                    },
+                },
+                Err(err) => TopicEnvelope {
+                    topic: sid,
+                    status: SourceStatus::Error,
+                    updated_at_ms: now_ms,
+                    latency_ms: 0,
+                    data: Value::Null,
+                    error: Some(format!("failed to read `{}`: {err}", path.display())),
+                },
+            };
+            self.bus.publish(env);
         }
     }
 
@@ -508,6 +582,7 @@ impl EngineCore {
             layer,
             click_through,
             backdrop,
+            visible: true,
             last_tree: Some(layout.report.clone()),
             last_layout: Some(layout),
             last_error: None,
@@ -881,7 +956,7 @@ impl EngineCore {
                 continue;
             }
             for topic in w.subscribed_topics() {
-                if topic.starts_with("system.") && !needed_builtins.contains(&topic) {
+                if is_builtin_topic(&topic) && !needed_builtins.contains(&topic) {
                     needed_builtins.push(topic);
                 }
             }
@@ -913,6 +988,11 @@ impl EngineCore {
                             interval_ms,
                             ..
                         } => Some((sid.clone(), s.clone(), (*interval_ms).max(100))),
+                        SourceSpec::Command {
+                            id: sid,
+                            interval_ms,
+                            ..
+                        } => Some((sid.clone(), s.clone(), (*interval_ms).max(1000))),
                         _ => None,
                     })
                     .collect();
@@ -929,13 +1009,21 @@ impl EngineCore {
                     .map(|t| now.duration_since(*t) >= Duration::from_millis(interval_ms))
                     .unwrap_or(true);
                 if due {
-                    let env = evaluate_source_spec(&spec, &mut self.collector, Some(&dir));
+                    let env = evaluate_source_spec_with_vault(
+                        &spec,
+                        &mut self.collector,
+                        Some(&dir),
+                        Some(&self.vault),
+                    );
                     self.bus.publish(env);
                     if let Some(w) = self.widgets.get_mut(&id) {
                         w.last_http_poll.insert(sid, now);
                     }
                 }
             }
+
+            let manifest_clone = self.widgets[&id].manifest.clone();
+            self.evaluate_script_sources(&manifest_clone, &dir);
 
             // Skip JS eval, Taffy layout, and GPU present when subscribed inputs are identical.
             let should_render = if let Some(w) = self.widgets.get(&id) {
@@ -1040,11 +1128,138 @@ impl EngineCore {
         }
 
         for (id, spec, dir) in to_rerender_fs {
-            let env = evaluate_source_spec(&spec, &mut self.collector, Some(&dir));
+            let env = evaluate_source_spec_with_vault(
+                &spec,
+                &mut self.collector,
+                Some(&dir),
+                Some(&self.vault),
+            );
             self.bus.publish(env);
             self.rerender_live_widget(&id);
         }
     }
+
+    fn invoke_widget_action(
+        &mut self,
+        widget_id: &str,
+        action_id: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let Some(w) = self.widgets.get(widget_id) else {
+            return Err(format!("widget `{widget_id}` is not loaded"));
+        };
+        let manifest = w.manifest.clone();
+        let dir = w.dir.clone();
+
+        let spec = manifest
+            .actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+            .ok_or_else(|| format!("action `{action_id}` not declared on widget `{widget_id}`"))?;
+
+        if !manifest.permissions.actions.is_empty()
+            && !manifest.permissions.actions.iter().any(|a| a == action_id)
+        {
+            return Err(format!(
+                "action `{action_id}` not permitted by [permissions].actions on `{widget_id}`"
+            ));
+        }
+
+        let result = execute_action(&spec, args, Some(&dir), Some(&self.vault))?;
+        self.refresh_sources_for_manifest(&manifest, &dir);
+        self.rerender_live_widget(widget_id);
+        Ok(result)
+    }
+
+    fn group_list(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for w in self.widgets.values() {
+            for g in &w.manifest.groups {
+                map.entry(g.clone()).or_default().push(w.id.clone());
+            }
+        }
+        map
+    }
+
+    fn set_group_visible(&mut self, group: &str, visible: bool) -> Vec<String> {
+        let ids: Vec<String> = self
+            .widgets
+            .values()
+            .filter(|w| w.manifest.groups.iter().any(|g| g == group))
+            .map(|w| w.id.clone())
+            .collect();
+        for wid in &ids {
+            if let Some(w) = self.widgets.get_mut(wid) {
+                w.visible = visible;
+            }
+            let _ = self.ui.send(UiCommand::SetVisible {
+                id: wid.clone(),
+                visible,
+            });
+        }
+        ids
+    }
+
+    fn toggle_group(&mut self, group: &str) -> (bool, Vec<String>) {
+        let any_visible = self
+            .widgets
+            .values()
+            .filter(|w| w.manifest.groups.iter().any(|g| g == group))
+            .any(|w| w.visible);
+        let next = !any_visible;
+        let ids = self.set_group_visible(group, next);
+        (next, ids)
+    }
+}
+
+fn find_handler_spec(layout: &ComputedLayout, node_key: Option<&str>, is_wheel: bool) -> Option<String> {
+    let key = node_key?;
+    for n in &layout.nodes {
+        if n.node.key.as_deref() == Some(key) {
+            return if is_wheel {
+                n.node.handlers.on_wheel.clone()
+            } else {
+                n.node.handlers.on_click.clone()
+            };
+        }
+    }
+    None
+}
+
+/// Parses `"action:toggle_todo?line=2"` (or plain `"toggle_todo"`) into `(action_id, json_args)`.
+fn parse_action_uri(spec: &str) -> Option<(String, Value)> {
+    let raw = spec.strip_prefix("action:").unwrap_or(spec).trim();
+    if raw.is_empty() || raw.starts_with("cb:") {
+        return None;
+    }
+    let (id, query) = match raw.split_once('?') {
+        Some((a, q)) => (a.trim(), Some(q)),
+        None => (raw, None),
+    };
+    let mut map = serde_json::Map::new();
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                let parsed = if let Ok(n) = v.parse::<i64>() {
+                    Value::from(n)
+                } else if let Ok(f) = v.parse::<f64>() {
+                    Value::from(f)
+                } else if v == "true" {
+                    Value::Bool(true)
+                } else if v == "false" {
+                    Value::Bool(false)
+                } else {
+                    Value::String(v.to_string())
+                };
+                map.insert(k.to_string(), parsed);
+            }
+        }
+    }
+    Some((id.to_string(), Value::Object(map)))
 }
 
 fn current_working_set_bytes() -> u64 {
@@ -1095,6 +1310,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         theme: serde_json::Map::new(),
         bus: TopicBus::new(),
         collector: BuiltinCollector::new(),
+        vault: SecretVault::in_dir(&config.data_dir),
         layout_measurer,
         ui,
         widgets: BTreeMap::new(),
@@ -1195,7 +1411,36 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                             }
                             guard.rerender_live_widget(&id);
                         }
-                        WindowEvent::Click { .. } | WindowEvent::Wheel { .. } => {}
+                        WindowEvent::Click { id, node_key, .. } => {
+                            let parsed = guard
+                                .widgets
+                                .get(&id)
+                                .and_then(|w| w.last_layout.as_ref())
+                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), false))
+                                .and_then(|spec| parse_action_uri(&spec));
+                            if let Some((action_id, args)) = parsed {
+                                if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
+                                    warn!("click action `{action_id}` on `{id}` failed: {err}");
+                                }
+                            }
+                        }
+                        WindowEvent::Wheel { id, node_key, delta } => {
+                            let parsed = guard
+                                .widgets
+                                .get(&id)
+                                .and_then(|w| w.last_layout.as_ref())
+                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), true))
+                                .and_then(|spec| parse_action_uri(&spec));
+                            if let Some((action_id, mut args)) = parsed {
+                                if let Some(obj) = args.as_object_mut() {
+                                    let step = if delta >= 0 { 5 } else { -5 };
+                                    obj.entry("delta").or_insert(json!(step));
+                                }
+                                if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
+                                    warn!("wheel action `{action_id}` on `{id}` failed: {err}");
+                                }
+                            }
+                        }
                     }
                 }
                 Some(paths) = fs_rx.recv() => {
@@ -1416,6 +1661,82 @@ async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcRespo
             }
             Ok(json!({ "topic": topic, "pushed": true, "ttlMs": ttl_ms }))
         }
+        "widget.action" => {
+            let Some(wid) = req.params.get("id").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `id` parameter".into()),
+                };
+            };
+            let Some(action_id) = req.params.get("action").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `action` parameter".into()),
+                };
+            };
+            let args = req.params.get("args").cloned().unwrap_or_else(|| json!({}));
+            let mut guard = core.lock().await;
+            guard.invoke_widget_action(wid, action_id, &args)
+        }
+        "group.list" => {
+            let guard = core.lock().await;
+            serde_json::to_value(guard.group_list()).map_err(|e| e.to_string())
+        }
+        "group.show" | "group.hide" => {
+            let Some(group) = req.params.get("group").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `group` parameter".into()),
+                };
+            };
+            let visible = req.method == "group.show";
+            let mut guard = core.lock().await;
+            let ids = guard.set_group_visible(group, visible);
+            Ok(json!({ "group": group, "visible": visible, "widgets": ids }))
+        }
+        "group.toggle" => {
+            let Some(group) = req.params.get("group").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `group` parameter".into()),
+                };
+            };
+            let mut guard = core.lock().await;
+            let (visible, ids) = guard.toggle_group(group);
+            Ok(json!({ "group": group, "visible": visible, "widgets": ids }))
+        }
+        "group.reload" => {
+            let Some(group) = req.params.get("group").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `group` parameter".into()),
+                };
+            };
+            let ids: Vec<String> = {
+                let guard = core.lock().await;
+                guard
+                    .widgets
+                    .values()
+                    .filter(|w| w.manifest.groups.iter().any(|g| g == group))
+                    .map(|w| w.id.clone())
+                    .collect()
+            };
+            let mut guard = core.lock().await;
+            for wid in &ids {
+                let _ = guard.reload_widget(wid).await;
+            }
+            Ok(json!({ "group": group, "reloaded": ids }))
+        }
         other => Err(format!("unknown RPC method `{other}`")),
     };
 
@@ -1528,7 +1849,77 @@ mod tests {
             .expect("widget.rollback should succeed");
         assert_eq!(rolled["revision"], 1);
 
-        // 5. Remove widget & stop daemon cleanly.
+        // 5. Exercise `group.list`, `group.hide`, `group.show`, and interactive `widget.action`.
+        let groups = client
+            .call("group.list", json!({}))
+            .await
+            .expect("group.list should succeed");
+        assert!(groups["desktop"].as_array().unwrap().iter().any(|v| v == "minimal-clock"));
+
+        let hidden = client
+            .call("group.hide", json!({ "group": "desktop" }))
+            .await
+            .expect("group.hide should succeed");
+        assert_eq!(hidden["visible"], false);
+
+        let shown = client
+            .call("group.show", json!({ "group": "desktop" }))
+            .await
+            .expect("group.show should succeed");
+        assert_eq!(shown["visible"], true);
+
+        // Upsert an interactive markdown-tasks widget and invoke `widget.action`.
+        let todo_dir = temp_dir.join("todo-widget");
+        fs::create_dir_all(&todo_dir).unwrap();
+        fs::write(todo_dir.join("notes.md"), "- [ ] Verify action\n").unwrap();
+        fs::write(
+            todo_dir.join("widget.toml"),
+            r#"
+id = "todo-test"
+name = "Todo Test"
+runtime = "declarative"
+entry = "view.json"
+groups = ["desktop"]
+
+[[sources]]
+id = "todos"
+kind = "fs"
+path = "notes.md"
+parser = "markdown-tasks"
+
+[[actions]]
+id = "toggle_todo"
+kind = "fs"
+op = "toggle_markdown_task"
+path = "notes.md"
+
+[permissions]
+sources = ["todos"]
+actions = ["toggle_todo"]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            todo_dir.join("view.json"),
+            r#"{"kind":"Box","style":{"width":140,"height":40},"children":[{"kind":"Text","text":"Done={{todos.completed}}"}]}"#,
+        )
+        .unwrap();
+
+        client
+            .call("widget.upsert", json!({ "dir": todo_dir.to_string_lossy() }))
+            .await
+            .expect("upsert declarative interactive widget");
+        let act_res = client
+            .call(
+                "widget.action",
+                json!({ "id": "todo-test", "action": "toggle_todo", "args": { "line": 1 } }),
+            )
+            .await
+            .expect("widget.action should toggle markdown task");
+        assert_eq!(act_res["checked"], true);
+        let _ = client.call("widget.remove", json!({ "id": "todo-test" })).await;
+
+        // 6. Remove widget & stop daemon cleanly.
         let removed = client
             .call("widget.remove", json!({ "id": "minimal-clock" }))
             .await

@@ -2,8 +2,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use lightitup_protocol::{DesktopHostInfo, DesktopHostKind, WindowLayer};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_SYSTEM_FOREGROUND, EnumWindows,
     FindWindowExW, GA_PARENT, GWL_EXSTYLE, GW_HWNDPREV, GetAncestor, GetClassNameW,
@@ -417,6 +419,21 @@ pub(crate) fn to_wide(s: &str) -> Vec<u16> {
 
 pub(crate) fn wide_ptr(buf: &[u16]) -> PCWSTR {
     PCWSTR(buf.as_ptr())
+}
+
+/// Queries the active desktop wallpaper file path via `IDesktopWallpaper` and frees its COM string.
+pub fn get_desktop_wallpaper_path() -> Option<String> {
+    // SAFETY: Standard Shell COM query; `GetWallpaper` string is freed via `CoTaskMemFree`.
+    unsafe {
+        let wp: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).ok()?;
+        let raw = wp.GetWallpaper(PCWSTR::null()).ok()?;
+        if raw.0.is_null() {
+            return None;
+        }
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        s.filter(|p| !p.trim().is_empty())
+    }
 }
 
 #[cfg(test)]

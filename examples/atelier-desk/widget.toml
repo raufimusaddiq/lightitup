@@ -46,6 +46,15 @@ kind = "fs"
 path = "notes.md"
 parser = "markdown-tasks"
 
+[[actions]]
+id = "toggle_todo"
+kind = "fs"
+op = "toggle_markdown_task"
+path = "notes.md"
+params = { line = "integer" }
+
 [permissions]
 sources = ["system.time", "system.cpu", "system.memory", "system.network", "todos"]
 fs_read = ["notes.md"]
+fs_write = ["notes.md"]
+actions = ["toggle_todo"]

@@ -59,6 +59,10 @@ pub enum UiCommand {
     SetEditMode {
         enabled: bool,
     },
+    SetVisible {
+        id: String,
+        visible: bool,
+    },
     RenderPng {
         layout: ComputedLayout,
         reply: oneshot::Sender<Result<Vec<u8>, String>>,
@@ -213,6 +217,14 @@ impl UiHostState {
                     self.edit_mode = enabled;
                     for w in self.widgets.values_mut() {
                         w.window.set_edit_mode(enabled);
+                    }
+                }
+                UiCommand::SetVisible { id, visible } => {
+                    if let Some(w) = self.widgets.get(&id) {
+                        w.window.set_visible(visible);
+                        if visible {
+                            self.desktop_layer.apply_window_layer(w.window.hwnd(), w.layer);
+                        }
                     }
                 }
                 UiCommand::RenderPng { layout, reply } => {

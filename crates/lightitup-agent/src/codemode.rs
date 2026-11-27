@@ -9,8 +9,9 @@ use std::time::Instant;
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
 use lightitup_sources::{
     BuiltinCollector, fetch_http_source, list_builtin_topics, read_fs_source, read_shm_source,
+    run_command_source,
 };
-use lightitup_win::{discover_desktop_icons_host, list_monitors};
+use lightitup_win::{discover_desktop_icons_host, get_desktop_wallpaper_path, list_monitors};
 use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,7 +54,8 @@ globalThis.console = {
 const __SCHEMA = {
   desktop: ["context"],
   sources: ["list", "read", "test", "push"],
-  widgets: ["list", "upsert", "move", "reload", "rollback", "remove", "inspect", "previewDraft"],
+  widgets: ["list", "upsert", "move", "reload", "rollback", "remove", "inspect", "previewDraft", "action"],
+  groups: ["list", "show", "hide", "toggle", "reload"],
   theme: ["get", "set"],
   daemon: ["status", "editMode"],
 };
@@ -235,11 +237,13 @@ fn format_js_err(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
 pub fn build_desktop_context(pipe_name: &str) -> Value {
     let monitors = list_monitors().unwrap_or_default();
     let host = discover_desktop_icons_host();
+    let wallpaper_path = get_desktop_wallpaper_path();
     let active_widgets = PipeClient::new(pipe_name)
         .call_blocking("widget.list", json!({}))
         .unwrap_or_else(|_| json!([]));
     json!({
         "desktopHost": host,
+        "wallpaperPath": wallpaper_path,
         "monitors": monitors,
         "activeWidgets": active_widgets,
     })
@@ -304,6 +308,14 @@ fn dispatch_host_call(
                         .map(|n| n as usize);
                     read_shm_source("shm-test", name, max_bytes)
                 }
+                "command" => {
+                    let argv: Vec<String> = args
+                        .get("cmd")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .ok_or("sources.test(command) requires string[] `cmd`")?;
+                    let parser = args.get("parser").and_then(|v| v.as_str()).unwrap_or("raw");
+                    run_command_source("cmd-test", &argv, parser, None, 4000)
+                }
                 _ => {
                     let topic = args
                         .get("topic")
@@ -344,6 +356,24 @@ fn dispatch_host_call(
             .map_err(|e| e.to_string()),
         ("widgets", "inspect") => PipeClient::new(pipe_name)
             .call_blocking("widget.inspect", args)
+            .map_err(|e| e.to_string()),
+        ("widgets", "action") => PipeClient::new(pipe_name)
+            .call_blocking("widget.action", args)
+            .map_err(|e| e.to_string()),
+        ("groups", "list") => PipeClient::new(pipe_name)
+            .call_blocking("group.list", json!({}))
+            .map_err(|e| e.to_string()),
+        ("groups", "show") => PipeClient::new(pipe_name)
+            .call_blocking("group.show", args)
+            .map_err(|e| e.to_string()),
+        ("groups", "hide") => PipeClient::new(pipe_name)
+            .call_blocking("group.hide", args)
+            .map_err(|e| e.to_string()),
+        ("groups", "toggle") => PipeClient::new(pipe_name)
+            .call_blocking("group.toggle", args)
+            .map_err(|e| e.to_string()),
+        ("groups", "reload") => PipeClient::new(pipe_name)
+            .call_blocking("group.reload", args)
             .map_err(|e| e.to_string()),
         ("theme", "get") => PipeClient::new(pipe_name)
             .call_blocking("theme.get", json!({}))

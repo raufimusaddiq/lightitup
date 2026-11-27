@@ -14,6 +14,8 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::vault::SecretVault;
+
 struct WinHttpHandle(*mut c_void);
 
 impl Drop for WinHttpHandle {
@@ -31,19 +33,57 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Performs an HTTP/HTTPS request using Windows inbox `WinHTTP` (native TLS + system proxy,
-/// zero OpenSSL/rustls dependency bloat) and returns a canonical `TopicEnvelope`.
-pub fn fetch_http_source(
+/// Performs an HTTP/HTTPS request using Windows inbox `WinHTTP`, resolving any `${secret:KEY}`
+/// placeholders inside URL and headers via `vault` (if provided) right before dispatch.
+pub fn fetch_http_source_with_vault(
     topic: &str,
     url: &str,
     method: &str,
     headers: &BTreeMap<String, String>,
     parser: Option<&str>,
+    vault: Option<&SecretVault>,
 ) -> TopicEnvelope {
     let start = Instant::now();
     let now_ms = Local::now().timestamp_millis();
 
-    match fetch_http_raw(url, method, headers) {
+    let (resolved_url, resolved_headers) = if let Some(v) = vault {
+        let u = match v.interpolate(url) {
+            Ok(s) => s,
+            Err(err) => {
+                return TopicEnvelope {
+                    topic: topic.to_string(),
+                    status: SourceStatus::Error,
+                    updated_at_ms: now_ms,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    data: Value::Null,
+                    error: Some(err),
+                };
+            }
+        };
+        let mut h = BTreeMap::new();
+        for (k, val) in headers {
+            match v.interpolate(val) {
+                Ok(resolved) => {
+                    h.insert(k.clone(), resolved);
+                }
+                Err(err) => {
+                    return TopicEnvelope {
+                        topic: topic.to_string(),
+                        status: SourceStatus::Error,
+                        updated_at_ms: now_ms,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        data: Value::Null,
+                        error: Some(err),
+                    };
+                }
+            }
+        }
+        (u, h)
+    } else {
+        (url.to_string(), headers.clone())
+    };
+
+    match fetch_http_raw(&resolved_url, method, &resolved_headers) {
         Ok((status_code, body)) => {
             let parser_kind = parser.unwrap_or("auto").trim().to_ascii_lowercase();
             let data = match parser_kind.as_str() {
@@ -94,6 +134,17 @@ pub fn fetch_http_source(
             error: Some(err),
         },
     }
+}
+
+/// Performs an HTTP/HTTPS request without secret vault resolution.
+pub fn fetch_http_source(
+    topic: &str,
+    url: &str,
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    parser: Option<&str>,
+) -> TopicEnvelope {
+    fetch_http_source_with_vault(topic, url, method, headers, parser, None)
 }
 
 fn fetch_http_raw(

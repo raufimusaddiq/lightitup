@@ -2,7 +2,7 @@
 
 **A native Windows desktop widget engine built in Rust** combining Rainmeter's ultra-light footprint and wallpaper-pinned ergonomics with JSX/TSX and polyglot authoring, universal custom datasources, and an agent-first Co-Design control plane.
 
-> **Status:** Active development. **Milestone 1A, 1B, 2, and Milestone 3 Core** (live Win32 desktop daemon, single-GPU `Windows.UI.Composition` `HostBackdropBrush` frosted glass with cached bitmaps + `Close()` teardown, Helper-Window `Win+D` Z-order stack, Named Pipe IPC, zero-allocation idle tick fingerprinting, HMR file watcher, `oxc` + QuickJS-NG / polyglot `process` NDJSON / zero-VM `declarative` runtimes, `builtin`/`fs`/`http`/`shm`/`data.push` datasources, `.liup` archives, native MCP server, confined Codemode sandbox, DPAPI vault, and shared `useTheme()` store) are implemented and verified with automated memory-leak soak tests.
+> **Status:** Active development. **Milestone 1A, 1B, 2, 3 Core, and Milestone 3B** (live Win32 desktop daemon, single-GPU `Windows.UI.Composition` `HostBackdropBrush` frosted glass, Helper-Window `Win+D` stack, Named Pipe IPC, zero-allocation idle tick fingerprinting, HMR file watcher, `oxc` + QuickJS-NG / polyglot `process` NDJSON / zero-VM `declarative` runtimes, `builtin`/`fs`/`http`/`shm`/`command`/`script`/`data.push` datasources, bidirectional `[[actions]]` (`toggle_markdown_task`, `audio.*`, `media.*`, `http`, `command`, `emit`), WIC `Image` + Direct2D `Svg` paths, `${secret:KEY}` auto-interpolation, `IDesktopWallpaper` context, `.liup` archives, widget groups, native MCP server, and confined Codemode sandbox) are implemented and verified. Release CLI/daemon binary measures **11.39 MB** (`1.67 ms` release JS eval on `examples/atelier-desk`).
 
 <p align="center">
   <img src="examples/atelier-desk/preview.png" alt="Atelier Desk transparent frosted widget rendered natively by LightItUp Direct2D" width="780" />
@@ -56,9 +56,11 @@ cargo run -p lightitup-cli -- widget preview examples/atelier-desk `
   --tree target/atelier-desk.tree.json `
   --json
 
-# Test custom filesystem, WinHTTP, and Windows shared memory (`shm`) datasources standalone
+# Test custom filesystem, WinHTTP, Windows shared memory (`shm`), and structured `command` datasources
 cargo run -p lightitup-cli -- source test fs examples/atelier-desk/notes.md --parser markdown-tasks --json
 cargo run -p lightitup-cli -- source test shm Local\\MySharedMem --max-bytes 256 --json
+cargo run -p lightitup-cli -- source test command --cmd powershell --cmd "-NoProfile" --cmd "-Command" --cmd "Write-Output ok" --json
+cargo run -p lightitup-cli -- sensor list --json
 cargo run -p lightitup-cli -- sensor read system.cpu --json
 ```
 
@@ -72,9 +74,12 @@ cargo run -p lightitup-cli -- daemon start --json
 cargo run -p lightitup-cli -- widget upsert examples/atelier-desk --json
 cargo run -p lightitup-cli -- widget upsert examples/minimal-clock --json
 
-# Move, toggle Alt+Drag / Edit Mode, capture live inspect screenshots, or roll back
+# Move, trigger bidirectional actions, control widget groups, capture screenshots, or roll back
 cargo run -p lightitup-cli -- widget list --json
 cargo run -p lightitup-cli -- widget move atelier-desk --anchor top-right --layer desktop --json
+cargo run -p lightitup-cli -- widget action atelier-desk toggle_todo --args '{"line":2}' --json
+cargo run -p lightitup-cli -- group list --json
+cargo run -p lightitup-cli -- group toggle workspace --json
 cargo run -p lightitup-cli -- widget inspect atelier-desk --screenshot target/live.png --json
 cargo run -p lightitup-cli -- daemon edit-mode --enabled true --json
 cargo run -p lightitup-cli -- widget rollback atelier-desk --json
@@ -115,13 +120,13 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, COM/WinRT thre
 | Crate | Responsibility |
 |---|---|
 | `lightitup-protocol` | `WidgetManifest`, `WidgetNode` scene IR, style structs, JSON-RPC / NDJSON schemas |
-| `lightitup-win` | Win32 desktop host (`SHELLDLL_DefView`), Helper-Window `Win+D` stack, anchor placement, `WM_NCHITTEST` click-through, fullscreen detection, System Tray |
-| `lightitup-render` | Taffy Flexbox/Grid layout, utility class & color parser, analytic springs, Direct2D / DirectWrite / `Windows.UI.Composition` live presenter + headless PNG |
-| `lightitup-sources` | Topic bus (TTL expiry), mock overrides, built-in telemetry, `fs`, WinHTTP `http`, RAII `shm`, DPAPI secret vault |
-| `lightitup-runtime` | `oxc` + QuickJS-NG `js` micro-runtime, polyglot NDJSON `process` runtime, zero-VM `declarative` JSON/TOML runtime |
-| `lightitup-daemon` | Single-GPU STA UI + `DWriteTextMeasurer`, Named Pipe IPC, idle-skip HMR, snapshots, `.liup` bundles |
+| `lightitup-win` | Win32 desktop host (`SHELLDLL_DefView`), `IDesktopWallpaper` context, Helper-Window `Win+D` stack, anchor placement, `WM_NCHITTEST` click-through, visibility groups, fullscreen detection, System Tray |
+| `lightitup-render` | Taffy Flexbox/Grid layout, utility class & color parser, analytic springs, Direct2D / DirectWrite / WIC `Image` / Direct2D `Svg` / `Windows.UI.Composition` live presenter + headless PNG |
+| `lightitup-sources` | Topic bus (TTL expiry), mock overrides, 10 built-in telemetry topics (`system.*`, `audio.volume`, `media.now_playing`, `os.*`), `fs`, WinHTTP `http` (`${secret:KEY}`), `shm`, `command`, bidirectional `[[actions]]`, DPAPI vault |
+| `lightitup-runtime` | `oxc` + QuickJS-NG `js` micro-runtime, confined `script` transformers, polyglot NDJSON `process` runtime, zero-VM `declarative` JSON/TOML runtime |
+| `lightitup-daemon` | Single-GPU STA UI + `DWriteTextMeasurer`, Named Pipe IPC, idle-skip HMR, live `Click`/`Wheel` actions, widget groups, snapshots, `.liup` bundles |
 | `lightitup-agent` | Agent SDK `.d.ts` / authoring guides, native MCP server (`stdio` + HTTP), confined Codemode |
-| `lightitup-cli` | Unified `lightitup` binary (`doctor`, `monitor`, `sensor`, `source`, `data`, `daemon`, `widget`, `mcp`, `exec`, `secret`, `theme`, `sdk`) |
+| `lightitup-cli` | Unified `lightitup` binary (`doctor`, `monitor`, `sensor`, `source`, `data`, `group`, `daemon`, `widget`, `mcp`, `exec`, `secret`, `theme`, `sdk`) |
 
 ---
 
@@ -151,7 +156,8 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, COM/WinRT thre
 - [x] External `process` NDJSON runtime (Python, PowerShell, Bun/Node, cmd, native executables with RAII child reap) & zero-VM `declarative` TOML/JSON runtime
 - [x] Generic Windows `shm` shared-memory datasource (`OpenFileMappingW` + `VirtualQuery` with RAII handle/view guards), TTL `data.push` topics, and `.liup` bundle export/import
 - [x] Single-GPU daemon (`DWriteTextMeasurer` + cached `ID2D1Bitmap1` + WinRT `.Close()` + zero-alloc idle ticks + QuickJS GC + watcher unwatch + automated memory-leak soak tests)
-- [ ] `stream` (WebSocket/SSE), `script` transformers, expanded Windows providers (WASAPI `audio.fft`, GPU, SMTC, brightness), and lazy opt-in `webview`
+- [x] **Milestone 3B — Interactive Actions, Rich Rendering, Sensors & Groups:** Bidirectional `[[actions]]` (`toggle_markdown_task`, `append_line`, `audio.*`, `media.*`, `http`, `command`, `emit`) + live `onClick`/`onWheel` dispatch, `command` & `script` datasources, `${secret:KEY}` HTTP auto-interpolation, WIC `Image` + Direct2D `Svg` paths, `system.disk` / `system.battery` / `audio.volume` / `media.now_playing` / `os.window` / `os.recycle_bin`, `IDesktopWallpaper` context, `group list|show|hide|toggle|reload`, and `11.39 MB` LTO-stripped release binary
+- [ ] **Milestone 3C (Up Next):** `stream` (WebSocket/SSE), live 60fps springs & `_hover`/`_active`, WASAPI loopback `audio.fft`, `system.gpu`, `display.brightness`, wallpaper rect crop, GPU device-loss recovery, pipe DACL + policy engine, `WM_DISPLAYCHANGE`/`WM_MOVING` edge snapping, and lazy opt-in `webview`
 
 ---
 

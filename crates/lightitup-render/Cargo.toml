@@ -30,6 +30,8 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_Graphics_Imaging_D2D",
     "Win32_System_Com",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",

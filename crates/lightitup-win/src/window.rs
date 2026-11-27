@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TrackPopupMenu, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, IDC_ARROW, MA_NOACTIVATE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, SW_HIDE,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, IDC_ARROW, MA_NOACTIVATE,
 };
 use windows::core::{BOOL, w};
 
@@ -194,6 +194,13 @@ impl WidgetWindow {
 
     pub fn set_backdrop(&self, backdrop: BackdropMode) {
         apply_host_backdrop_dwm(self.hwnd, backdrop);
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        // SAFETY: Valid widget HWND on the UI thread.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
     }
 
     pub fn set_bounds(&self, rect: Rect) {

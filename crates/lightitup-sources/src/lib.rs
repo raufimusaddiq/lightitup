@@ -1,20 +1,26 @@
 //! Universal datasource topic bus, mock overrides, native Windows builtin telemetry,
-//! filesystem (`fs`) datasources, WinHTTP (`http`) datasources, Windows shared memory (`shm`),
-//! and DPAPI encrypted secrets vault.
+//! filesystem (`fs`), WinHTTP (`http` + DPAPI secret interpolation), Windows shared memory (`shm`),
+//! structured `argv` command runners (`command`), and bidirectional custom actions.
 
+pub mod actions;
 pub mod builtin;
 pub mod bus;
+pub mod command_source;
 pub mod fs_source;
 pub mod http_source;
 pub mod shm_source;
 pub mod vault;
+pub mod win_sensors;
 
-pub use builtin::{BuiltinCollector, BuiltinTopicMeta, list_builtin_topics};
+pub use actions::execute_action;
+pub use builtin::{BuiltinCollector, BuiltinTopicMeta, is_builtin_topic, list_builtin_topics};
 pub use bus::TopicBus;
+pub use command_source::run_command_source;
 pub use fs_source::{read_fs_source, resolve_source_path};
-pub use http_source::fetch_http_source;
+pub use http_source::{fetch_http_source, fetch_http_source_with_vault};
+pub use lightitup_protocol::{decode_b64, encode_b64};
 pub use shm_source::read_shm_source;
-pub use vault::{SecretVault, decode_b64, encode_b64};
+pub use vault::SecretVault;
 
 use std::path::Path;
 
@@ -37,6 +43,16 @@ pub fn evaluate_source_spec(
     collector: &mut BuiltinCollector,
     base_dir: Option<&Path>,
 ) -> TopicEnvelope {
+    evaluate_source_spec_with_vault(spec, collector, base_dir, None)
+}
+
+/// Evaluates a single `SourceSpec` synchronously, resolving `${secret:...}` tokens via `vault`.
+pub fn evaluate_source_spec_with_vault(
+    spec: &SourceSpec,
+    collector: &mut BuiltinCollector,
+    base_dir: Option<&Path>,
+    vault: Option<&SecretVault>,
+) -> TopicEnvelope {
     match spec {
         SourceSpec::Builtin { topic, .. } => collector.read(topic),
         SourceSpec::Fs {
@@ -49,20 +65,23 @@ pub fn evaluate_source_spec(
             headers,
             parser,
             ..
-        } => fetch_http_source(id, url, method, headers, parser.as_deref()),
+        } => fetch_http_source_with_vault(id, url, method, headers, parser.as_deref(), vault),
         SourceSpec::Shm {
             id,
             name,
             max_bytes,
             ..
         } => read_shm_source(id, name, *max_bytes),
+        SourceSpec::Command {
+            id, cmd, parser, ..
+        } => run_command_source(id, cmd, parser, base_dir, 4000),
         other => TopicEnvelope {
             topic: source_topic_name(other).to_string(),
             status: SourceStatus::Unavailable,
             updated_at_ms: Local::now().timestamp_millis(),
             latency_ms: 0,
             data: Value::Null,
-            error: Some("streaming datasource kind requires live daemon event loop".into()),
+            error: Some("datasource kind handled by live daemon runtime loop".into()),
         },
     }
 }

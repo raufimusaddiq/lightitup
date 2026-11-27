@@ -12,7 +12,7 @@ pub mod window;
 
 pub use desktop_layer::{
     DesktopHostHandles, DesktopLayerController, WM_APP_FOREGROUND_CHANGED,
-    discover_desktop_icons_host, discover_desktop_icons_host_handles,
+    discover_desktop_icons_host, discover_desktop_icons_host_handles, get_desktop_wallpaper_path,
 };
 pub use doctor::{build_doctor_report, probe_windows_env};
 pub use fullscreen::is_fullscreen_active;

@@ -23,7 +23,7 @@ use lightitup_runtime::{
 };
 use lightitup_sources::{
     BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec, fetch_http_source,
-    list_builtin_topics, read_fs_source, read_shm_source,
+    list_builtin_topics, read_fs_source, read_shm_source, run_command_source,
 };
 use lightitup_win::{build_doctor_report, list_monitors};
 use serde::Serialize;
@@ -57,7 +57,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: SensorCmd,
     },
-    /// Test custom datasources (`fs`, `http`, `shm`) standalone
+    /// Test custom datasources (`fs`, `http`, `shm`, `command`) standalone
     Source {
         #[command(subcommand)]
         cmd: SourceCmd,
@@ -66,6 +66,11 @@ enum Commands {
     Data {
         #[command(subcommand)]
         cmd: DataCmd,
+    },
+    /// List, show, hide, toggle, or reload widget groups atomically
+    Group {
+        #[command(subcommand)]
+        cmd: GroupCmd,
     },
     /// Control the native LightItUp background desktop daemon
     Daemon {
@@ -202,6 +207,26 @@ enum SourceTestKind {
         #[arg(long)]
         json: bool,
     },
+    /// Run a structured `argv` command datasource (pass command after `--`)
+    Command {
+        #[arg(long, default_value = "raw")]
+        parser: String,
+        #[arg(long, default_value = "cmd-test")]
+        topic: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupCmd {
+    List { #[arg(long)] json: bool },
+    Show { group: String, #[arg(long)] json: bool },
+    Hide { group: String, #[arg(long)] json: bool },
+    Toggle { group: String, #[arg(long)] json: bool },
+    Reload { group: String, #[arg(long)] json: bool },
 }
 
 #[derive(Subcommand)]
@@ -344,6 +369,15 @@ enum WidgetCmd {
         file: PathBuf,
         #[arg(long)]
         out_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke a declared custom action (`builtin`, `fs`, `http`, `command`, `emit`) on a live widget
+    Action {
+        id: String,
+        action: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
         #[arg(long)]
         json: bool,
     },
@@ -620,7 +654,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
+                SourceTestKind::Command {
+                    parser,
+                    topic,
+                    json,
+                    argv,
+                } => {
+                    let env = run_command_source(&topic, &argv, &parser, None, 4000);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&env)?);
+                    } else {
+                        println!(
+                            "{} [{:?}] ({}ms) -> {}",
+                            env.topic, env.status, env.latency_ms, env.data
+                        );
+                    }
+                }
             },
+        },
+        Commands::Group { cmd } => match cmd {
+            GroupCmd::List { json } => {
+                let res = PipeClient::new(&pipe).call_blocking("group.list", json!({}))?;
+                print_value(&res, json)?;
+            }
+            GroupCmd::Show { group, json } => {
+                let res = PipeClient::new(&pipe)
+                    .call_blocking("group.show", json!({ "group": group }))?;
+                print_value(&res, json)?;
+            }
+            GroupCmd::Hide { group, json } => {
+                let res = PipeClient::new(&pipe)
+                    .call_blocking("group.hide", json!({ "group": group }))?;
+                print_value(&res, json)?;
+            }
+            GroupCmd::Toggle { group, json } => {
+                let res = PipeClient::new(&pipe)
+                    .call_blocking("group.toggle", json!({ "group": group }))?;
+                print_value(&res, json)?;
+            }
+            GroupCmd::Reload { group, json } => {
+                let res = PipeClient::new(&pipe)
+                    .call_blocking("group.reload", json!({ "group": group }))?;
+                print_value(&res, json)?;
+            }
         },
         Commands::Data { cmd } => match cmd {
             DataCmd::Push {
@@ -966,6 +1042,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 let report = import_liup_bundle(&file, &out_dir)?;
                 print_value(&serde_json::to_value(report)?, json)?;
+            }
+            WidgetCmd::Action {
+                id,
+                action,
+                args,
+                json,
+            } => {
+                let parsed_args: Value = serde_json::from_str(&args)?;
+                let res = PipeClient::new(&pipe).call_blocking(
+                    "widget.action",
+                    json!({ "id": id, "action": action, "args": parsed_args }),
+                )?;
+                print_value(&res, json)?;
             }
         },
         Commands::Sdk { cmd } => match cmd {

@@ -4,7 +4,12 @@ use chrono::Local;
 use lightitup_protocol::{SourceStatus, TopicEnvelope};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Networks, RefreshKind, System};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
+
+use crate::win_sensors::{
+    read_battery_status, read_foreground_window, read_master_volume, read_media_now_playing,
+    read_recycle_bin,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -13,7 +18,7 @@ pub struct BuiltinTopicMeta {
     pub description: &'static str,
 }
 
-/// Lists built-in universal OS telemetry topics available in Milestone 1.
+/// Lists built-in universal OS telemetry topics available on Windows.
 pub fn list_builtin_topics() -> Vec<BuiltinTopicMeta> {
     vec![
         BuiltinTopicMeta {
@@ -29,16 +34,46 @@ pub fn list_builtin_topics() -> Vec<BuiltinTopicMeta> {
             description: "Physical RAM used/total bytes, GB, and percentage",
         },
         BuiltinTopicMeta {
+            topic: "system.disk",
+            description: "Mounted volume free/total GB and disk utilization percentage",
+        },
+        BuiltinTopicMeta {
             topic: "system.network",
             description: "Active network interface rx/tx byte counters",
+        },
+        BuiltinTopicMeta {
+            topic: "system.battery",
+            description: "AC power online state, charging status, and battery percentage",
+        },
+        BuiltinTopicMeta {
+            topic: "audio.volume",
+            description: "Master Windows CoreAudio volume scalar/percent and mute state",
+        },
+        BuiltinTopicMeta {
+            topic: "media.now_playing",
+            description: "Active Windows SMTC media session track title, artist, album, and playback status",
+        },
+        BuiltinTopicMeta {
+            topic: "os.window",
+            description: "Active foreground window HWND and title",
+        },
+        BuiltinTopicMeta {
+            topic: "os.recycle_bin",
+            description: "Windows Recycle Bin item count and byte size",
         },
     ]
 }
 
-/// Stateful collector for built-in OS telemetry so CPU/network deltas stay accurate.
+/// Returns `true` if `topic` is served natively by `BuiltinCollector`.
+pub fn is_builtin_topic(topic: &str) -> bool {
+    list_builtin_topics().iter().any(|t| t.topic == topic)
+}
+
+/// Stateful collector for built-in OS telemetry so CPU/network/disk deltas stay accurate.
 pub struct BuiltinCollector {
     sys: System,
     networks: Networks,
+    disks: Disks,
     cpu_primed: bool,
 }
 
@@ -58,9 +93,11 @@ impl BuiltinCollector {
         .expect("failed to initialize sysinfo System");
         let networks =
             Networks::new_with_refreshed_list().expect("failed to initialize sysinfo Networks");
+        let disks = Disks::new_with_refreshed_list().expect("failed to initialize sysinfo Disks");
         Self {
             sys,
             networks,
+            disks,
             cpu_primed: false,
         }
     }
@@ -151,6 +188,39 @@ impl BuiltinCollector {
                     error: None,
                 }
             }
+            "system.disk" => {
+                self.disks.refresh(true);
+                const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+                let volumes: Vec<_> = self
+                    .disks
+                    .iter()
+                    .map(|d| {
+                        let total = d.total_space();
+                        let avail = d.available_space();
+                        let used = total.saturating_sub(avail);
+                        let pct = if total > 0 {
+                            ((used as f64 / total as f64) * 1000.0).round() / 10.0
+                        } else {
+                            0.0
+                        };
+                        json!({
+                            "mount": d.mount_point().to_string_lossy(),
+                            "name": d.name().to_string_lossy(),
+                            "totalGb": ((total as f64 / GB) * 10.0).round() / 10.0,
+                            "freeGb": ((avail as f64 / GB) * 10.0).round() / 10.0,
+                            "usagePercent": pct,
+                        })
+                    })
+                    .collect();
+                TopicEnvelope {
+                    topic: topic.into(),
+                    status: SourceStatus::Ok,
+                    updated_at_ms: now_ms,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    data: json!({ "volumes": volumes }),
+                    error: None,
+                }
+            }
             "system.network" => {
                 self.networks.refresh(true);
                 let mut total_rx = 0u64;
@@ -183,6 +253,11 @@ impl BuiltinCollector {
                     error: None,
                 }
             }
+            "system.battery" => read_battery_status(),
+            "audio.volume" => read_master_volume(),
+            "media.now_playing" => read_media_now_playing(),
+            "os.window" => read_foreground_window(),
+            "os.recycle_bin" => read_recycle_bin(),
             other => TopicEnvelope {
                 topic: other.into(),
                 status: SourceStatus::Unavailable,
@@ -200,7 +275,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_builtin_time_cpu_and_memory() {
+    fn reads_builtin_time_cpu_memory_disk_battery_and_os_sensors() {
         let mut collector = BuiltinCollector::new();
         let time_env = collector.read("system.time");
         assert_eq!(time_env.status, SourceStatus::Ok);
@@ -213,5 +288,18 @@ mod tests {
         let mem_env = collector.read("system.memory");
         assert_eq!(mem_env.status, SourceStatus::Ok);
         assert!(mem_env.data["totalBytes"].as_u64().unwrap_or(0) > 0);
+
+        let disk_env = collector.read("system.disk");
+        assert_eq!(disk_env.status, SourceStatus::Ok);
+        assert!(!disk_env.data["volumes"].as_array().unwrap().is_empty());
+
+        let bat_env = collector.read("system.battery");
+        assert_eq!(bat_env.status, SourceStatus::Ok);
+
+        let win_env = collector.read("os.window");
+        assert_eq!(win_env.status, SourceStatus::Ok);
+
+        let rb_env = collector.read("os.recycle_bin");
+        assert_eq!(rb_env.status, SourceStatus::Ok);
     }
 }

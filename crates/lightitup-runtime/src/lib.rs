@@ -1,11 +1,12 @@
 //! Widget runtime adapters:
-//! - Tier 1: Confined QuickJS-NG + `oxc` TSX micro-runtime (`js_runtime`)
+//! - Tier 1: Confined QuickJS-NG + `oxc` TSX micro-runtime (`js_runtime`) & derived `script_source`
 //! - Tier 2: Polyglot external process NDJSON stdio runtime (`process_runtime`)
 //! - Tier 3: Zero-VM declarative JSON/TOML template runtime (`declarative`)
 
 pub mod declarative;
 pub mod js_runtime;
 pub mod process_runtime;
+pub mod script_source;
 pub mod transpile;
 
 pub use declarative::render_declarative_widget;
@@ -13,6 +14,7 @@ pub use js_runtime::{
     JsRenderConfig, JsRenderOutput, render_js_widget, render_pretranspiled_js_widget,
 };
 pub use process_runtime::{render_process_widget, resolve_process_command};
+pub use script_source::run_script_transformer;
 pub use transpile::transpile_tsx;
 
 use thiserror::Error;

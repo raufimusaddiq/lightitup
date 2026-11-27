@@ -17,8 +17,17 @@ tokio.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+    "Media_Control",
     "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]

@@ -7,6 +7,7 @@ pub mod d2d_headless;
 pub mod layout;
 pub mod spring;
 pub mod style_parser;
+pub mod svg_path;
 
 pub use color::{GradientStop, PaintFill, Rgba, ShadowSpec, parse_box_shadow, parse_color, parse_paint};
 pub use composition::{CompositionEngine, WidgetCompositionSurface};

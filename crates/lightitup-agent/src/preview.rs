@@ -8,7 +8,9 @@ use lightitup_render::{D2dHeadlessRenderer, compute_layout};
 use lightitup_runtime::{
     JsRenderConfig, render_declarative_widget, render_js_widget, render_process_widget,
 };
-use lightitup_sources::{BuiltinCollector, TopicBus, encode_b64, evaluate_source_spec};
+use lightitup_sources::{
+    BuiltinCollector, TopicBus, encode_b64, evaluate_source_spec, is_builtin_topic,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -73,7 +75,7 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
                 bus.publish(evaluate_source_spec(src, &mut collector, Some(dir)));
             }
             for perm in &manifest.permissions.sources {
-                if bus.get_data(perm).is_none() && perm.starts_with("system.") {
+                if bus.get_data(perm).is_none() && is_builtin_topic(perm) {
                     bus.publish(collector.read(perm));
                 }
             }

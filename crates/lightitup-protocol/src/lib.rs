@@ -1,11 +1,13 @@
 //! Shared protocol schemas, manifest structures, Scene IR (`WidgetNode`),
 //! datasource specifications, and IPC/process wire types for LightItUp.
 
+pub mod base64;
 pub mod manifest;
 pub mod rpc;
 pub mod scene;
 pub mod source;
 
+pub use base64::{decode_b64, encode_b64};
 pub use manifest::*;
 pub use rpc::*;
 pub use scene::*;

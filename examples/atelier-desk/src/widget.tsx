@@ -306,8 +306,9 @@ export default function AtelierDesk() {
               >
                 {col.map((item, idx) => (
                   <div
-                    key={`t-${colIdx}-${idx}`}
+                    key={`task-line-${item.line ?? `${colIdx}-${idx}`}`}
                     className="flex flex-row items-center"
+                    onClick={`action:toggle_todo?line=${item.line}`}
                     style={{ width: 194, gap: 10 }}
                   >
                     <canvas

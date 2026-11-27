@@ -997,6 +997,29 @@ mod tests {
         assert_eq!(preview["result"]["content"][0]["mimeType"], "image/png");
         assert!(preview["result"]["content"][0]["data"].as_str().unwrap().len() > 100);
 
+        // 3D asset props are a trust boundary: a raw filesystem path surfaces as a diagnostic.
+        let p3d = handle_mcp_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "widget_preview_draft",
+                    "arguments": {
+                        "code": "export default function W() { return <scene3d width={64} height={64} meshes={[{ primitive: 'box', map: 'C:/Windows/win.ini' }]} />; }",
+                        "width": 64,
+                        "height": 64
+                    }
+                }
+            }),
+            &cfg,
+        )
+        .expect("3d preview response");
+        let summary: Value =
+            serde_json::from_str(p3d["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["diagnostics"][0]["code"], "asset_path_rejected", "{summary}");
+        assert!(summary["stats3d"]["drawCalls"].as_u64().unwrap() >= 1);
+
         let src_res = handle_mcp_message(
             &json!({
                 "jsonrpc": "2.0",

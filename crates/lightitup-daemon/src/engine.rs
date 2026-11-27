@@ -16,7 +16,7 @@ use lightitup_protocol::{
 };
 use lightitup_render::{
     ComputedLayout, DWriteTextMeasurer, InteractionState, WidgetSpringAnimator,
-    compute_layout_with_interaction, resolve_asset_uri,
+    compute_layout_with_interaction, resolve_widget_assets,
 };
 use lightitup_runtime::{
     JsRenderConfig, JsWidgetState, PersistentProcessSession, QueuedAction, dispatch_js_event,
@@ -2129,15 +2129,10 @@ fn is_persistent_process_script(entry_source: &str) -> bool {
     entry_source.contains("lightitup:persistent") || entry_source.contains("sys.stdin.readline")
 }
 
+/// Resolves bundle assets; 3D asset problems are logged (live widgets have no report channel).
 fn resolve_tree_assets(node: &mut WidgetNode, base_dir: &Path) {
-    if let Some(src) = node.image.as_deref()
-        && src.starts_with("asset://")
-        && let Ok(resolved) = resolve_asset_uri(src, Some(base_dir))
-    {
-        node.image = Some(resolved);
-    }
-    for child in &mut node.children {
-        resolve_tree_assets(child, base_dir);
+    for d in resolve_widget_assets(node, Some(base_dir)) {
+        warn!("[{}] {}{}", d.code, d.message, d.source.map(|s| format!(" ({s})")).unwrap_or_default());
     }
 }
 

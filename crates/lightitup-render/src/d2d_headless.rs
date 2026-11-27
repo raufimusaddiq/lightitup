@@ -71,6 +71,8 @@ pub struct D2dHeadlessRenderer {
     dwrite_factory: IDWriteFactory,
     wic_factory: Option<IWICImagingFactory>,
     wgpu_3d: std::sync::Mutex<Option<crate::wgpu_3d::Wgpu3dRenderer>>,
+    diagnostics: std::sync::Mutex<Vec<lightitup_protocol::Diagnostic>>,
+    stats3d: std::sync::Mutex<Option<lightitup_protocol::Render3dStats>>,
     driver_kind: String,
     adapter_name: Option<String>,
 }
@@ -134,9 +136,30 @@ impl D2dHeadlessRenderer {
             dwrite_factory,
             wic_factory,
             wgpu_3d: std::sync::Mutex::new(None),
+            diagnostics: std::sync::Mutex::new(Vec::new()),
+            stats3d: std::sync::Mutex::new(None),
             driver_kind,
             adapter_name,
         })
+    }
+
+    /// Drains diagnostics produced by 3D rendering since the last call.
+    pub fn take_diagnostics(&self) -> Vec<lightitup_protocol::Diagnostic> {
+        self.diagnostics.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default()
+    }
+
+    /// Drains accumulated 3D render stats since the last call (`None` if no 3D node rendered).
+    pub fn take_stats3d(&self) -> Option<lightitup_protocol::Render3dStats> {
+        self.stats3d.lock().ok().and_then(|mut s| s.take())
+    }
+
+    fn record_stats3d(&self, s: lightitup_protocol::Render3dStats) {
+        if let Ok(mut slot) = self.stats3d.lock() {
+            let acc = slot.get_or_insert_with(Default::default);
+            acc.triangles += s.triangles;
+            acc.draw_calls += s.draw_calls;
+            acc.render3d_ms += s.render3d_ms;
+        }
     }
 
     pub fn probe_gpu() -> GpuCheckReport {
@@ -926,9 +949,14 @@ impl D2dHeadlessRenderer {
                         if slot.is_none() {
                             *slot = Some(crate::wgpu_3d::Wgpu3dRenderer::new()?);
                         }
-                        slot.as_mut()
-                            .unwrap()
-                            .render_scene_bgra(scene, w_px, h_px)?
+                        let t0 = std::time::Instant::now();
+                        let bgra = slot.as_mut().unwrap().render_scene_bgra(scene, w_px, h_px)?;
+                        self.record_stats3d(lightitup_protocol::Render3dStats {
+                            triangles: 0,
+                            draw_calls: scene.meshes.len().max(1) as u32,
+                            render3d_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        });
+                        bgra
                     };
                     let props = D2D1_BITMAP_PROPERTIES1 {
                         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -2309,5 +2337,9 @@ mod tests {
         reader.next_frame(&mut buf).unwrap();
         let lit = buf.chunks_exact(4).filter(|p| p[3] > 200).count();
         assert!(lit > 400, "expected 3D icosphere pixels in D2D PNG, got {lit}");
+        let stats = renderer.take_stats3d().expect("3d stats recorded");
+        assert!(stats.draw_calls >= 1 && stats.render3d_ms > 0.0, "{stats:?}");
+        assert!(renderer.take_stats3d().is_none(), "take_stats3d drains");
+        assert!(renderer.take_diagnostics().is_empty());
     }
 }

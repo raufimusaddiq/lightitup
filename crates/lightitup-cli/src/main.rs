@@ -19,7 +19,7 @@ use lightitup_protocol::{
     ScalarOrPx, SensorMockParams, StyleProps, WidgetInspectParams, WidgetManifest, WidgetMoveParams,
     WidgetNode, WidgetRollbackParams, WindowLayer,
 };
-use lightitup_render::{D2dHeadlessRenderer, compute_layout, probe_3d_gpu};
+use lightitup_render::{D2dHeadlessRenderer, compute_layout, probe_3d_gpu, resolve_widget_assets};
 use lightitup_runtime::{
     JsRenderConfig, detect_webview2_runtime, render_declarative_widget, render_js_widget,
     render_process_widget,
@@ -660,6 +660,8 @@ struct PreviewReport {
     clipped_nodes: Vec<String>,
     zero_sized_nodes: Vec<String>,
     warnings: Vec<String>,
+    diagnostics: Vec<lightitup_protocol::Diagnostic>,
+    stats3d: Option<lightitup_protocol::Render3dStats>,
     console_logs: Vec<String>,
 }
 
@@ -1184,6 +1186,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
+                let mut tree = tree;
+                let mut diagnostics = resolve_widget_assets(&mut tree, Some(&dir));
                 let render_start = Instant::now();
                 let renderer = D2dHeadlessRenderer::new()?;
                 let layout = compute_layout(
@@ -1225,6 +1229,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     renderer.render_to_png(&layout)?
                 };
                 let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+                diagnostics.extend(renderer.take_diagnostics());
 
                 if let Some(parent) = out.parent()
                     && !parent.as_os_str().is_empty()
@@ -1257,6 +1262,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     clipped_nodes: layout.report.clipped_nodes,
                     zero_sized_nodes: layout.report.zero_sized_nodes,
                     warnings: layout.report.warnings,
+                    diagnostics,
+                    stats3d: renderer.take_stats3d(),
                     console_logs,
                 };
 

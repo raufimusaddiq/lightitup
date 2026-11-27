@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lightitup_protocol::{RuntimeKind, WidgetManifest};
-use lightitup_render::{D2dHeadlessRenderer, compute_layout, probe_3d_gpu};
+use lightitup_render::{D2dHeadlessRenderer, compute_layout, probe_3d_gpu, resolve_widget_assets};
 use lightitup_runtime::{JsRenderConfig, render_js_widget};
 use lightitup_sources::{
     BuiltinCollector, TopicBus, encode_b64, evaluate_source_spec, is_builtin_topic,
@@ -592,11 +592,14 @@ fn render_draft_json(req: &ShowcaseDraftReq) -> Result<Value, String> {
 
     let render_start = Instant::now();
     let renderer = D2dHeadlessRenderer::new().map_err(|e| e.to_string())?;
-    let layout = compute_layout(&js_out.tree, vw, vh, &renderer).map_err(|e| e.to_string())?;
+    let mut tree = js_out.tree;
+    let mut diagnostics = resolve_widget_assets(&mut tree, req.dir.as_deref().map(Path::new));
+    let layout = compute_layout(&tree, vw, vh, &renderer).map_err(|e| e.to_string())?;
     let width = layout.width.ceil().max(1.0) as u32;
     let height = layout.height.ceil().max(1.0) as u32;
     let png = renderer.render_to_png(&layout).map_err(|e| e.to_string())?;
     let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+    diagnostics.extend(renderer.take_diagnostics());
 
     Ok(json!({
         "widgetId": widget_id,
@@ -608,6 +611,8 @@ fn render_draft_json(req: &ShowcaseDraftReq) -> Result<Value, String> {
         "clippedNodes": layout.report.clipped_nodes,
         "zeroSizedNodes": layout.report.zero_sized_nodes,
         "warnings": layout.report.warnings,
+        "diagnostics": diagnostics,
+        "stats3d": renderer.take_stats3d(),
         "consoleLogs": js_out.console_logs,
         "pngBase64": encode_b64(&png),
     }))

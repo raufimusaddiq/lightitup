@@ -3,9 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use lightitup_protocol::{LayoutTreeReport, NodeKind, Rect, RuntimeKind, ScalarOrPx, StyleProps, WidgetManifest, WidgetNode};
+use lightitup_protocol::{Diagnostic, LayoutTreeReport, Render3dStats, NodeKind, Rect, RuntimeKind, ScalarOrPx, StyleProps, WidgetManifest, WidgetNode};
 use lightitup_render::{
-    D2dHeadlessRenderer, InteractionState, compute_layout_with_interaction, resolve_asset_uri,
+    D2dHeadlessRenderer, InteractionState, compute_layout_with_interaction, resolve_widget_assets,
 };
 use lightitup_runtime::{
     JsRenderConfig, build_webview_bridge_html, detect_webview2_runtime,
@@ -75,6 +75,11 @@ pub struct DraftPreviewResult {
     pub render_ms: f64,
     pub js_memory_bytes: usize,
     pub tree: LayoutTreeReport,
+    /// Actionable errors/warnings (3D assets, WGSL, recorder props, frame checks).
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
+    #[serde(default)]
+    pub stats3d: Option<Render3dStats>,
     pub console_logs: Vec<String>,
     pub out_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,9 +303,7 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
         }
     };
 
-    if let Some(dir) = base_dir.as_deref() {
-        resolve_preview_assets(&mut tree, dir);
-    }
+    let mut diagnostics = resolve_widget_assets(&mut tree, base_dir.as_deref());
     let render_start = Instant::now();
     let renderer = D2dHeadlessRenderer::new().map_err(|e| e.to_string())?;
     let interaction = InteractionState {
@@ -336,6 +339,8 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
             .map_err(|e| e.to_string())?
     };
     let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+    diagnostics.extend(renderer.take_diagnostics());
+    let stats3d = renderer.take_stats3d();
 
     let saved_path = if let Some(out_str) = &req.out_path {
         let p = Path::new(out_str);
@@ -398,6 +403,8 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
             render_ms,
             js_memory_bytes,
             tree: layout.report,
+            diagnostics,
+            stats3d,
             console_logs,
             out_path: saved_path,
             png_base64,
@@ -527,14 +534,3 @@ pub fn render_state_matrix(
     ))
 }
 
-fn resolve_preview_assets(node: &mut WidgetNode, dir: &Path) {
-    if let Some(src) = node.image.as_deref()
-        && src.starts_with("asset://")
-        && let Ok(resolved) = resolve_asset_uri(src, Some(dir))
-    {
-        node.image = Some(resolved);
-    }
-    for c in &mut node.children {
-        resolve_preview_assets(c, dir);
-    }
-}

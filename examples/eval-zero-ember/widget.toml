@@ -1,0 +1,5 @@
+id = "eval-zero-ember"
+name = "Ember Chronoforge"
+width = 400
+height = 640
+entry = "src/index.tsx"

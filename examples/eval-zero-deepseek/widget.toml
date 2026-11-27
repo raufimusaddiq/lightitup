@@ -1,0 +1,29 @@
+id = "orrery-clock"
+name = "Orrery"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 340
+height = 400
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+offset = [-28, -28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 500
+
+[permissions]
+sources = ["system.time"]

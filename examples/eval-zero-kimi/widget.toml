@@ -1,0 +1,30 @@
+id = "eval-zero-kimi-solstice"
+name = "Solstice Orbital Timepiece"
+version = "1.0.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 360
+height = 420
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+self_anchor = ["100%", "0%"]
+offset = [-24, 24]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[permissions]
+sources = ["system.time"]

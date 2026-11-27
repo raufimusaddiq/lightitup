@@ -89,10 +89,10 @@ enum Commands {
         #[command(subcommand)]
         cmd: WidgetCmd,
     },
-    /// Print agent SDK type definitions and authoring guide
+    /// Print agent SDK authoring guide (`widget.toml` schema, 2D/3D/WGSL) and TypeScript definitions
     Sdk {
         #[command(subcommand)]
-        cmd: SdkCmd,
+        cmd: Option<SdkCmd>,
     },
     /// Run the native Model Context Protocol (MCP) server (stdio or localhost HTTP)
     Mcp {
@@ -633,6 +633,15 @@ impl From<BackdropArg> for BackdropMode {
 
 #[derive(Subcommand)]
 enum SdkCmd {
+    /// Print the complete authoring guide (`widget.toml` schema, 2D/3D/WGSL contracts, diagnostics)
+    Guide,
+    /// Print `widget.d.ts` (JSX elements, StyleProps, 2D/3D canvas API, and all 15 sensor payloads)
+    Widget,
+    /// Print `codemode.d.ts` (`engine.*` sandbox API)
+    Codemode,
+    /// Print guide.md + widget.d.ts + codemode.d.ts in one output
+    All,
+    /// Legacy alias: print SDK docs by --kind (widget | codemode | guide | all)
     Types {
         #[arg(long, value_enum, default_value_t = SdkKind::Widget)]
         kind: SdkKind,
@@ -644,6 +653,7 @@ enum SdkKind {
     Widget,
     Codemode,
     Guide,
+    All,
 }
 
 #[derive(Serialize)]
@@ -1082,11 +1092,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             } => {
                 let manifest_path = dir.join("widget.toml");
-                let manifest_str = fs::read_to_string(&manifest_path)?;
-                let manifest = WidgetManifest::from_toml_str(&manifest_str)?;
+                let manifest_str = fs::read_to_string(&manifest_path).map_err(|e| {
+                    format!(
+                        "Missing or unreadable widget manifest at '{}' ({e}). Every widget bundle needs a `widget.toml` file (run `lightitup sdk guide` for the schema).",
+                        manifest_path.display()
+                    )
+                })?;
+                let manifest = WidgetManifest::from_toml_str(&manifest_str).map_err(|e| {
+                    format!(
+                        "Invalid widget manifest '{}': {e} (run `lightitup sdk guide` for the widget.toml schema).",
+                        manifest_path.display()
+                    )
+                })?;
 
                 let entry_path = dir.join(&manifest.entry);
-                let source_code = fs::read_to_string(&entry_path)?;
+                let source_code = fs::read_to_string(&entry_path).map_err(|e| {
+                    format!(
+                        "Missing widget entry file '{}' declared as `entry = \"{}\"` in '{}' ({e}).",
+                        entry_path.display(),
+                        manifest.entry,
+                        manifest_path.display()
+                    )
+                })?;
 
                 let mut bus = TopicBus::new();
                 let mut collector = BuiltinCollector::new();
@@ -1403,10 +1430,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Sdk { cmd } => match cmd {
-            SdkCmd::Types { kind } => match kind {
+            None => {
+                print!("{}", lightitup_agent::agent_guide_md());
+                println!(
+                    "\n---\nMore SDK docs: `lightitup sdk widget` (widget.d.ts) | `lightitup sdk codemode` (codemode.d.ts) | `lightitup sdk all`"
+                );
+            }
+            Some(SdkCmd::Guide) => print!("{}", lightitup_agent::agent_guide_md()),
+            Some(SdkCmd::Widget) => print!("{}", lightitup_agent::widget_sdk_dts()),
+            Some(SdkCmd::Codemode) => print!("{}", lightitup_agent::codemode_sdk_dts()),
+            Some(SdkCmd::All) => {
+                println!("{}", lightitup_agent::agent_guide_md());
+                println!("\n// ===== widget.d.ts =====\n{}", lightitup_agent::widget_sdk_dts());
+                println!("\n// ===== codemode.d.ts =====\n{}", lightitup_agent::codemode_sdk_dts());
+            }
+            Some(SdkCmd::Types { kind }) => match kind {
                 SdkKind::Widget => print!("{}", lightitup_agent::widget_sdk_dts()),
                 SdkKind::Codemode => print!("{}", lightitup_agent::codemode_sdk_dts()),
                 SdkKind::Guide => print!("{}", lightitup_agent::agent_guide_md()),
+                SdkKind::All => {
+                    println!("{}", lightitup_agent::agent_guide_md());
+                    println!("\n// ===== widget.d.ts =====\n{}", lightitup_agent::widget_sdk_dts());
+                    println!("\n// ===== codemode.d.ts =====\n{}", lightitup_agent::codemode_sdk_dts());
+                }
             },
         },
         Commands::Mcp { http, token } => {

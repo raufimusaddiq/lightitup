@@ -44,14 +44,22 @@ kind = "builtin"                  # builtin | fs | http | command | emit | proce
 op = "audio.toggle_mute"
 
 [permissions]
-sources = ["system.time"]         # declare subscribed topics; add network/fs_read/fs_write/actions as needed
+sources = ["system.time"]         # declare subscribed topics; add network/fs_read/fs_write as needed
+actions = ["toggle_mute"]         # optional: restrict to listed [[actions]] ids (omit to allow declared actions)
 ```
 
-3. **Authoring (`src/widget.tsx`):** Export a default function component in `.tsx`/`.jsx`/`.js`:
+3. **Authoring (`src/widget.tsx`):** Export a default function component in `.tsx`/`.jsx`/`.js`. **All hooks (`useSource`, `useState`, `usePersistedState`, `useAction`, `useTheme`, `useConfig`) are ambient globals — do NOT write `import` statements for them.**
+   - Minimal file skeleton:
+     ```tsx
+     export default function MyWidget() {
+       const time = useSource("system.time");
+       return <div style={{ width: 280, height: 280, display: "flex", flexDirection: "column" }}><span>{time.timeHms}</span></div>;
+     }
+     ```
    - 2D Elements: `<div>`, `<span>`, `<p>`, `<canvas>`, `<svg>`, `<img />`, `<slider />`, `<input />`.
    - 3D (`wgpu` DX12): `<canvas3d width={W} height={H} draw={(ctx) => ...} />` (see **3D** below), plus `<shader wgsl="..." time={...} uniforms={[...]} audioBands={[...]} />` for fullscreen WGSL backgrounds.
-   - Styling: Mix utility classes (`className="flex flex-col gap-2 p-4"`) and CSS-like `style={{ ... }}` (gradients, `textShadow`, `_hover`, springs). Inline `style` overrides `className`.
-   - Data & State: `useSource(topic)`, `useState(init)`, `usePersistedState(key, init)`, `useAction(id)`, `useTheme()`.
+   - 2D Layout & CSS Notes: Always set explicit `display: "flex"` + `flexDirection: "column" | "row"` on containers, and give empty bar tracks explicit `width` and `height` so Taffy does not collapse them to `0px`. `background` supports solid colors and `linear-gradient(...)` — CSS `radial-gradient(...)` is **not** supported (use `<canvas>` `ctx.radialGlow` or a `<shader>` instead).
+   - Time & Animation: `Date.now()` works in QuickJS; prefer `Number(useSource("system.time").unixMs || Date.now())` so `--mock system.time=...` produces deterministic preview frames.
 4. **Closed-Loop Verification:** Always run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (add `--wallpaper` when designing transparent wallpaper overlays; use `--mock` for edge cases) and inspect the PNG + `clippedNodes` + `diagnostics` before finishing.
 5. **Compositing & 2D-over-3D Cohesion:**
    - `backdropBlur: "frosted"` blurs the **Windows desktop wallpaper behind the window** (`HostBackdropBrush`), *not* sibling `<canvas3d>` or `<shader>` layers inside the same widget.
@@ -62,7 +70,7 @@ sources = ["system.time"]         # declare subscribed topics; add network/fs_re
 
 Real-time physically based rendering: GGX metal/rough materials, shadows, image-based lighting, bloom, fog, glTF models, and WGSL hooks. Everything is opt-in and nothing is lit by default, so the look is entirely yours. Names and units follow three.js r155+ (`MeshStandardMaterial`, physical lights). Full types are in `widget.d.ts` (`CanvasContext3D`).
 
-**Space.** +Y is up, right-handed, units are world units. Every primitive fits a 1×1×1 box centered on its position. The camera looks from `position` toward `target` (default `[0,0,5]` → origin, `fov` 50°).
+**Space & Primitive Axes.** +Y is up, right-handed, units are world units. Every primitive fits a 1×1×1 box centered on its position: `torus`, `ring`, and `plane` lie in the XY plane facing `+Z`; `cylinder` and `cone` stand vertically along `+Y`. The camera looks from `position` toward `target` (default `[0,0,5]` → origin, `fov` 50°). `Instance3D.color` tints albedo per instance while `emissive` is uniform across an `instances()` batch (split batches for multi-color emissive instances).
 
 **Minimal scene:**
 
@@ -106,7 +114,7 @@ fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* change o */
 - `fbm2(p, octaves)` and `fbm3(p, octaves)` in ≈[-1,1] (simplex based; remap with `n * 0.5 + 0.5` for [0,1]).
 - `voronoi2(p)` and `voronoi3(p)` return `vec2f(F1, F2)`.
 - `srgb_to_linear(vec3f)`, `linear_to_srgb(vec3f)`, `remap(v, a, b, c, d)`, `rotate2(p, angle)`.
-- `perturb_normal(n, world_pos, height, strength)` gives a bump from any height field. Call it outside per-pixel branches.
+- `perturb_normal(n, world_pos, height, strength)` gives a bump from any height field. Keep procedural height low-frequency with `strength` ≈ `0.02–0.08` (high-frequency noise speckles via screen derivatives; for crisp micro-detail, use object-space finite differences). Call outside per-pixel branches.
 - `tbn_normal(n, tangent, ts_normal)`.
 
 **Assets.** Use `asset://<path under the widget's assets/ folder>` or `data:` URIs only. Formats: textures PNG/JPG; environments `.hdr`/PNG/JPG; models `.glb`/`.gltf`, static only (animations, skins and Draco are not supported).
@@ -123,7 +131,7 @@ fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* change o */
 | `asset_path_rejected` / `asset_not_found` | Put the file under `assets/` and reference it as `asset://…`. |
 | `asset_decode_failed` / `texture_too_large` | Use a valid PNG/JPG/HDR/GLB, ≤ 4096 px. |
 | `gltf_unsupported_extension` / `gltf_feature_ignored` | Re-export without Draco; models are static. |
-| `no_light` / `frame_black` | Add a light, environment, ambient, or emissive. Check light position → target. |
+| `no_light` / `frame_black` | Add a light, environment, ambient, or emissive. Check light position → target. (Measures opaque `<canvas3d>` pixels only; transparent desktop background is ignored.) |
 | `frame_blown_out` | Lower intensities or `exposure` (ignore for deliberately white subjects). |
 | `mesh_outside_view` | Move the mesh or camera, or use `camera.fit`. |
 | `camera_inside_mesh` | Move the camera out (or use `side: "back"` for rooms). |

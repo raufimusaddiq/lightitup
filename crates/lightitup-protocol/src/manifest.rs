@@ -31,6 +31,14 @@ pub struct WidgetManifest {
 impl WidgetManifest {
     /// Parses and validates a `widget.toml` document.
     pub fn from_toml_str(src: &str) -> Result<Self, ProtocolError> {
+        if let Ok(raw) = toml::from_str::<toml::Table>(src) {
+            if raw.contains_key("width") || raw.contains_key("height") {
+                return Err(ProtocolError::InvalidManifest {
+                    field: "window".into(),
+                    reason: "`width` and `height` must be placed under `[window]`, not at the top level of widget.toml".into(),
+                });
+            }
+        }
         let manifest: Self = toml::from_str(src)?;
         manifest.validate()?;
         Ok(manifest)

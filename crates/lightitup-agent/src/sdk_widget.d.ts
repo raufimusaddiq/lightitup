@@ -26,6 +26,7 @@ export interface TimeSourceData {
   second: string;
   weekday: string;
   weekdayShort: string;
+  /** Formatted short date, e.g. "Sat · Nov 28". */
   dateDisplay: string;
   timeHm: string;
   timeHms: string;
@@ -44,6 +45,88 @@ export interface MemorySourceData {
   usagePercent: number;
   usedGb: number;
   totalGb: number;
+}
+
+export interface GpuSourceData {
+  name: string;
+  vendorId: number;
+  deviceId: number;
+  dedicatedVramMb: number;
+  vramUsedMb: number;
+  vramBudgetMb: number;
+  vramPercent: number;
+}
+
+export interface DiskSourceData {
+  disks: Array<{ name: string; mount: string; totalGb: number; availableGb: number; usedPercent: number }>;
+}
+
+export interface NetworkSourceData {
+  totalRxBytes: number;
+  totalTxBytes: number;
+  rxBytesPerSec?: number;
+  txBytesPerSec?: number;
+  interfaces: Array<{ name: unknown; rxBytes: number; txBytes: number; totalRxBytes: number; totalTxBytes: number }>;
+}
+
+export interface BatterySourceData {
+  present: boolean;
+  percent: number;
+  charging: boolean;
+  acOnline: boolean;
+}
+
+export interface AudioVolumeData {
+  volume: number;
+  scalar: number;
+  muted: boolean;
+}
+
+export interface AudioFftData {
+  /** 16 normalized frequency bands in [0, 1] from WASAPI loopback. */
+  bands: number[];
+  peak: number;
+  rms: number;
+}
+
+export interface DisplayBrightnessData {
+  percent: number;
+  current: number;
+  min: number;
+  max: number;
+}
+
+export interface MediaNowPlayingData {
+  active: boolean;
+  status: "playing" | "paused" | "stopped" | "changing" | "opened" | "closed";
+  title: string;
+  artist: string;
+  album: string;
+  thumbnail?: string;
+}
+
+export interface OsWindowData {
+  title: string;
+  processName: string;
+  pid: number;
+}
+
+export interface OsRecycleBinData {
+  empty: boolean;
+  itemCount: number;
+  sizeBytes: number;
+}
+
+export interface OsWifiData {
+  connected: boolean;
+  ssid: string;
+  signalPercent: number;
+}
+
+export interface OsBluetoothData {
+  available: boolean;
+  deviceCount: number;
+  connectedCount: number;
 }
 
 export interface StyleProps {
@@ -350,9 +433,22 @@ export interface CanvasContext3D {
   worldPerPixel(depth?: number): number;
 }
 
+// All hooks below are injected as AMBIENT GLOBALS in the QuickJS widget runtime (no `import` needed).
 export declare function useSource(topic: "system.time"): TimeSourceData;
 export declare function useSource(topic: "system.cpu"): CpuSourceData;
 export declare function useSource(topic: "system.memory"): MemorySourceData;
+export declare function useSource(topic: "system.gpu"): GpuSourceData;
+export declare function useSource(topic: "system.disk"): DiskSourceData;
+export declare function useSource(topic: "system.network"): NetworkSourceData;
+export declare function useSource(topic: "system.battery"): BatterySourceData;
+export declare function useSource(topic: "audio.volume"): AudioVolumeData;
+export declare function useSource(topic: "audio.fft"): AudioFftData;
+export declare function useSource(topic: "display.brightness"): DisplayBrightnessData;
+export declare function useSource(topic: "media.now_playing"): MediaNowPlayingData;
+export declare function useSource(topic: "os.window"): OsWindowData;
+export declare function useSource(topic: "os.recycle_bin"): OsRecycleBinData;
+export declare function useSource(topic: "os.wifi"): OsWifiData;
+export declare function useSource(topic: "os.bluetooth"): OsBluetoothData;
 export declare function useSource<T = Record<string, unknown>>(topic: SourceTopic): T;
 
 export declare function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];
@@ -360,3 +456,31 @@ export declare function usePersistedState<T>(key: string, initial: T | (() => T)
 export declare function useAction(id: string): ((args?: Record<string, unknown>) => void) & { id: string };
 export declare function useTheme(): Record<string, string | number>;
 export declare function useConfig<T = Record<string, unknown>>(): T;
+
+export interface BaseElementProps {
+  key?: string | number;
+  className?: string;
+  style?: StyleProps;
+  children?: unknown;
+  onClick?: (ev: { x?: number; y?: number; key?: string }) => void;
+  onWheel?: (ev: { delta?: number; key?: string }) => void;
+  onDrag?: (ev: { ratio?: number; x?: number; y?: number; key?: string }) => void;
+}
+
+declare global {
+  namespace JSX {
+    interface IntrinsicElements {
+      div: BaseElementProps;
+      span: BaseElementProps;
+      p: BaseElementProps;
+      canvas: BaseElementProps & { width: number; height: number; draw: (ctx: CanvasContext2D) => void };
+      canvas3d: BaseElementProps & { width: number; height: number; draw: (ctx: CanvasContext3D) => void };
+      scene3d: BaseElementProps & Scene3dSpec & { width: number; height: number };
+      shader: BaseElementProps & { width: number; height: number; wgsl: string; time?: number; uniforms?: number[]; audioBands?: number[] };
+      svg: BaseElementProps & { d: string; width?: number; height?: number };
+      img: BaseElementProps & { src: string; width?: number; height?: number };
+      slider: BaseElementProps & { value: number; min?: number; max?: number; onChange?: (ev: { value: number; ratio: number }) => void };
+      input: BaseElementProps & { value?: string; placeholder?: string; onChange?: (ev: { value: string }) => void };
+    }
+  }
+}

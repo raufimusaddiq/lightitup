@@ -53,7 +53,7 @@ fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* change o */
 **Built-in WGSL math (hooks and sky).** None of these impose a look:
 - Hashes: `hash11(f32)`, `hash21(vec2f)`, `hash22(vec2f)`, `hash31(vec3f)`, `hash33(vec3f)`, all in [0,1].
 - Noise: `value_noise2/3` in [0,1]; `gradient_noise2/3` and `simplex2/3` in ≈[-1,1].
-- `fbm2(p, octaves)` and `fbm3(p, octaves)` (simplex based).
+- `fbm2(p, octaves)` and `fbm3(p, octaves)` in ≈[-1,1] (simplex based; remap with `n * 0.5 + 0.5` for [0,1]).
 - `voronoi2(p)` and `voronoi3(p)` return `vec2f(F1, F2)`.
 - `srgb_to_linear(vec3f)`, `linear_to_srgb(vec3f)`, `remap(v, a, b, c, d)`, `rotate2(p, angle)`.
 - `perturb_normal(n, world_pos, height, strength)` gives a bump from any height field. Call it outside per-pixel branches.

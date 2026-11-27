@@ -1,23 +1,34 @@
-//! LightItUp core desktop widget daemon.
+//! LightItUp core desktop widget daemon: STA Win32 + `Windows.UI.Composition` UI thread,
+//! Tokio Named Pipe JSON-RPC server, HMR file watcher, revision snapshots, and state persistence.
 
-use serde::{Deserialize, Serialize};
+pub mod engine;
+pub mod ipc;
+pub mod state;
+pub mod ui_thread;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DaemonStatus {
-    pub running: bool,
-    pub pid: u32,
-    pub pipe_name: String,
-    pub active_widgets: usize,
-}
+pub use engine::{DaemonConfig, run_daemon};
+pub use ipc::PipeClient;
+pub use state::{
+    DEFAULT_PIPE_NAME, DaemonPersistedState, MAX_REVISIONS_PER_WIDGET, PersistedWidget,
+    WidgetRevision, default_data_dir,
+};
 
-impl DaemonStatus {
-    pub fn standalone_probe() -> Self {
-        Self {
-            running: false,
-            pid: std::process::id(),
-            pipe_name: r"\\.\pipe\lightitup".to_string(),
-            active_widgets: 0,
-        }
-    }
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("LightItUp daemon is already running on `{0}`")]
+    AlreadyRunning(String),
+    #[error("IPC error: {0}")]
+    Ipc(String),
+    #[error("RPC error: {0}")]
+    Rpc(String),
+    #[error("UI thread error: {0}")]
+    Ui(String),
+    #[error("runtime error: {0}")]
+    Runtime(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
 }

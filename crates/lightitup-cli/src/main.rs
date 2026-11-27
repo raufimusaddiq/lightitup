@@ -1,19 +1,32 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use lightitup_protocol::{SourceSpec, WidgetManifest};
+use lightitup_daemon::{DEFAULT_PIPE_NAME, DaemonConfig, PipeClient, default_data_dir, run_daemon};
+use lightitup_protocol::{
+    Anchor, BackdropMode, ClickThroughMode, MonitorTarget, SensorMockParams, WidgetInspectParams,
+    WidgetManifest, WidgetMoveParams, WidgetRollbackParams, WindowLayer,
+};
 use lightitup_render::{D2dHeadlessRenderer, compute_layout};
 use lightitup_runtime::{JsRenderConfig, render_js_widget};
-use lightitup_sources::{BuiltinCollector, TopicBus, list_builtin_topics};
+use lightitup_sources::{
+    BuiltinCollector, TopicBus, evaluate_source_spec, fetch_http_source, list_builtin_topics,
+    read_fs_source,
+};
 use lightitup_win::{build_doctor_report, list_monitors};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(name = "lightitup", version, about = "LightItUp native Windows desktop widget engine")]
 struct Cli {
+    /// Custom Named Pipe path (defaults to \\.\pipe\lightitup)
+    #[arg(long, global = true, default_value = DEFAULT_PIPE_NAME)]
+    pipe: String,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -30,12 +43,22 @@ enum Commands {
         #[command(subcommand)]
         cmd: MonitorCmd,
     },
-    /// Inspect and read built-in OS telemetry datasources
+    /// Inspect, read, and mock OS telemetry datasources
     Sensor {
         #[command(subcommand)]
         cmd: SensorCmd,
     },
-    /// Preview, inspect, and manage widget bundles
+    /// Test custom datasources (`fs`, `http`) standalone
+    Source {
+        #[command(subcommand)]
+        cmd: SourceCmd,
+    },
+    /// Control the native LightItUp background desktop daemon
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
+    /// Preview, deploy, move, inspect, and roll back widget bundles
     Widget {
         #[command(subcommand)]
         cmd: WidgetCmd,
@@ -66,6 +89,89 @@ enum SensorCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Override or clear a datasource topic on the live daemon
+    Mock {
+        topic: String,
+        /// JSON payload (omit with --clear to restore live data)
+        #[arg(long)]
+        data: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SourceCmd {
+    /// Evaluate a custom `fs` or `http` datasource standalone
+    Test {
+        #[command(subcommand)]
+        kind: SourceTestKind,
+    },
+}
+
+#[derive(Subcommand)]
+enum SourceTestKind {
+    Fs {
+        path: String,
+        #[arg(long, default_value = "raw")]
+        parser: String,
+        #[arg(long, default_value = "fs-test")]
+        topic: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Http {
+        url: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long)]
+        parser: Option<String>,
+        #[arg(long, default_value = "http-test")]
+        topic: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Run the desktop daemon in the foreground
+    Run {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_tray: bool,
+        #[arg(long)]
+        no_restore: bool,
+    },
+    /// Launch the desktop daemon in the background and wait until its Named Pipe is ready
+    Start {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_tray: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query live daemon status, PID, RAM usage, and active widget count
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully shut down the running daemon
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Toggle or set global drag Edit Mode on live desktop widgets
+    EditMode {
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -83,6 +189,149 @@ enum WidgetCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Load or hot-update a widget bundle onto the live desktop daemon
+    Upsert {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active widgets running on the live daemon
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move, re-anchor, or update window properties of a live widget
+    Move {
+        id: String,
+        #[arg(long)]
+        x: Option<i32>,
+        #[arg(long)]
+        y: Option<i32>,
+        #[arg(long)]
+        monitor: Option<String>,
+        #[arg(long, value_enum)]
+        anchor: Option<AnchorArg>,
+        #[arg(long, value_enum)]
+        layer: Option<LayerArg>,
+        #[arg(long, value_enum)]
+        click_through: Option<ClickThroughArg>,
+        #[arg(long, value_enum)]
+        backdrop: Option<BackdropArg>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Force reload a live widget from disk
+    Reload {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back a live widget to its previous (or specified) revision snapshot
+    Rollback {
+        id: String,
+        #[arg(long)]
+        rev: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect live bounds, layout tree, errors, and optionally capture a PNG screenshot
+    Inspect {
+        id: String,
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close and remove a widget from the live desktop daemon
+    Remove {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum AnchorArg {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl From<AnchorArg> for Anchor {
+    fn from(v: AnchorArg) -> Self {
+        match v {
+            AnchorArg::TopLeft => Anchor::TopLeft,
+            AnchorArg::Top => Anchor::Top,
+            AnchorArg::TopRight => Anchor::TopRight,
+            AnchorArg::Left => Anchor::Left,
+            AnchorArg::Center => Anchor::Center,
+            AnchorArg::Right => Anchor::Right,
+            AnchorArg::BottomLeft => Anchor::BottomLeft,
+            AnchorArg::Bottom => Anchor::Bottom,
+            AnchorArg::BottomRight => Anchor::BottomRight,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum LayerArg {
+    Desktop,
+    Normal,
+    Topmost,
+    StayTopmost,
+}
+
+impl From<LayerArg> for WindowLayer {
+    fn from(v: LayerArg) -> Self {
+        match v {
+            LayerArg::Desktop => WindowLayer::Desktop,
+            LayerArg::Normal => WindowLayer::Normal,
+            LayerArg::Topmost => WindowLayer::Topmost,
+            LayerArg::StayTopmost => WindowLayer::StayTopmost,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum ClickThroughArg {
+    Never,
+    Always,
+    Transparent,
+}
+
+impl From<ClickThroughArg> for ClickThroughMode {
+    fn from(v: ClickThroughArg) -> Self {
+        match v {
+            ClickThroughArg::Never => ClickThroughMode::Never,
+            ClickThroughArg::Always => ClickThroughMode::Always,
+            ClickThroughArg::Transparent => ClickThroughMode::Transparent,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum BackdropArg {
+    None,
+    Acrylic,
+    Mica,
+    Frosted,
+}
+
+impl From<BackdropArg> for BackdropMode {
+    fn from(v: BackdropArg) -> Self {
+        match v {
+            BackdropArg::None => BackdropMode::None,
+            BackdropArg::Acrylic => BackdropMode::Acrylic,
+            BackdropArg::Mica => BackdropMode::Mica,
+            BackdropArg::Frosted => BackdropMode::Frosted,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -126,6 +375,7 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let pipe = cli.pipe;
 
     match cli.command {
         Commands::Doctor { json } => {
@@ -190,6 +440,157 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{} [{:?}] -> {}", env.topic, env.status, env.data);
                 }
             }
+            SensorCmd::Mock {
+                topic,
+                data,
+                clear,
+                json,
+            } => {
+                let payload = if clear {
+                    None
+                } else if let Some(raw) = data {
+                    Some(serde_json::from_str::<Value>(&raw)?)
+                } else {
+                    return Err("provide --data '<json>' or --clear".into());
+                };
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking(
+                    "sensor.mock",
+                    serde_json::to_value(SensorMockParams {
+                        topic,
+                        data: payload,
+                    })?,
+                )?;
+                print_value(&res, json)?;
+            }
+        },
+        Commands::Source { cmd } => match cmd {
+            SourceCmd::Test { kind } => match kind {
+                SourceTestKind::Fs {
+                    path,
+                    parser,
+                    topic,
+                    json,
+                } => {
+                    let env = read_fs_source(&topic, &path, &parser, None);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&env)?);
+                    } else {
+                        println!(
+                            "{} [{:?}] ({}ms) -> {}",
+                            env.topic, env.status, env.latency_ms, env.data
+                        );
+                    }
+                }
+                SourceTestKind::Http {
+                    url,
+                    method,
+                    parser,
+                    topic,
+                    json,
+                } => {
+                    let env = fetch_http_source(
+                        &topic,
+                        &url,
+                        &method,
+                        &BTreeMap::new(),
+                        parser.as_deref(),
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&env)?);
+                    } else {
+                        println!(
+                            "{} [{:?}] ({}ms) -> {}",
+                            env.topic, env.status, env.latency_ms, env.data
+                        );
+                    }
+                }
+            },
+        },
+        Commands::Daemon { cmd } => match cmd {
+            DaemonCmd::Run {
+                data_dir,
+                no_tray,
+                no_restore,
+            } => {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(
+                        tracing_subscriber::EnvFilter::try_from_default_env()
+                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                    )
+                    .try_init();
+                let cfg = DaemonConfig {
+                    pipe_name: pipe,
+                    data_dir: data_dir.unwrap_or_else(default_data_dir),
+                    enable_tray: !no_tray,
+                    restore_state: !no_restore,
+                    enforce_single_instance: true,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(run_daemon(cfg))?;
+            }
+            DaemonCmd::Start {
+                data_dir,
+                no_tray,
+                json,
+            } => {
+                let client = PipeClient::new(&pipe);
+                if let Ok(status) = client.call_blocking("daemon.status", json!({})) {
+                    print_value(&status, json)?;
+                    return Ok(());
+                }
+                let exe = std::env::current_exe()?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("--pipe").arg(&pipe).arg("daemon").arg("run");
+                if let Some(dir) = data_dir {
+                    cmd.arg("--data-dir").arg(dir);
+                }
+                if no_tray {
+                    cmd.arg("--no-tray");
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _child = cmd.spawn()?;
+
+                for _ in 0..40 {
+                    if let Ok(status) = client.call_blocking("daemon.status", json!({})) {
+                        print_value(&status, json)?;
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                return Err("timed out waiting for LightItUp daemon Named Pipe".into());
+            }
+            DaemonCmd::Status { json } => {
+                let client = PipeClient::new(&pipe);
+                match client.call_blocking("daemon.status", json!({})) {
+                    Ok(val) => print_value(&val, json)?,
+                    Err(_) => {
+                        let offline = json!({
+                            "running": false,
+                            "pipeName": pipe,
+                        });
+                        print_value(&offline, json)?;
+                    }
+                }
+            }
+            DaemonCmd::Stop { json } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking("daemon.stop", json!({}))?;
+                print_value(&res, json)?;
+            }
+            DaemonCmd::EditMode { enabled, json } => {
+                let client = PipeClient::new(&pipe);
+                let params = match enabled {
+                    Some(v) => json!({ "enabled": v }),
+                    None => json!({}),
+                };
+                let res = client.call_blocking("daemon.edit_mode", params)?;
+                print_value(&res, json)?;
+            }
         },
         Commands::Widget { cmd } => match cmd {
             WidgetCmd::Preview {
@@ -210,9 +611,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut collector = BuiltinCollector::new();
 
                 for src in &manifest.sources {
-                    if let SourceSpec::Builtin { topic, .. } = src {
-                        bus.publish(collector.read(topic));
-                    }
+                    bus.publish(evaluate_source_spec(src, &mut collector, Some(&dir)));
                 }
                 for perm_topic in &manifest.permissions.sources {
                     if bus.get_data(perm_topic).is_none() && perm_topic.starts_with("system.") {
@@ -231,8 +630,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let js_out = render_js_widget(
                     &source_code,
                     &bus.snapshot_data_map(),
-                    &serde_json::json!({}),
-                    &serde_json::json!({}),
+                    &json!({}),
+                    &json!({}),
                     &JsRenderConfig {
                         entry_name: manifest.entry.clone(),
                         ..Default::default()
@@ -301,6 +700,86 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            WidgetCmd::Upsert { dir, json } => {
+                let abs = fs::canonicalize(&dir).unwrap_or(dir);
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking(
+                    "widget.upsert",
+                    json!({ "dir": abs.to_string_lossy() }),
+                )?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::List { json } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking("widget.list", json!({}))?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::Move {
+                id,
+                x,
+                y,
+                monitor,
+                anchor,
+                layer,
+                click_through,
+                backdrop,
+                json,
+            } => {
+                let monitor_target = monitor.map(|m| {
+                    if let Ok(idx) = m.parse::<usize>() {
+                        MonitorTarget::Index(idx)
+                    } else {
+                        MonitorTarget::Name(m)
+                    }
+                });
+                let params = WidgetMoveParams {
+                    id,
+                    x,
+                    y,
+                    monitor: monitor_target,
+                    anchor: anchor.map(Into::into),
+                    layer: layer.map(Into::into),
+                    click_through: click_through.map(Into::into),
+                    backdrop: backdrop.map(Into::into),
+                };
+                let client = PipeClient::new(&pipe);
+                let res =
+                    client.call_blocking("widget.move", serde_json::to_value(params)?)?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::Reload { id, json } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking("widget.reload", json!({ "id": id }))?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::Rollback { id, rev, json } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking(
+                    "widget.rollback",
+                    serde_json::to_value(WidgetRollbackParams { id, revision: rev })?,
+                )?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::Inspect {
+                id,
+                screenshot,
+                json,
+            } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking(
+                    "widget.inspect",
+                    serde_json::to_value(WidgetInspectParams {
+                        id,
+                        screenshot_path: screenshot.map(|p| p.to_string_lossy().into_owned()),
+                    })?,
+                )?;
+                print_value(&res, json)?;
+            }
+            WidgetCmd::Remove { id, json } => {
+                let client = PipeClient::new(&pipe);
+                let res = client.call_blocking("widget.remove", json!({ "id": id }))?;
+                print_value(&res, json)?;
+            }
         },
         Commands::Sdk { cmd } => match cmd {
             SdkCmd::Types { kind } => match kind {
@@ -311,5 +790,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     }
 
+    Ok(())
+}
+
+fn print_value(val: &Value, json_flag: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json_flag {
+        println!("{}", serde_json::to_string_pretty(val)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(val)?);
+    }
     Ok(())
 }

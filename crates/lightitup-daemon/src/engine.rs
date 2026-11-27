@@ -1,0 +1,1243 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use lightitup_protocol::{
+    BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, Rect, RpcRequest,
+    RpcResponse, SensorMockParams, SourceSpec, WidgetInspectParams, WidgetInspectReport,
+    WidgetManifest, WidgetMoveParams, WidgetRollbackParams, WidgetSummary, WidgetUpsertParams,
+    WindowLayer,
+};
+use lightitup_render::{ComputedLayout, D2dHeadlessRenderer, compute_layout};
+use lightitup_runtime::{JsRenderConfig, render_js_widget};
+use lightitup_sources::{
+    BuiltinCollector, TopicBus, evaluate_source_spec, resolve_source_path, source_topic_name,
+};
+use lightitup_win::{
+    MenuAction, WindowEvent, is_fullscreen_active, list_monitors, resolve_widget_rect,
+};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tracing::{info, warn};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::core::PCWSTR;
+
+use crate::DaemonError;
+use crate::ipc::serve_named_pipe;
+use crate::state::{
+    DEFAULT_PIPE_NAME, DaemonPersistedState, MAX_REVISIONS_PER_WIDGET, PersistedWidget,
+    WidgetRevision, default_data_dir,
+};
+use crate::ui_thread::{UiCommand, UiThreadHandle};
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub pipe_name: String,
+    pub data_dir: PathBuf,
+    pub enable_tray: bool,
+    pub restore_state: bool,
+    pub enforce_single_instance: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            data_dir: default_data_dir(),
+            enable_tray: true,
+            restore_state: true,
+            enforce_single_instance: true,
+        }
+    }
+}
+
+struct InstanceMutex(isize);
+
+impl Drop for InstanceMutex {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Valid kernel mutex handle owned exclusively by this daemon; `CloseHandle` is thread-safe.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut _));
+            }
+        }
+    }
+}
+
+fn acquire_instance_mutex(pipe_name: &str) -> Result<InstanceMutex, DaemonError> {
+    let sanitized: String = pipe_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("Local\\LightItUpDaemon_{sanitized}");
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Standard named mutex creation for single-instance enforcement.
+    unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr()))
+            .map_err(|e| DaemonError::Runtime(format!("CreateMutexW failed: {e}")))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return Err(DaemonError::AlreadyRunning(pipe_name.to_string()));
+        }
+        Ok(InstanceMutex(handle.0 as isize))
+    }
+}
+
+struct LoadedWidget {
+    id: String,
+    dir: PathBuf,
+    manifest: WidgetManifest,
+    entry_source: String,
+    bounds: Rect,
+    layer: WindowLayer,
+    click_through: ClickThroughMode,
+    backdrop: BackdropMode,
+    last_layout: Option<ComputedLayout>,
+    last_tree: Option<LayoutTreeReport>,
+    last_error: Option<String>,
+    console_logs: Vec<String>,
+    warnings: Vec<String>,
+    js_eval_ms: f64,
+    render_ms: f64,
+    js_memory_bytes: usize,
+    revision: u64,
+    revisions: VecDeque<WidgetRevision>,
+    last_http_poll: HashMap<String, Instant>,
+}
+
+impl LoadedWidget {
+    fn summary(&self) -> WidgetSummary {
+        WidgetSummary {
+            id: self.id.clone(),
+            name: self.manifest.name.clone(),
+            dir: self.dir.to_string_lossy().into_owned(),
+            bounds: self.bounds.clone(),
+            layer: self.layer,
+            click_through: self.click_through,
+            backdrop: self.backdrop,
+            revision: self.revision,
+            revisions_count: self.revisions.len(),
+            status: if self.last_error.is_some() {
+                "degraded".into()
+            } else {
+                "running".into()
+            },
+            last_error: self.last_error.clone(),
+            js_eval_ms: self.js_eval_ms,
+            render_ms: self.render_ms,
+            js_memory_bytes: self.js_memory_bytes,
+        }
+    }
+
+    fn subscribed_topics(&self) -> Vec<String> {
+        let mut topics = Vec::new();
+        for src in &self.manifest.sources {
+            topics.push(source_topic_name(src).to_string());
+        }
+        for p in &self.manifest.permissions.sources {
+            if !topics.contains(p) {
+                topics.push(p.clone());
+            }
+        }
+        topics
+    }
+}
+
+struct EngineCore {
+    config: DaemonConfig,
+    started_at: Instant,
+    edit_mode: bool,
+    fullscreen_paused: bool,
+    bus: TopicBus,
+    collector: BuiltinCollector,
+    layout_measurer: D2dHeadlessRenderer,
+    ui: UiThreadHandle,
+    widgets: BTreeMap<String, LoadedWidget>,
+    watcher: Option<RecommendedWatcher>,
+    watched_paths: Vec<PathBuf>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl EngineCore {
+    fn watch_path(&mut self, path: &Path) {
+        let canon = path.to_path_buf();
+        if self.watched_paths.contains(&canon) {
+            return;
+        }
+        if let Some(watcher) = self.watcher.as_mut() {
+            let mode = if canon.is_dir() {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if watcher.watch(&canon, mode).is_ok() {
+                self.watched_paths.push(canon);
+            }
+        }
+    }
+
+    fn save_state(&self) {
+        let persisted = DaemonPersistedState {
+            version: 1,
+            widgets: self
+                .widgets
+                .values()
+                .map(|w| PersistedWidget {
+                    id: w.id.clone(),
+                    dir: w.dir.to_string_lossy().into_owned(),
+                    x: w.bounds.x,
+                    y: w.bounds.y,
+                    layer: w.layer,
+                    click_through: w.click_through,
+                    backdrop: w.backdrop,
+                })
+                .collect(),
+        };
+        if let Err(err) = persisted.save(&self.config.data_dir) {
+            warn!("failed to persist state.json: {err}");
+        }
+    }
+
+    fn status_report(&self) -> DaemonStatusReport {
+        DaemonStatusReport {
+            running: true,
+            pid: std::process::id(),
+            pipe_name: self.config.pipe_name.clone(),
+            uptime_ms: self.started_at.elapsed().as_millis() as u64,
+            active_widgets: self.widgets.len(),
+            edit_mode: self.edit_mode,
+            fullscreen_paused: self.fullscreen_paused,
+            memory_working_set_bytes: current_working_set_bytes(),
+            data_dir: self.config.data_dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn refresh_sources_for_manifest(&mut self, manifest: &WidgetManifest, dir: &Path) {
+        for src in &manifest.sources {
+            let env = evaluate_source_spec(src, &mut self.collector, Some(dir));
+            self.bus.publish(env);
+        }
+        for perm in &manifest.permissions.sources {
+            if self.bus.get_data(perm).is_none() && perm.starts_with("system.") {
+                let env = self.collector.read(perm);
+                self.bus.publish(env);
+            }
+        }
+    }
+
+    fn eval_and_layout(
+        &self,
+        manifest: &WidgetManifest,
+        entry_source: &str,
+    ) -> Result<(ComputedLayout, f64, f64, usize, Vec<String>, Vec<String>), String> {
+        let data_map = self.bus.snapshot_data_map();
+        let js_out = render_js_widget(
+            entry_source,
+            &data_map,
+            &json!({}),
+            &json!({}),
+            &JsRenderConfig {
+                entry_name: manifest.entry.clone(),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        let render_start = Instant::now();
+        let layout = compute_layout(
+            &js_out.tree,
+            manifest.window.width,
+            manifest.window.height,
+            &self.layout_measurer,
+        )
+        .map_err(|e| e.to_string())?;
+        let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+
+        let warnings = layout.report.warnings.clone();
+        Ok((
+            layout,
+            js_out.eval_ms,
+            render_ms,
+            js_out.js_memory_bytes,
+            js_out.console_logs,
+            warnings,
+        ))
+    }
+
+    async fn upsert_widget(
+        &mut self,
+        dir_str: &str,
+        override_pos: Option<(i32, i32)>,
+    ) -> Result<WidgetSummary, String> {
+        let raw_dir = PathBuf::from(dir_str);
+        let dir = fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+        let manifest_path = dir.join("widget.toml");
+        let manifest_toml = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+        let manifest = WidgetManifest::from_toml_str(&manifest_toml).map_err(|e| e.to_string())?;
+        let entry_path = dir.join(&manifest.entry);
+        let entry_source = fs::read_to_string(&entry_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", entry_path.display()))?;
+
+        self.refresh_sources_for_manifest(&manifest, &dir);
+        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
+            self.eval_and_layout(&manifest, &entry_source)?;
+
+        let monitors = list_monitors().unwrap_or_default();
+        let w = layout.width.ceil().max(1.0) as i32;
+        let h = layout.height.ceil().max(1.0) as i32;
+        let mut rect = resolve_widget_rect(&manifest.window, w, h, &monitors);
+        if let Some((x, y)) = override_pos {
+            rect.x = x;
+            rect.y = y;
+        } else if let Some(prev) = self.widgets.get(&manifest.id) {
+            rect.x = prev.bounds.x;
+            rect.y = prev.bounds.y;
+        }
+
+        let layer = manifest.window.layer;
+        let click_through = manifest.window.click_through;
+        let backdrop = manifest.window.backdrop;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ui
+            .send(UiCommand::UpsertSurface {
+                id: manifest.id.clone(),
+                rect: rect.clone(),
+                layer,
+                click_through,
+                backdrop,
+                layout: layout.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|e| e.to_string())?;
+
+        let actual_bounds = reply_rx
+            .await
+            .map_err(|_| "UI thread dropped upsert reply".to_string())??;
+
+        // Watch widget directory and any external `fs` source paths for instant HMR.
+        self.watch_path(&dir);
+        for src in &manifest.sources {
+            if let SourceSpec::Fs { path, .. } = src {
+                let resolved = resolve_source_path(path, Some(&dir));
+                if let Some(parent) = resolved.parent() {
+                    self.watch_path(parent);
+                }
+            }
+        }
+
+        let id = manifest.id.clone();
+        let (next_rev, mut revisions) = match self.widgets.remove(&id) {
+            Some(old) => (old.revision + 1, old.revisions),
+            None => (1, VecDeque::new()),
+        };
+
+        revisions.push_back(WidgetRevision {
+            revision: next_rev,
+            saved_at_ms: Local::now().timestamp_millis(),
+            manifest_toml,
+            entry_source: entry_source.clone(),
+            x: actual_bounds.x,
+            y: actual_bounds.y,
+            layer,
+            click_through,
+            backdrop,
+        });
+        while revisions.len() > MAX_REVISIONS_PER_WIDGET {
+            revisions.pop_front();
+        }
+
+        let loaded = LoadedWidget {
+            id: id.clone(),
+            dir,
+            manifest,
+            entry_source,
+            bounds: actual_bounds,
+            layer,
+            click_through,
+            backdrop,
+            last_tree: Some(layout.report.clone()),
+            last_layout: Some(layout),
+            last_error: None,
+            console_logs,
+            warnings,
+            js_eval_ms,
+            render_ms,
+            js_memory_bytes,
+            revision: next_rev,
+            revisions,
+            last_http_poll: HashMap::new(),
+        };
+        let summary = loaded.summary();
+        self.widgets.insert(id, loaded);
+        self.save_state();
+        Ok(summary)
+    }
+
+    async fn reload_widget(&mut self, id: &str) -> Result<WidgetSummary, String> {
+        let Some(existing) = self.widgets.get(id) else {
+            return Err(format!("widget `{id}` is not loaded"));
+        };
+        let dir = existing.dir.clone();
+        let manifest_path = dir.join("widget.toml");
+        let manifest_toml = match fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_error = Some(format!("HMR manifest read error: {err}"));
+                }
+                return Err(format!("failed to read manifest: {err}"));
+            }
+        };
+        let manifest = match WidgetManifest::from_toml_str(&manifest_toml) {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_error = Some(format!("HMR manifest parse error: {err}"));
+                }
+                return Err(err.to_string());
+            }
+        };
+        let entry_path = dir.join(&manifest.entry);
+        let entry_source = match fs::read_to_string(&entry_path) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_error = Some(format!("HMR entry read error: {err}"));
+                }
+                return Err(format!("failed to read entry: {err}"));
+            }
+        };
+
+        self.refresh_sources_for_manifest(&manifest, &dir);
+
+        // Last-known-good HMR preservation: if compile/eval fails, keep the previous rendered frame!
+        let eval_res = self.eval_and_layout(&manifest, &entry_source);
+        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
+            match eval_res {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(w) = self.widgets.get_mut(id) {
+                        w.last_error = Some(err.clone());
+                    }
+                    return Err(err);
+                }
+            };
+
+        let backdrop = manifest.window.backdrop;
+        let dynamic_size = manifest.window.dynamic_size;
+        let _ = self.ui.send(UiCommand::PresentLayout {
+            id: id.to_string(),
+            layout: layout.clone(),
+            backdrop,
+            dynamic_size,
+        });
+
+        let w = self.widgets.get_mut(id).unwrap();
+        w.revision += 1;
+        w.manifest = manifest;
+        w.entry_source = entry_source.clone();
+        w.backdrop = backdrop;
+        w.bounds.width = layout.width.ceil().max(1.0) as i32;
+        w.bounds.height = layout.height.ceil().max(1.0) as i32;
+        w.last_tree = Some(layout.report.clone());
+        w.last_layout = Some(layout);
+        w.last_error = None;
+        w.console_logs = console_logs;
+        w.warnings = warnings;
+        w.js_eval_ms = js_eval_ms;
+        w.render_ms = render_ms;
+        w.js_memory_bytes = js_memory_bytes;
+        w.revisions.push_back(WidgetRevision {
+            revision: w.revision,
+            saved_at_ms: Local::now().timestamp_millis(),
+            manifest_toml,
+            entry_source,
+            x: w.bounds.x,
+            y: w.bounds.y,
+            layer: w.layer,
+            click_through: w.click_through,
+            backdrop: w.backdrop,
+        });
+        while w.revisions.len() > MAX_REVISIONS_PER_WIDGET {
+            w.revisions.pop_front();
+        }
+        let summary = w.summary();
+        self.save_state();
+        Ok(summary)
+    }
+
+    async fn move_widget(&mut self, params: WidgetMoveParams) -> Result<WidgetSummary, String> {
+        let Some(existing) = self.widgets.get(&params.id) else {
+            return Err(format!("widget `{}` is not loaded", params.id));
+        };
+
+        let mut target_rect = existing.bounds.clone();
+        if params.monitor.is_some() || params.anchor.is_some() {
+            let mut win_cfg = existing.manifest.window.clone();
+            if let Some(m) = params.monitor {
+                win_cfg.monitor = m;
+            }
+            if let Some(a) = params.anchor {
+                win_cfg.anchor = a;
+            }
+            let monitors = list_monitors().unwrap_or_default();
+            target_rect = resolve_widget_rect(
+                &win_cfg,
+                existing.bounds.width,
+                existing.bounds.height,
+                &monitors,
+            );
+        }
+        if let Some(x) = params.x {
+            target_rect.x = x;
+        }
+        if let Some(y) = params.y {
+            target_rect.y = y;
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ui
+            .send(UiCommand::UpdateWindow {
+                id: params.id.clone(),
+                rect: Some(target_rect),
+                layer: params.layer,
+                click_through: params.click_through,
+                backdrop: params.backdrop,
+                reply: reply_tx,
+            })
+            .map_err(|e| e.to_string())?;
+
+        let actual_bounds = reply_rx
+            .await
+            .map_err(|_| "UI thread dropped move reply".to_string())??;
+
+        let w = self.widgets.get_mut(&params.id).unwrap();
+        w.bounds = actual_bounds;
+        if let Some(ly) = params.layer {
+            w.layer = ly;
+        }
+        if let Some(ct) = params.click_through {
+            w.click_through = ct;
+        }
+        if let Some(bd) = params.backdrop {
+            w.backdrop = bd;
+        }
+        let summary = w.summary();
+        self.save_state();
+        Ok(summary)
+    }
+
+    async fn rollback_widget(
+        &mut self,
+        params: WidgetRollbackParams,
+    ) -> Result<WidgetSummary, String> {
+        let Some(existing) = self.widgets.get(&params.id) else {
+            return Err(format!("widget `{}` is not loaded", params.id));
+        };
+        let target = if let Some(rev) = params.revision {
+            existing
+                .revisions
+                .iter()
+                .find(|r| r.revision == rev)
+                .cloned()
+                .ok_or_else(|| format!("revision {rev} not found for `{}`", params.id))?
+        } else if existing.revisions.len() >= 2 {
+            existing.revisions[existing.revisions.len() - 2].clone()
+        } else {
+            return Err(format!(
+                "widget `{}` has no previous revision to roll back to",
+                params.id
+            ));
+        };
+
+        let manifest =
+            WidgetManifest::from_toml_str(&target.manifest_toml).map_err(|e| e.to_string())?;
+        let (layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings) =
+            self.eval_and_layout(&manifest, &target.entry_source)?;
+
+        let rect = Rect {
+            x: target.x,
+            y: target.y,
+            width: layout.width.ceil().max(1.0) as i32,
+            height: layout.height.ceil().max(1.0) as i32,
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.ui
+            .send(UiCommand::UpsertSurface {
+                id: params.id.clone(),
+                rect,
+                layer: target.layer,
+                click_through: target.click_through,
+                backdrop: target.backdrop,
+                layout: layout.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|e| e.to_string())?;
+
+        let actual_bounds = reply_rx
+            .await
+            .map_err(|_| "UI thread dropped rollback reply".to_string())??;
+
+        let w = self.widgets.get_mut(&params.id).unwrap();
+        w.manifest = manifest;
+        w.entry_source = target.entry_source;
+        w.bounds = actual_bounds;
+        w.layer = target.layer;
+        w.click_through = target.click_through;
+        w.backdrop = target.backdrop;
+        w.revision = target.revision;
+        w.last_tree = Some(layout.report.clone());
+        w.last_layout = Some(layout);
+        w.last_error = None;
+        w.console_logs = console_logs;
+        w.warnings = warnings;
+        w.js_eval_ms = js_eval_ms;
+        w.render_ms = render_ms;
+        w.js_memory_bytes = js_memory_bytes;
+        let summary = w.summary();
+        self.save_state();
+        Ok(summary)
+    }
+
+    async fn inspect_widget(
+        &self,
+        params: WidgetInspectParams,
+    ) -> Result<WidgetInspectReport, String> {
+        let Some(w) = self.widgets.get(&params.id) else {
+            return Err(format!("widget `{}` is not loaded", params.id));
+        };
+
+        let mut saved_path = None;
+        if let Some(path_str) = params.screenshot_path {
+            let Some(layout) = w.last_layout.clone() else {
+                return Err(format!("widget `{}` has no rendered layout yet", params.id));
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.ui
+                .send(UiCommand::RenderPng {
+                    layout,
+                    reply: reply_tx,
+                })
+                .map_err(|e| e.to_string())?;
+            let png_bytes = reply_rx
+                .await
+                .map_err(|_| "UI thread dropped screenshot reply".to_string())??;
+
+            let out_path = PathBuf::from(&path_str);
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&out_path, &png_bytes).map_err(|e| e.to_string())?;
+            saved_path = Some(out_path.to_string_lossy().into_owned());
+        }
+
+        Ok(WidgetInspectReport {
+            summary: w.summary(),
+            tree: w.last_tree.clone(),
+            console_logs: w.console_logs.clone(),
+            warnings: w.warnings.clone(),
+            screenshot_path: saved_path,
+        })
+    }
+
+    fn remove_widget(&mut self, id: &str) -> bool {
+        let removed = self.widgets.remove(id).is_some();
+        if removed {
+            let _ = self.ui.send(UiCommand::RemoveWidget { id: id.to_string() });
+            self.save_state();
+        }
+        removed
+    }
+
+    fn tick_sources_and_present(&mut self) {
+        let fullscreen = is_fullscreen_active();
+        self.fullscreen_paused = fullscreen;
+
+        if self.widgets.is_empty() {
+            return;
+        }
+
+        // Deduplicated builtin topics subscribed by active non-paused widgets.
+        let mut needed_builtins = Vec::<String>::new();
+        for w in self.widgets.values() {
+            if fullscreen && w.manifest.window.pause_on_fullscreen {
+                continue;
+            }
+            for topic in w.subscribed_topics() {
+                if topic.starts_with("system.") && !needed_builtins.contains(&topic) {
+                    needed_builtins.push(topic);
+                }
+            }
+        }
+        for topic in &needed_builtins {
+            let env = self.collector.read(topic);
+            self.bus.publish(env);
+        }
+
+        // Poll due `http` sources for active non-paused widgets.
+        let now = Instant::now();
+        let ids: Vec<String> = self.widgets.keys().cloned().collect();
+        for id in ids {
+            let (paused, dir, http_specs) = {
+                let w = &self.widgets[&id];
+                let paused = fullscreen && w.manifest.window.pause_on_fullscreen;
+                let specs: Vec<(String, SourceSpec, u64)> = w
+                    .manifest
+                    .sources
+                    .iter()
+                    .filter_map(|s| match s {
+                        SourceSpec::Http {
+                            id: sid,
+                            interval_ms,
+                            ..
+                        } => Some((sid.clone(), s.clone(), (*interval_ms).max(500))),
+                        _ => None,
+                    })
+                    .collect();
+                (paused, w.dir.clone(), specs)
+            };
+            if paused {
+                continue;
+            }
+
+            for (sid, spec, interval_ms) in http_specs {
+                let due = self.widgets[&id]
+                    .last_http_poll
+                    .get(&sid)
+                    .map(|t| now.duration_since(*t) >= Duration::from_millis(interval_ms))
+                    .unwrap_or(true);
+                if due {
+                    let env = evaluate_source_spec(&spec, &mut self.collector, Some(&dir));
+                    self.bus.publish(env);
+                    if let Some(w) = self.widgets.get_mut(&id) {
+                        w.last_http_poll.insert(sid, now);
+                    }
+                }
+            }
+
+            self.rerender_live_widget(&id);
+        }
+    }
+
+    fn rerender_live_widget(&mut self, id: &str) {
+        let Some((manifest, entry_source, backdrop, dynamic_size)) = self.widgets.get(id).map(|w| {
+            (
+                w.manifest.clone(),
+                w.entry_source.clone(),
+                w.backdrop,
+                w.manifest.window.dynamic_size,
+            )
+        }) else {
+            return;
+        };
+
+        match self.eval_and_layout(&manifest, &entry_source) {
+            Ok((layout, js_eval_ms, render_ms, js_memory_bytes, console_logs, warnings)) => {
+                let _ = self.ui.send(UiCommand::PresentLayout {
+                    id: id.to_string(),
+                    layout: layout.clone(),
+                    backdrop,
+                    dynamic_size,
+                });
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_tree = Some(layout.report.clone());
+                    w.last_layout = Some(layout);
+                    w.last_error = None;
+                    w.js_eval_ms = js_eval_ms;
+                    w.render_ms = render_ms;
+                    w.js_memory_bytes = js_memory_bytes;
+                    w.console_logs = console_logs;
+                    w.warnings = warnings;
+                }
+            }
+            Err(err) => {
+                if let Some(w) = self.widgets.get_mut(id) {
+                    w.last_error = Some(err);
+                }
+            }
+        }
+    }
+
+    async fn handle_fs_change(&mut self, paths: Vec<PathBuf>) {
+        let mut to_reload_bundle = Vec::new();
+        let mut to_rerender_fs = Vec::new();
+
+        for (id, w) in &self.widgets {
+            let mut bundle_hit = false;
+            for p in &paths {
+                if p.starts_with(&w.dir) {
+                    bundle_hit = true;
+                    break;
+                }
+            }
+            if bundle_hit {
+                to_reload_bundle.push(id.clone());
+                continue;
+            }
+
+            for src in &w.manifest.sources {
+                if let SourceSpec::Fs { path, .. } = src {
+                    let resolved = resolve_source_path(path, Some(&w.dir));
+                    if paths.iter().any(|p| p == &resolved || resolved.ends_with(p)) {
+                        to_rerender_fs.push((id.clone(), src.clone(), w.dir.clone()));
+                    }
+                }
+            }
+        }
+
+        for id in to_reload_bundle {
+            info!("HMR reloading widget `{id}` after file change");
+            if let Err(err) = self.reload_widget(&id).await {
+                warn!("HMR reload failed for `{id}` (keeping last-known-good frame): {err}");
+            }
+        }
+
+        for (id, spec, dir) in to_rerender_fs {
+            let env = evaluate_source_spec(&spec, &mut self.collector, Some(&dir));
+            self.bus.publish(env);
+            self.rerender_live_widget(&id);
+        }
+    }
+}
+
+fn current_working_set_bytes() -> u64 {
+    let mut pmc = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Standard read-only memory counter query for the current process.
+    unsafe {
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Runs `lightitup-daemon` in the current async Tokio context until stopped via IPC, Tray, or Ctrl+C.
+pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
+    let _instance_guard = if config.enforce_single_instance {
+        Some(acquire_instance_mutex(&config.pipe_name)?)
+    } else {
+        None
+    };
+
+    let (win_event_tx, mut win_event_rx) = mpsc::unbounded_channel::<WindowEvent>();
+    let ui = UiThreadHandle::spawn(config.enable_tray, win_event_tx)?;
+    let layout_measurer =
+        D2dHeadlessRenderer::new().map_err(|e| DaemonError::Runtime(e.to_string()))?;
+
+    let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+    let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        if let Ok(ev) = res
+            && !ev.paths.is_empty()
+        {
+            let _ = fs_tx.send(ev.paths);
+        }
+    })
+    .ok();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let core = Arc::new(Mutex::new(EngineCore {
+        config: config.clone(),
+        started_at: Instant::now(),
+        edit_mode: false,
+        fullscreen_paused: false,
+        bus: TopicBus::new(),
+        collector: BuiltinCollector::new(),
+        layout_measurer,
+        ui,
+        widgets: BTreeMap::new(),
+        watcher,
+        watched_paths: Vec::new(),
+        shutdown_tx: shutdown_tx.clone(),
+    }));
+
+    // Restore persisted widgets from `state.json` if enabled.
+    if config.restore_state {
+        let persisted = DaemonPersistedState::load(&config.data_dir);
+        for saved in persisted.widgets {
+            let mut guard = core.lock().await;
+            if let Err(err) = guard
+                .upsert_widget(&saved.dir, Some((saved.x, saved.y)))
+                .await
+            {
+                warn!("failed to restore widget `{}` from `{}`: {err}", saved.id, saved.dir);
+            }
+        }
+    }
+
+    // Spawn telemetry & fullscreen-pause loop.
+    let tick_core = Arc::clone(&core);
+    let mut tick_shutdown = shutdown_rx.clone();
+    let tick_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick_shutdown.changed() => {
+                    if *tick_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let mut guard = tick_core.lock().await;
+                    guard.tick_sources_and_present();
+                }
+            }
+        }
+    });
+
+    // Spawn window event & HMR file-watch dispatcher.
+    let ev_core = Arc::clone(&core);
+    let mut ev_shutdown = shutdown_rx.clone();
+    let ev_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = ev_shutdown.changed() => {
+                    if *ev_shutdown.borrow() {
+                        break;
+                    }
+                }
+                Some(ev) = win_event_rx.recv() => {
+                    let mut guard = ev_core.lock().await;
+                    match ev {
+                        WindowEvent::Moved { id, x, y } => {
+                            if let Some(w) = guard.widgets.get_mut(&id) {
+                                w.bounds.x = x;
+                                w.bounds.y = y;
+                            }
+                            guard.save_state();
+                        }
+                        WindowEvent::Menu { id, action } => match action {
+                            MenuAction::ToggleEditMode => {
+                                guard.edit_mode = !guard.edit_mode;
+                                let enabled = guard.edit_mode;
+                                let _ = guard.ui.send(UiCommand::SetEditMode { enabled });
+                            }
+                            MenuAction::RefreshWidget => {
+                                if let Some(wid) = id {
+                                    let _ = guard.reload_widget(&wid).await;
+                                }
+                            }
+                            MenuAction::ReloadAll => {
+                                let ids: Vec<String> = guard.widgets.keys().cloned().collect();
+                                for wid in ids {
+                                    let _ = guard.reload_widget(&wid).await;
+                                }
+                            }
+                            MenuAction::RemoveWidget => {
+                                if let Some(wid) = id {
+                                    guard.remove_widget(&wid);
+                                }
+                            }
+                            MenuAction::ExitDaemon => {
+                                let _ = guard.shutdown_tx.send(true);
+                            }
+                        },
+                        WindowEvent::DpiChanged { id, rect, .. } => {
+                            if let Some(w) = guard.widgets.get_mut(&id) {
+                                w.bounds = rect;
+                            }
+                            guard.rerender_live_widget(&id);
+                        }
+                        WindowEvent::Click { .. } | WindowEvent::Wheel { .. } => {}
+                    }
+                }
+                Some(paths) = fs_rx.recv() => {
+                    // Debounce rapid editor write/rename bursts (50ms).
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let mut batch = paths;
+                    while let Ok(more) = fs_rx.try_recv() {
+                        batch.extend(more);
+                    }
+                    let mut guard = ev_core.lock().await;
+                    guard.handle_fs_change(batch).await;
+                }
+            }
+        }
+    });
+
+    // RPC request handler closure.
+    let rpc_core = Arc::clone(&core);
+    let rpc_handler = Arc::new(move |req: RpcRequest| {
+        let core = Arc::clone(&rpc_core);
+        async move { dispatch_rpc(core, req).await }
+    });
+
+    info!("LightItUp daemon listening on `{}`", config.pipe_name);
+    let pipe_res = serve_named_pipe(config.pipe_name.clone(), rpc_handler, shutdown_rx.clone()).await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = tick_task.await;
+    let _ = ev_task.await;
+
+    // Flush state and shut down UI thread cleanly.
+    {
+        let mut guard = core.lock().await;
+        guard.save_state();
+        guard.ui.shutdown();
+    }
+
+    let _ = shutdown_rx.borrow();
+    pipe_res
+}
+
+async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcResponse {
+    let id = req.id;
+    let res: Result<Value, String> = match req.method.as_str() {
+        "daemon.status" => {
+            let guard = core.lock().await;
+            serde_json::to_value(guard.status_report()).map_err(|e| e.to_string())
+        }
+        "daemon.stop" => {
+            let guard = core.lock().await;
+            let _ = guard.shutdown_tx.send(true);
+            Ok(json!({ "stopping": true }))
+        }
+        "daemon.edit_mode" => {
+            let mut guard = core.lock().await;
+            let enabled = req
+                .params
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!guard.edit_mode);
+            guard.edit_mode = enabled;
+            let _ = guard.ui.send(UiCommand::SetEditMode { enabled });
+            Ok(json!({ "editMode": enabled }))
+        }
+        "widget.list" => {
+            let guard = core.lock().await;
+            let list: Vec<WidgetSummary> = guard.widgets.values().map(|w| w.summary()).collect();
+            serde_json::to_value(list).map_err(|e| e.to_string())
+        }
+        "widget.upsert" => match serde_json::from_value::<WidgetUpsertParams>(req.params) {
+            Ok(p) => {
+                let mut guard = core.lock().await;
+                guard
+                    .upsert_widget(&p.dir, None)
+                    .await
+                    .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+            }
+            Err(e) => Err(format!("invalid widget.upsert params: {e}")),
+        },
+        "widget.move" => match serde_json::from_value::<WidgetMoveParams>(req.params) {
+            Ok(p) => {
+                let mut guard = core.lock().await;
+                guard
+                    .move_widget(p)
+                    .await
+                    .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+            }
+            Err(e) => Err(format!("invalid widget.move params: {e}")),
+        },
+        "widget.reload" => {
+            let Some(wid) = req.params.get("id").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `id` parameter".into()),
+                };
+            };
+            let mut guard = core.lock().await;
+            guard
+                .reload_widget(wid)
+                .await
+                .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+        }
+        "widget.rollback" => match serde_json::from_value::<WidgetRollbackParams>(req.params) {
+            Ok(p) => {
+                let mut guard = core.lock().await;
+                guard
+                    .rollback_widget(p)
+                    .await
+                    .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+            }
+            Err(e) => Err(format!("invalid widget.rollback params: {e}")),
+        },
+        "widget.remove" => {
+            let Some(wid) = req.params.get("id").and_then(|v| v.as_str()) else {
+                return RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some("missing `id` parameter".into()),
+                };
+            };
+            let mut guard = core.lock().await;
+            let removed = guard.remove_widget(wid);
+            Ok(json!({ "id": wid, "removed": removed }))
+        }
+        "widget.inspect" => match serde_json::from_value::<WidgetInspectParams>(req.params) {
+            Ok(p) => {
+                let guard = core.lock().await;
+                guard
+                    .inspect_widget(p)
+                    .await
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            Err(e) => Err(format!("invalid widget.inspect params: {e}")),
+        },
+        "sensor.mock" => match serde_json::from_value::<SensorMockParams>(req.params) {
+            Ok(p) => {
+                let mut guard = core.lock().await;
+                if let Some(data) = p.data {
+                    guard.bus.set_mock(p.topic.clone(), data);
+                } else {
+                    guard.bus.clear_mock(&p.topic);
+                }
+                let ids: Vec<String> = guard.widgets.keys().cloned().collect();
+                for wid in ids {
+                    guard.rerender_live_widget(&wid);
+                }
+                Ok(json!({ "topic": p.topic, "updated": true }))
+            }
+            Err(e) => Err(format!("invalid sensor.mock params: {e}")),
+        },
+        other => Err(format!("unknown RPC method `{other}`")),
+    };
+
+    match res {
+        Ok(val) => RpcResponse {
+            id,
+            ok: true,
+            result: Some(val),
+            error: None,
+        },
+        Err(err) => RpcResponse {
+            id,
+            ok: false,
+            result: None,
+            error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::PipeClient;
+
+    #[tokio::test]
+    async fn daemon_named_pipe_lifecycle_upsert_move_inspect_rollback_stop() {
+        let nonce = Local::now().timestamp_nanos_opt().unwrap_or(1);
+        let pipe_name = format!(r"\\.\pipe\lightitup_test_{nonce}");
+        let temp_dir = std::env::temp_dir().join(format!("lightitup-daemon-test-{nonce}"));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("minimal-clock");
+
+        let cfg = DaemonConfig {
+            pipe_name: pipe_name.clone(),
+            data_dir: temp_dir.clone(),
+            enable_tray: false,
+            restore_state: false,
+            enforce_single_instance: false,
+        };
+
+        let server_handle = tokio::spawn(async move { run_daemon(cfg).await });
+
+        // Wait briefly for pipe server to bind.
+        let client = PipeClient::new(pipe_name.clone());
+        let mut ready = false;
+        for _ in 0..40 {
+            if client.call("daemon.status", json!({})).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "daemon Named Pipe failed to become ready");
+
+        // 1. Upsert minimal-clock widget live.
+        let upserted = client
+            .call(
+                "widget.upsert",
+                json!({ "dir": manifest_dir.to_string_lossy() }),
+            )
+            .await
+            .expect("widget.upsert should succeed");
+        assert_eq!(upserted["id"], "minimal-clock");
+        assert_eq!(upserted["revision"], 1);
+
+        // 2. Move widget & check updated coords.
+        let moved = client
+            .call(
+                "widget.move",
+                json!({ "id": "minimal-clock", "x": 120, "y": 80 }),
+            )
+            .await
+            .expect("widget.move should succeed");
+        assert_eq!(moved["bounds"]["x"], 120);
+        assert_eq!(moved["bounds"]["y"], 80);
+
+        // 3. Reload to create revision 2, then inspect with PNG screenshot.
+        let reloaded = client
+            .call("widget.reload", json!({ "id": "minimal-clock" }))
+            .await
+            .expect("widget.reload should succeed");
+        assert_eq!(reloaded["revision"], 2);
+
+        let shot_path = temp_dir.join("inspect.png");
+        let inspected = client
+            .call(
+                "widget.inspect",
+                json!({
+                    "id": "minimal-clock",
+                    "screenshotPath": shot_path.to_string_lossy()
+                }),
+            )
+            .await
+            .expect("widget.inspect should succeed");
+        assert_eq!(inspected["summary"]["id"], "minimal-clock");
+        assert!(shot_path.exists(), "inspect screenshot should exist");
+        assert!(fs::metadata(&shot_path).unwrap().len() > 500);
+
+        // 4. Rollback to revision 1.
+        let rolled = client
+            .call("widget.rollback", json!({ "id": "minimal-clock" }))
+            .await
+            .expect("widget.rollback should succeed");
+        assert_eq!(rolled["revision"], 1);
+
+        // 5. Remove widget & stop daemon cleanly.
+        let removed = client
+            .call("widget.remove", json!({ "id": "minimal-clock" }))
+            .await
+            .expect("widget.remove should succeed");
+        assert_eq!(removed["removed"], true);
+
+        let stopped = client
+            .call("daemon.stop", json!({}))
+            .await
+            .expect("daemon.stop should succeed");
+        assert_eq!(stopped["stopping"], true);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), server_handle)
+            .await
+            .expect("daemon should shut down promptly")
+            .expect("daemon task should not panic");
+        assert!(res.is_ok(), "daemon exited with error: {res:?}");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

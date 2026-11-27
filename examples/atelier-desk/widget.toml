@@ -1,0 +1,51 @@
+id = "atelier-desk"
+name = "Atelier Desk"
+version = "0.1.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop", "showcase"]
+
+[window]
+width = 780
+height = 324
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+self_anchor = ["100%", "0%"]
+offset = [-28, 28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "frosted"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+
+[[sources]]
+id = "memory"
+kind = "builtin"
+topic = "system.memory"
+
+[[sources]]
+id = "network"
+kind = "builtin"
+topic = "system.network"
+
+[[sources]]
+id = "todos"
+kind = "fs"
+path = "notes.md"
+parser = "markdown-tasks"
+
+[permissions]
+sources = ["system.time", "system.cpu", "system.memory", "system.network", "todos"]
+fs_read = ["notes.md"]

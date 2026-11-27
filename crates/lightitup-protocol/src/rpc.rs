@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::WidgetNode;
+use crate::{
+    Anchor, BackdropMode, ClickThroughMode, LayoutTreeReport, MonitorTarget, WidgetNode,
+    WindowLayer,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Rect {
@@ -116,4 +119,97 @@ pub enum ProcessWidgetMsg {
         action: String,
         args: Value,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusReport {
+    pub running: bool,
+    pub pid: u32,
+    pub pipe_name: String,
+    pub uptime_ms: u64,
+    pub active_widgets: usize,
+    pub edit_mode: bool,
+    pub fullscreen_paused: bool,
+    pub memory_working_set_bytes: u64,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetSummary {
+    pub id: String,
+    pub name: String,
+    pub dir: String,
+    pub bounds: Rect,
+    pub layer: WindowLayer,
+    pub click_through: ClickThroughMode,
+    pub backdrop: BackdropMode,
+    pub revision: u64,
+    pub revisions_count: usize,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub js_eval_ms: f64,
+    pub render_ms: f64,
+    pub js_memory_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetInspectReport {
+    pub summary: WidgetSummary,
+    pub tree: Option<LayoutTreeReport>,
+    pub console_logs: Vec<String>,
+    pub warnings: Vec<String>,
+    pub screenshot_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetUpsertParams {
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetMoveParams {
+    pub id: String,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub monitor: Option<MonitorTarget>,
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
+    #[serde(default)]
+    pub layer: Option<WindowLayer>,
+    #[serde(default)]
+    pub click_through: Option<ClickThroughMode>,
+    #[serde(default)]
+    pub backdrop: Option<BackdropMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetRollbackParams {
+    pub id: String,
+    #[serde(default)]
+    pub revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetInspectParams {
+    pub id: String,
+    #[serde(default)]
+    pub screenshot_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SensorMockParams {
+    pub topic: String,
+    #[serde(default)]
+    pub data: Option<Value>,
 }

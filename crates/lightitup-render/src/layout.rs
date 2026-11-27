@@ -34,6 +34,75 @@ pub struct ComputedLayout {
     pub report: LayoutTreeReport,
 }
 
+#[derive(Debug, Clone)]
+pub struct NodeHitRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub key: Option<String>,
+    pub interactive: bool,
+}
+
+impl ComputedLayout {
+    /// Returns the root card's uniform corner radius (if set), used to clip live backdrop blur.
+    pub fn root_corner_radius(&self) -> f32 {
+        self.nodes
+            .get(self.root_idx)
+            .and_then(|n| n.style.border_radius)
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    /// Extracts opaque visual and interactive node bounds in paint order for `WM_NCHITTEST`.
+    pub fn extract_hit_regions(&self) -> Vec<NodeHitRegion> {
+        let mut out = Vec::new();
+        self.collect_hit_regions(self.root_idx, &mut out);
+        out
+    }
+
+    fn collect_hit_regions(&self, idx: usize, out: &mut Vec<NodeHitRegion>) {
+        let Some(node) = self.nodes.get(idx) else {
+            return;
+        };
+        let interactive = node.node.handlers.on_click.is_some()
+            || node.node.handlers.on_wheel.is_some()
+            || node.node.handlers.on_hover.is_some()
+            || node.node.handlers.on_drag.is_some();
+
+        let has_visual = match node.node.kind {
+            NodeKind::Box => {
+                node.style.background.is_some()
+                    || node.style.border_color.is_some()
+                    || node.style.backdrop_blur.is_some()
+            }
+            NodeKind::Text => node
+                .node
+                .text
+                .as_deref()
+                .map(|t| !t.is_empty())
+                .unwrap_or(false),
+            NodeKind::Canvas | NodeKind::Svg | NodeKind::Image | NodeKind::Slider | NodeKind::TextInput => true,
+        };
+
+        let opacity = node.style.opacity.unwrap_or(1.0);
+        if (interactive || (has_visual && opacity > 0.02)) && node.width > 0.0 && node.height > 0.0 {
+            out.push(NodeHitRegion {
+                x: node.x,
+                y: node.y,
+                width: node.width,
+                height: node.height,
+                key: node.node.key.clone(),
+                interactive,
+            });
+        }
+
+        for &child in &node.children {
+            self.collect_hit_regions(child, out);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MeasureCtx {
     node_idx: usize,

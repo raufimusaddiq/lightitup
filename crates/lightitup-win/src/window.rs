@@ -1,0 +1,421 @@
+use std::sync::mpsc::Sender;
+
+use lightitup_protocol::{BackdropMode, ClickThroughMode, Rect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
+    HTTRANSPARENT, LoadCursorW, MF_SEPARATOR, MF_STRING, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TrackPopupMenu, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, IDC_ARROW, MA_NOACTIVATE,
+};
+use windows::core::{BOOL, w};
+
+use crate::WinError;
+use crate::desktop_layer::{to_wide, wide_ptr};
+
+/// A single node hit region in widget-local DIP coordinates for node-accurate `WM_NCHITTEST`.
+#[derive(Debug, Clone)]
+pub struct HitRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub key: Option<String>,
+    pub interactive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    RefreshWidget,
+    ToggleEditMode,
+    RemoveWidget,
+    ReloadAll,
+    ExitDaemon,
+}
+
+#[derive(Debug, Clone)]
+pub enum WindowEvent {
+    Moved {
+        id: String,
+        x: i32,
+        y: i32,
+    },
+    DpiChanged {
+        id: String,
+        dpi: u32,
+        rect: Rect,
+    },
+    Click {
+        id: String,
+        node_key: Option<String>,
+        x: f32,
+        y: f32,
+    },
+    Wheel {
+        id: String,
+        node_key: Option<String>,
+        delta: i16,
+    },
+    Menu {
+        id: Option<String>,
+        action: MenuAction,
+    },
+}
+
+const CMD_REFRESH_WIDGET: usize = 1001;
+const CMD_TOGGLE_EDIT_MODE: usize = 1002;
+const CMD_REMOVE_WIDGET: usize = 1003;
+const CMD_EXIT_DAEMON: usize = 1004;
+
+struct WindowState {
+    id: String,
+    click_through: ClickThroughMode,
+    edit_mode: bool,
+    hit_rects: Vec<HitRect>,
+    events: Sender<WindowEvent>,
+}
+
+impl WindowState {
+    fn hit_test_local(&self, lx: f32, ly: f32) -> (bool, Option<String>) {
+        // Walk in reverse paint order so topmost children win.
+        let mut hit_opaque = false;
+        let mut hit_key = None;
+        for r in self.hit_rects.iter().rev() {
+            if lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height {
+                hit_opaque = true;
+                if r.interactive {
+                    return (true, r.key.clone());
+                }
+                if hit_key.is_none() {
+                    hit_key = r.key.clone();
+                }
+            }
+        }
+        (hit_opaque, hit_key)
+    }
+}
+
+/// Owns a transparent, non-activating, DirectComposition-ready Win32 widget window (`HWND`).
+pub struct WidgetWindow {
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+}
+
+impl WidgetWindow {
+    pub fn create(
+        id: impl Into<String>,
+        rect: Rect,
+        click_through: ClickThroughMode,
+        backdrop: BackdropMode,
+        edit_mode: bool,
+        events: Sender<WindowEvent>,
+    ) -> Result<Self, WinError> {
+        let id = id.into();
+        // SAFETY: Called on the Win32 STA UI thread.
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            let class_name = w!("LightItUpWidgetWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(widget_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let title = to_wide(&format!("LightItUp: {id}"));
+            let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name,
+                wide_ptr(&title),
+                WS_POPUP,
+                rect.x,
+                rect.y,
+                rect.width.max(1),
+                rect.height.max(1),
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )?;
+
+            let state = Box::new(WindowState {
+                id,
+                click_through,
+                edit_mode,
+                hit_rects: Vec::new(),
+                events,
+            });
+            let state_ptr = Box::into_raw(state);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+
+            apply_host_backdrop_dwm(hwnd, backdrop);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            Ok(Self { hwnd, state_ptr })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn set_hit_rects(&mut self, rects: Vec<HitRect>) {
+        // SAFETY: `state_ptr` is uniquely owned by `WidgetWindow` on the UI thread.
+        unsafe {
+            (*self.state_ptr).hit_rects = rects;
+        }
+    }
+
+    pub fn set_click_through(&mut self, mode: ClickThroughMode) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).click_through = mode;
+        }
+    }
+
+    pub fn set_edit_mode(&mut self, enabled: bool) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).edit_mode = enabled;
+        }
+    }
+
+    pub fn set_backdrop(&self, backdrop: BackdropMode) {
+        apply_host_backdrop_dwm(self.hwnd, backdrop);
+    }
+
+    pub fn set_bounds(&self, rect: Rect) {
+        // SAFETY: Valid widget HWND on the UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                rect.x,
+                rect.y,
+                rect.width.max(1),
+                rect.height.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    pub fn current_bounds(&self) -> Rect {
+        let mut rc = RECT::default();
+        // SAFETY: Valid widget HWND.
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rc);
+        }
+        Rect {
+            x: rc.left,
+            y: rc.top,
+            width: rc.right - rc.left,
+            height: rc.bottom - rc.top,
+        }
+    }
+}
+
+impl Drop for WidgetWindow {
+    fn drop(&mut self) {
+        // SAFETY: Detach userdata pointer before destroying HWND, then free the Box.
+        unsafe {
+            if !self.hwnd.0.is_null() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            if !self.state_ptr.is_null() {
+                drop(Box::from_raw(self.state_ptr));
+                self.state_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn apply_host_backdrop_dwm(hwnd: HWND, backdrop: BackdropMode) {
+    let enable = BOOL(if backdrop == BackdropMode::None { 0 } else { 1 });
+    // SAFETY: Standard DWM window attribute toggle; safely ignored on older OS builds.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            (&enable as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+fn loword(val: isize) -> i16 {
+    (val & 0xFFFF) as i16
+}
+
+fn hiword(val: isize) -> i16 {
+    ((val >> 16) & 0xFFFF) as i16
+}
+
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &*ptr };
+
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let alt_down = (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+            if state.edit_mode || alt_down {
+                return LRESULT(HTCAPTION as isize);
+            }
+            match state.click_through {
+                ClickThroughMode::Always => return LRESULT(HTTRANSPARENT as isize),
+                ClickThroughMode::Never => return LRESULT(HTCLIENT as isize),
+                ClickThroughMode::Transparent => {
+                    let mut pt = POINT {
+                        x: loword(lparam.0) as i32,
+                        y: hiword(lparam.0) as i32,
+                    };
+                    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                    let (opaque, _) = state.hit_test_local(pt.x as f32, pt.y as f32);
+                    if opaque || state.hit_rects.is_empty() {
+                        return LRESULT(HTCLIENT as isize);
+                    } else {
+                        return LRESULT(HTTRANSPARENT as isize);
+                    }
+                }
+            }
+        }
+        WM_EXITSIZEMOVE => {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
+                let _ = state.events.send(WindowEvent::Moved {
+                    id: state.id.clone(),
+                    x: rc.left,
+                    y: rc.top,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            let rect = Rect {
+                x: suggested.left,
+                y: suggested.top,
+                width: suggested.right - suggested.left,
+                height: suggested.bottom - suggested.top,
+            };
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    rect.width.max(1),
+                    rect.height.max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+            let _ = state.events.send(WindowEvent::DpiChanged {
+                id: state.id.clone(),
+                dpi,
+                rect,
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let lx = loword(lparam.0) as f32;
+            let ly = hiword(lparam.0) as f32;
+            let (_, key) = state.hit_test_local(lx, ly);
+            let _ = state.events.send(WindowEvent::Click {
+                id: state.id.clone(),
+                node_key: key,
+                x: lx,
+                y: ly,
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = hiword(wparam.0 as isize);
+            let mut pt = POINT {
+                x: loword(lparam.0) as i32,
+                y: hiword(lparam.0) as i32,
+            };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let (_, key) = state.hit_test_local(pt.x as f32, pt.y as f32);
+            let _ = state.events.send(WindowEvent::Wheel {
+                id: state.id.clone(),
+                node_key: key,
+                delta,
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_widget_context_menu(hwnd, state);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn show_widget_context_menu(hwnd: HWND, state: &WindowState) {
+    // SAFETY: Standard Win32 popup HMENU created, tracked, and destroyed synchronously.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH_WIDGET, w!("Reload Widget"));
+        let edit_label = if state.edit_mode {
+            w!("Disable Edit Mode (Drag)")
+        } else {
+            w!("Enable Edit Mode (Drag)")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EDIT_MODE, edit_label);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REMOVE_WIDGET, w!("Close Widget"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT_DAEMON, w!("Exit LightItUp"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+
+        let action = match cmd.0 as usize {
+            CMD_REFRESH_WIDGET => Some(MenuAction::RefreshWidget),
+            CMD_TOGGLE_EDIT_MODE => Some(MenuAction::ToggleEditMode),
+            CMD_REMOVE_WIDGET => Some(MenuAction::RemoveWidget),
+            CMD_EXIT_DAEMON => Some(MenuAction::ExitDaemon),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let _ = state.events.send(WindowEvent::Menu {
+                id: Some(state.id.clone()),
+                action,
+            });
+        }
+    }
+}

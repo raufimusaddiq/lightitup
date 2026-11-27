@@ -103,6 +103,31 @@ function __createCanvasRecorder() {
       text(x, y, text, opts = {}) {
         ops.push({ op: "text", x, y, text: String(text), color: opts.color ?? "#ffffff", size: opts.size ?? 12 });
       },
+      sparkline(x, y, w, h, values, opts = {}) {
+        ops.push({
+          op: "sparkline",
+          x,
+          y,
+          w,
+          h,
+          values: Array.isArray(values) ? values.map((n) => Number(n) || 0) : [],
+          stroke: opts.stroke ?? "#38bdf8",
+          fill: opts.fill ?? null,
+          width: opts.width ?? 2,
+          dot: opts.dot ?? null,
+        });
+      },
+      radialGlow(cx, cy, rx, ry, opts = {}) {
+        ops.push({
+          op: "radialGlow",
+          cx,
+          cy,
+          rx,
+          ry,
+          inner: opts.inner ?? "rgba(56,189,248,0.35)",
+          outer: opts.outer ?? "rgba(56,189,248,0.0)",
+        });
+      },
     },
   };
 }

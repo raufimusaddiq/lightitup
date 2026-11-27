@@ -96,6 +96,8 @@ export interface CanvasContext2D {
   arc(cx: number, cy: number, r: number, startRad: number, endRad: number, opts: { stroke: string; width?: number; cap?: "butt" | "round" }): void;
   bars(x: number, y: number, w: number, h: number, values: number[], opts: { fill: string; gap?: number; radius?: number }): void;
   text(x: number, y: number, text: string, opts: { color: string; size?: number }): void;
+  sparkline(x: number, y: number, w: number, h: number, values: number[], opts: { stroke: string; fill?: string; width?: number; dot?: string }): void;
+  radialGlow(cx: number, cy: number, rx: number, ry: number, opts?: { inner?: string; outer?: string }): void;
 }
 
 export declare function useSource(topic: "system.time"): TimeSourceData;

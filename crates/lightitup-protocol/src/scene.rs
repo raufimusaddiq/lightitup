@@ -212,7 +212,7 @@ pub struct LiveBinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "op", rename_all = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum CanvasOp {
     Rect {
         x: f32,
@@ -290,6 +290,30 @@ pub enum CanvasOp {
         color: String,
         #[serde(default = "default_canvas_font_size")]
         size: f32,
+    },
+    /// Smooth Direct2D area-filled sparkline curve with optional glowing terminal indicator.
+    Sparkline {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        values: Vec<f32>,
+        stroke: String,
+        #[serde(default)]
+        fill: Option<String>,
+        #[serde(default = "default_stroke_width")]
+        width: f32,
+        #[serde(default)]
+        dot: Option<String>,
+    },
+    /// Native Direct2D `ID2D1RadialGradientBrush` volumetric glow orb.
+    RadialGlow {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        inner: String,
+        outer: String,
     },
 }
 

@@ -5,19 +5,21 @@ use lightitup_protocol::{CanvasOp, FontWeightSpec, GpuCheckReport, NodeKind, Sty
 use png::{BitDepth, ColorType, Encoder};
 use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
-    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Brush,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread, ID2D1RenderTarget,
-    ID2D1StrokeStyle,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_MAP_OPTIONS_READ, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread,
+    ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -56,7 +58,7 @@ pub struct D2dHeadlessRenderer {
     adapter_name: Option<String>,
 }
 
-struct MultithreadGuard<'a>(&'a ID2D1Multithread);
+pub(crate) struct MultithreadGuard<'a>(&'a ID2D1Multithread);
 
 impl Drop for MultithreadGuard<'_> {
     fn drop(&mut self) {
@@ -137,7 +139,11 @@ impl D2dHeadlessRenderer {
         }
     }
 
-    fn lock_multithread(&self) -> MultithreadGuard<'_> {
+    pub(crate) fn d2d_device(&self) -> &ID2D1Device {
+        &self._d2d_device
+    }
+
+    pub(crate) fn lock_multithread(&self) -> MultithreadGuard<'_> {
         // SAFETY: Released deterministically on guard drop.
         unsafe {
             self.multithread.Enter();
@@ -145,11 +151,15 @@ impl D2dHeadlessRenderer {
         MultithreadGuard(&self.multithread)
     }
 
-    pub fn render_to_png(&self, layout: &ComputedLayout) -> Result<Vec<u8>, RenderError> {
+    /// Renders `layout` into a GPU-resident premultiplied BGRA `ID2D1Bitmap1` on the shared
+    /// `ID2D1Device`, allowing zero-CPU-readback presentation onto `Windows.UI.Composition`
+    /// drawing surfaces.
+    pub(crate) fn render_to_gpu_bitmap(
+        &self,
+        layout: &ComputedLayout,
+    ) -> Result<(ID2D1Bitmap1, u32, u32), RenderError> {
         let width = layout.width.ceil().max(1.0) as u32;
         let height = layout.height.ceil().max(1.0) as u32;
-
-        let _guard = self.lock_multithread();
 
         let pixel_format = D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -162,18 +172,10 @@ impl D2dHeadlessRenderer {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             colorContext: ManuallyDrop::new(None),
         };
-        let staging_props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: pixel_format,
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            colorContext: ManuallyDrop::new(None),
-        };
 
         let size = D2D_SIZE_U { width, height };
-        // SAFETY: Valid D2D1DeviceContext and bitmap properties.
+        // SAFETY: Caller holds `lock_multithread` or executes on the owning device context.
         let target = unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &target_props)? };
-        let staging = unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &staging_props)? };
 
         unsafe {
             self.d2d_ctx.SetTarget(&target);
@@ -187,14 +189,34 @@ impl D2dHeadlessRenderer {
         }
 
         let paint_res = self.paint_node(layout, layout.root_idx, 1.0);
-
-        // SAFETY: Always pair BeginDraw with EndDraw and detach target before CPU staging copy.
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) };
         unsafe {
             self.d2d_ctx.SetTarget(None);
         }
         paint_res?;
         end_res?;
+
+        Ok((target, width, height))
+    }
+
+    pub fn render_to_png(&self, layout: &ComputedLayout) -> Result<Vec<u8>, RenderError> {
+        let _guard = self.lock_multithread();
+        let (target, width, height) = self.render_to_gpu_bitmap(layout)?;
+
+        let pixel_format = D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        let staging_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: ManuallyDrop::new(None),
+        };
+
+        let size = D2D_SIZE_U { width, height };
+        let staging = unsafe { self.d2d_ctx.CreateBitmap(size, None, 0, &staging_props)? };
 
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         // SAFETY: `target` is detached from render context; `staging` is CPU_READ.
@@ -703,6 +725,195 @@ impl D2dHeadlessRenderer {
                             &tl,
                             &brush,
                             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                }
+                CanvasOp::Sparkline {
+                    x,
+                    y,
+                    w,
+                    h,
+                    values,
+                    stroke,
+                    fill,
+                    width,
+                    dot,
+                } => {
+                    if values.len() < 2 {
+                        continue;
+                    }
+                    let step = *w / ((values.len() - 1) as f32).max(1.0);
+                    let pts: Vec<Vector2> = values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let norm = v.clamp(0.0, 1.0);
+                            Vector2 {
+                                X: ox + x + (i as f32) * step,
+                                Y: oy + y + (1.0 - norm) * *h,
+                            }
+                        })
+                        .collect();
+
+                    let chart_rect = D2D_RECT_F {
+                        left: ox + x,
+                        top: oy + y,
+                        right: ox + x + w,
+                        bottom: oy + y + h,
+                    };
+
+                    if let Some(fill_str) = fill
+                        && let Some(paint) = parse_paint(fill_str)
+                    {
+                        let brush = self.make_brush(&paint, chart_rect, opacity)?;
+                        let path = unsafe { self.d2d_factory.CreatePathGeometry()? };
+                        let sink = unsafe { path.Open()? };
+                        unsafe {
+                            sink.BeginFigure(
+                                Vector2 {
+                                    X: pts[0].X,
+                                    Y: oy + y + h,
+                                },
+                                D2D1_FIGURE_BEGIN_FILLED,
+                            );
+                            sink.AddLine(pts[0]);
+                            for i in 1..pts.len() {
+                                let p0 = pts[i - 1];
+                                let p1 = pts[i];
+                                let mid_x = (p0.X + p1.X) * 0.5;
+                                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                    point1: Vector2 { X: mid_x, Y: p0.Y },
+                                    point2: Vector2 { X: mid_x, Y: p1.Y },
+                                    point3: p1,
+                                });
+                            }
+                            sink.AddLine(Vector2 {
+                                X: pts[pts.len() - 1].X,
+                                Y: oy + y + h,
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink.Close()?;
+                            self.d2d_ctx.FillGeometry(&path, &brush, None);
+                        }
+                    }
+
+                    if let Some(paint) = parse_paint(stroke) {
+                        let brush = self.make_brush(&paint, chart_rect, opacity)?;
+                        let stroke_style = self.make_stroke_style(Some("round"))?;
+                        let path = unsafe { self.d2d_factory.CreatePathGeometry()? };
+                        let sink = unsafe { path.Open()? };
+                        unsafe {
+                            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                            for i in 1..pts.len() {
+                                let p0 = pts[i - 1];
+                                let p1 = pts[i];
+                                let mid_x = (p0.X + p1.X) * 0.5;
+                                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                    point1: Vector2 { X: mid_x, Y: p0.Y },
+                                    point2: Vector2 { X: mid_x, Y: p1.Y },
+                                    point3: p1,
+                                });
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink.Close()?;
+                            self.d2d_ctx
+                                .DrawGeometry(&path, &brush, *width, &stroke_style);
+                        }
+                    }
+
+                    if let Some(dot_str) = dot
+                        && let Some(paint) = parse_paint(dot_str)
+                    {
+                        let last = pts[pts.len() - 1];
+                        let halo_brush = self.make_brush(&paint, chart_rect, opacity * 0.28)?;
+                        let core_brush = self.make_brush(&paint, chart_rect, opacity)?;
+                        unsafe {
+                            self.d2d_ctx.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: last,
+                                    radiusX: 7.0,
+                                    radiusY: 7.0,
+                                },
+                                &halo_brush,
+                            );
+                            self.d2d_ctx.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: last,
+                                    radiusX: 3.0,
+                                    radiusY: 3.0,
+                                },
+                                &core_brush,
+                            );
+                        }
+                    }
+                }
+                CanvasOp::RadialGlow {
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    inner,
+                    outer,
+                } => {
+                    let Some(c_in) = crate::color::parse_color(inner) else {
+                        continue;
+                    };
+                    let c_out = crate::color::parse_color(outer).unwrap_or(Rgba {
+                        r: c_in.r,
+                        g: c_in.g,
+                        b: c_in.b,
+                        a: 0.0,
+                    });
+                    let stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: D2D1_COLOR_F {
+                                r: c_in.r,
+                                g: c_in.g,
+                                b: c_in.b,
+                                a: (c_in.a * opacity).clamp(0.0, 1.0),
+                            },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: D2D1_COLOR_F {
+                                r: c_out.r,
+                                g: c_out.g,
+                                b: c_out.b,
+                                a: (c_out.a * opacity).clamp(0.0, 1.0),
+                            },
+                        },
+                    ];
+                    let rt: ID2D1RenderTarget = self.d2d_ctx.cast()?;
+                    let stop_col = unsafe {
+                        rt.CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )?
+                    };
+                    let center = Vector2 {
+                        X: ox + cx,
+                        Y: oy + cy,
+                    };
+                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center,
+                        gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                        radiusX: rx.max(1.0),
+                        radiusY: ry.max(1.0),
+                    };
+                    let brush = unsafe {
+                        self.d2d_ctx
+                            .CreateRadialGradientBrush(&props, None, &stop_col)?
+                    };
+                    unsafe {
+                        self.d2d_ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: center,
+                                radiusX: rx.max(1.0),
+                                radiusY: ry.max(1.0),
+                            },
+                            &brush,
                         );
                     }
                 }

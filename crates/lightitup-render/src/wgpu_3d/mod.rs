@@ -13,6 +13,7 @@ mod camera;
 mod geometry;
 mod hooks;
 mod ibl;
+mod post;
 mod shadows;
 mod textures;
 
@@ -21,6 +22,7 @@ use camera::{Aabb, mat4_inverse, mat4_trs, normal_matrix, resolve_camera, world_
 use geometry::{Vertex3d, build_custom, build_primitive, wireframe_indices};
 use hooks::{assemble_surface_wgsl, validate_wgsl};
 use ibl::{Ibl, SPEC_MIPS};
+use post::Bloom;
 use shadows::{MAX_SHADOW_CASTERS, light_view_proj};
 use textures::{GpuTexture, TextureCache, upload_rgba8};
 
@@ -159,6 +161,10 @@ struct SceneUniforms {
     camera_pos: [f32; 4],
     ambient: [f32; 4],
     counts: [u32; 4],
+    /// rgb linear fog color, w mode (0 none, 1 linear near/far, 2 exp²)
+    fog_color: [f32; 4],
+    /// x density, y near, z far
+    fog_params: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -223,7 +229,8 @@ struct ShaderUniforms {
 struct PostUniforms {
     exposure: f32,
     mode: u32,
-    _pad: [f32; 2],
+    bloom_strength: f32,
+    _pad: f32,
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -345,6 +352,7 @@ pub struct Wgpu3dRenderer {
     shadow_sampler: wgpu::Sampler,
     shadow_maps: Option<ShadowMaps>,
     ibl: Ibl,
+    bloom: Bloom,
     env_sampler: wgpu::Sampler,
     env_bg_pipeline: wgpu::RenderPipeline,
     default_mat_bg: wgpu::BindGroup,
@@ -481,7 +489,29 @@ impl Wgpu3dRenderer {
         let mesh_bgl = bgl("mesh_bgl", &[uniform_entry(0, true, Some(mesh_size))]);
         let shader_bgl = bgl("shader_bgl", &[uniform_entry(0, false, None)]);
         let tex_bgl = bgl("tex_bgl", &[texture_entry(0)]);
-        let post_bgl = bgl("post_bgl", &[texture_entry(0), uniform_entry(1, false, None)]);
+        let post_bgl = bgl(
+            "post_bgl",
+            &[
+                texture_entry(0),
+                uniform_entry(1, false, None),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        );
         let mut mat_entries = vec![wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -642,6 +672,7 @@ impl Wgpu3dRenderer {
             fullscreen_pipeline(&device, "post", &pl("post_pl", &[Some(&post_bgl)]), &post_module, OUTPUT_FORMAT, None, false);
 
         let ibl = Ibl::new(&device, &queue);
+        let bloom = Bloom::new(&device);
         let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("env_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -712,6 +743,7 @@ impl Wgpu3dRenderer {
             shadow_sampler,
             shadow_maps: None,
             ibl,
+            bloom,
             env_sampler,
             env_bg_pipeline,
             default_mat_bg,
@@ -1138,20 +1170,13 @@ impl Wgpu3dRenderer {
                 ToneMapping::Agx => 3,
                 ToneMapping::Reinhard => 4,
             },
-            _pad: [0.0; 2],
+            bloom_strength: scene.bloom.as_ref().map(|b| b.strength.max(0.0)).unwrap_or(0.0),
+            _pad: 0.0,
         };
         let post_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post_u"),
             contents: bytemuck::bytes_of(&post_u),
             usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post_bg"),
-            layout: &self.post_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.hdr_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: post_buf.as_entire_binding() },
-            ],
         });
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3d_encoder") });
@@ -1306,6 +1331,20 @@ impl Wgpu3dRenderer {
                 pass.draw_indexed(0..d.idx_count, 0, 0..d.inst_count);
             }
         }
+        if let Some(spec) = &scene.bloom {
+            self.bloom.run(&self.device, &mut encoder, &t.hdr_view, w, h, spec);
+        }
+        let bloom_view = if scene.bloom.is_some() { self.bloom.output() } else { &self.bloom.black };
+        let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post_bg"),
+            layout: &self.post_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.hdr_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: post_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler_for_composite) },
+            ],
+        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3d_post_pass"),
@@ -1568,12 +1607,38 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, aspect: f32, diags: &mut Vec<Diagnos
             .with_hint("keep castShadow on the one or two lights that matter"),
         );
     }
+    let mut fog_color = [0.0f32; 4];
+    let mut fog_params = [0.0f32; 4];
+    if let Some(f) = &scene.fog {
+        let c = parse_color_linear(&f.color, "fog.color", diags);
+        let mode = match (f.density, f.near, f.far) {
+            (Some(d), _, _) if d.is_finite() => {
+                fog_params[0] = d.max(0.0);
+                2.0
+            }
+            (None, Some(n), Some(fr)) if n.is_finite() && fr.is_finite() && fr > n => {
+                fog_params[1] = n;
+                fog_params[2] = fr;
+                1.0
+            }
+            _ => {
+                diags.push(
+                    Diagnostic::warning("invalid_value", "fog needs `density` (exp²) or `near` < `far` (linear); fog disabled")
+                        .with_source("fog"),
+                );
+                0.0
+            }
+        };
+        fog_color = [c[0], c[1], c[2], mode];
+    }
     let p = cam.position;
     let su = SceneUniforms {
         view_proj: cam.view_proj,
         camera_pos: [p[0], p[1], p[2], hook_time()],
         ambient: [ambient[0], ambient[1], ambient[2], 0.0],
         counts: [count as u32, 0, 0, 0],
+        fog_color,
+        fog_params,
         lights,
     };
     (su, casters)

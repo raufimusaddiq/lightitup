@@ -19,6 +19,8 @@ struct SceneU {
     camera_pos: vec4<f32>,      // xyz, w time (s)
     ambient: vec4<f32>,         // linear irradiance rgb
     counts: vec4<u32>,          // x light count
+    fog_color: vec4<f32>,       // rgb linear, w mode (0 none, 1 linear, 2 exp²)
+    fog_params: vec4<f32>,      // x density, y near, z far
     lights: array<GpuLight, 8>,
 };
 
@@ -304,7 +306,18 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
         specular = specular + pre * (f0 * ab.x + ab.y) * envu.intensity * s.ao;
     }
 
-    let lit = diffuse + specular + s.emissive;
+    var lit = diffuse + specular + s.emissive;
+    // three.js-style fog (radial distance from the camera).
+    let fog_mode = u32(scene.fog_color.w + 0.5);
+    if (fog_mode != 0u) {
+        let d = length(in.world_pos - scene.camera_pos.xyz);
+        var f = smoothstep(scene.fog_params.y, scene.fog_params.z, d);
+        if (fog_mode == 2u) {
+            let x = scene.fog_params.x * d;
+            f = 1.0 - exp(-x * x);
+        }
+        lit = mix(lit, scene.fog_color.rgb, saturate(f));
+    }
     let a = saturate(s.alpha);
     return vec4<f32>(lit * a, a);
 }

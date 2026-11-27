@@ -5,12 +5,14 @@
 struct PostU {
     exposure: f32,
     mode: u32,      // 0 none, 1 neutral, 2 aces, 3 agx, 4 reinhard
-    _pad0: f32,
-    _pad1: f32,
+    bloom_strength: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> pu: PostU;
+@group(0) @binding(2) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(3) var bloom_samp: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -114,11 +116,15 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let src = textureLoad(hdr_tex, vec2<i32>(in.clip_pos.xy), 0);
-    let a = saturate(src.a);
+    // Bloom is light added on top (premultiplied), so it also shows over the transparent desktop.
+    let uv = in.clip_pos.xy / vec2<f32>(textureDimensions(hdr_tex));
+    let glow = textureSampleLevel(bloom_tex, bloom_samp, uv, 0.0).rgb * pu.bloom_strength;
+    let premul = src.rgb + glow;
+    let a = saturate(src.a + max(glow.r, max(glow.g, glow.b)));
     if (a <= 0.0) {
         return vec4<f32>(0.0);
     }
-    var c = max(src.rgb / a, vec3<f32>(0.0)) * pu.exposure;
+    var c = max(premul / a, vec3<f32>(0.0)) * pu.exposure;
     switch (pu.mode) {
         case 1u: { c = neutral(c); }
         case 2u: { c = aces_filmic(c); }

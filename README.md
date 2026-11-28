@@ -1,106 +1,94 @@
-# LightItUp
+# ✨ LightItUp
 
-**A native Windows desktop widget engine built in Rust** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets on your wallpaper — without Electron or background Chromium bloat.
+**A native Windows desktop widget engine built in Rust** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets on your wallpaper — with zero Electron or Chromium overhead. 🖥️
 
-> **Release `v0.2.0`:** Adds the native **`wgpu` DirectX 12 3D engine** with zero-copy DX12↔D3D11 texture interop, GPU buffer pooling, 60fps 3D animation loop, physical PBR lighting, shadows, IBL reflections, alpha-aware bloom, glTF 2.0 (static, animations, skinning, morph targets), procedural 3D sculpt builders, 3D raycast picking & spherical camera orbit, direct desktop drag & corner resize scaling, right-click widget controls, D2D `textShadow`, WinRT Wi-Fi/Bluetooth toggles, the upgraded **Widget Showcase** console, `lunar-observatory` & `mist-suite` examples, and `proptest` math verification (`197` workspace tests passing, **`20.96 MB`** single-file Windows binary).
+> **🎉 Release `v0.2.0`:** Adds the native **`wgpu` DirectX 12 3D engine** with zero-copy DX12↔D3D11 texture interop, GPU buffer pooling, 60fps 3D animation loop, physical PBR lighting, shadows, IBL reflections, bloom, glTF 2.0 (static, animations, skinning, morph targets), procedural 3D sculpting, 3D raycast picking & camera orbit, direct desktop drag & corner resize, right-click widget controls, the upgraded **Widget Showcase**, and `proptest` math verification (`197` tests passing, **`20.96 MB`** single binary).
 
 <p align="center">
-  <img src="examples/atelier-desk/preview.png" alt="Atelier Desk transparent frosted widget rendered natively by LightItUp Direct2D" width="780" />
+  <img src="examples/lunar-observatory/preview.png" alt="Lunar Observatory 3D Moon widget rendered natively by LightItUp Direct2D and wgpu DX12" width="480" />
   <br />
-  <sub><code>examples/atelier-desk</code> rendered natively via <code>oxc</code> &rarr; <code>rquickjs</code> &rarr; <code>taffy</code> &rarr; Direct2D / DirectWrite with live Markdown tasks and frosted glass (zero browser engine).</sub>
+  <sub>🌙 <code>examples/lunar-observatory</code> — physically lit 3D cratered moon &amp; WGSL starfield sky rendered natively on Direct2D + <code>wgpu</code> DX12 (zero browser engine).</sub>
 </p>
 
 ---
 
-## How to Use
+## 🚀 How to Install & Connect Your AI Agent
 
-### 1. Download & Extract
+No Rust, Node.js, or developer tools needed — LightItUp ships as a single portable Windows app.
 
-1. Go to [GitHub Releases](https://github.com/raufimusaddiq/lightitup/releases) and download `lightitup-windows-x86_64.zip`.
-2. Right-click the `.zip` file → **Extract All...** into any folder you like (for example `C:\Users\<YourName>\LightItUp`).
+### 1. 📥 Download & Unzip
 
-> **Note:** LightItUp runs on **Windows 10 and Windows 11 (64-bit)**. No Rust installation, Node.js, or developer tools are needed to run the release download.
+1. Open [GitHub Releases](https://github.com/raufimusaddiq/lightitup/releases) and download **`lightitup-windows-x86_64.zip`**.
+2. Right-click the `.zip` file → **Extract All...** into a folder such as **`C:\LightItUp`**.
 
-### 2. Open the Widget Showcase (Recommended)
+> Runs on **Windows 10 and Windows 11 (64-bit)**. Your widgets folder will also include ready-made `examples\` you can deploy right away.
 
-Open the extracted folder, right-click inside the folder → **Open in Terminal** (or PowerShell), and run:
+### 2. 🤖 Connect to Your AI Agent (MCP)
 
-```powershell
-.\lightitup.exe showcase --open
+Add LightItUp to your AI app's MCP settings (works with **Claude Desktop**, **Cursor**, **Windsurf**, **VS Code**, **Antigravity**, **Claude Code**, **Codex**, or any MCP-compatible client):
+
+```json
+{
+  "mcpServers": {
+    "lightitup": {
+      "command": "C:\\LightItUp\\lightitup.exe",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-This starts LightItUp quietly in your system tray and opens the interactive **Widget Showcase** page in your browser:
+- **Claude Desktop:** Open *Settings → Developer → Edit Config* and paste under `mcpServers`, then restart Claude Desktop.
+- **Cursor / Windsurf / VS Code:** Open *MCP Settings* and add the server entry above (update `C:\\LightItUp\\` if you extracted somewhere else).
 
-- Browse all built-in widgets (`3D & WGSL`, `2D Desktop`, and `Polyglot Process`).
-- Click **Deploy Live** on any card to place that widget directly onto your desktop.
-- Click **Remove** to take a widget off your desktop, or **Reload** to refresh it.
-- Use **Theme Studio** at the top to switch accent colors (or match your Windows wallpaper color) across every live widget at once.
+> 💡 **Tip:** LightItUp includes a built-in **Agent SDK Guide** and headless visual previewer, so your AI agent automatically knows how to design 2D/3D widgets, check screenshots for clipping or layout issues, and adjust colors to match your Windows wallpaper.
 
-### 3. Move, Resize & Manage Widgets on Your Desktop
+### 3. 💬 Ask Your Agent to Build or Manage Widgets
 
-- **Move a widget:** Drag any widget directly on your desktop (or hold `Alt` and drag anywhere on it). Widgets gently snap to screen edges and other widgets, and stay pinned cleanly on your desktop layer even when you press `Win+D`.
-- **Orbit 3D widgets:** On interactive 3D widgets like *Orbital 3D Gyroscope*, drag the 3D stage to spin the view or click interactive 3D parts.
-- **Resize a widget:** Drag any corner of a widget window to scale it up or down — 3D scenes re-render crisply at the new resolution.
-- **Right-click menu on any widget:**
-  - **Lock Position & Size** — prevent accidental dragging or resizing.
-  - **Always on Top** — float a widget above normal windows when needed.
-  - **Reset Size (100%)** — return a resized widget back to its default dimensions.
-  - **Reload Widget** / **Edit Mode (Move All)** / **Close Widget** / **Exit LightItUp**.
-- **System Tray icon:** Right-click the LightItUp icon near your Windows clock anytime to reopen the **Widget Showcase**, toggle **Edit Mode**, **Reload All Widgets**, or **Exit LightItUp**.
+Once the MCP config above is saved, your AI agent can immediately inspect your screen, design custom 2D/3D widgets, and visually verify screenshots for you using plain English:
 
-### 4. Start Automatically with Windows (Optional)
+- *"Create a minimal frosted clock and weather widget in the top-right corner matching my wallpaper colors."*
+- *"Build a 3D widget using `examples/lunar-observatory` or design a glowing 3D orb that reacts to CPU load."*
+- *"Move my media widget to the bottom-left and make the accent color ice blue."*
+- *"Start LightItUp on my desktop if it isn't running yet, then deploy my new widget."* *(Agents with tool/terminal access can launch the desktop tray host automatically; otherwise launch `.\lightitup.exe showcase --open` once from the folder to start the tray icon and open the visual Showcase.)*
 
-If you want your desktop widgets to return automatically after signing into Windows:
+> 🌐 **Visual Gallery & One-Click Themes:** Whenever LightItUp is running in your Windows system tray, right-click the tray icon and choose **Open Widget Showcase** to browse all 8 built-in widgets, click **Deploy Live** / **Remove**, or switch accent themes with one click.
 
-```powershell
-.\lightitup.exe daemon autostart enable
-```
+### 4. 🖱️ Desktop Controls (Mouse Only)
 
-To turn auto-start off later, or quit the background app cleanly:
-
-```powershell
-.\lightitup.exe daemon autostart disable
-.\lightitup.exe daemon stop
-```
-
-### 5. Add More Widgets or Share Bundles
-
-- Place a widget folder on your desktop:
-  ```powershell
-  .\lightitup.exe widget upsert examples\lunar-observatory
-  ```
-- Export or import a portable single-file `.liup` widget package:
-  ```powershell
-  .\lightitup.exe widget import .\my-widget.liup
-  ```
+- **Move any widget:** Drag it directly on your desktop (or hold `Alt` and drag). Widgets snap cleanly to screen edges and other widgets, and stay pinned to your wallpaper even when you press `Win+D`.
+- **Orbit 3D widgets:** Drag the 3D stage on interactive 3D widgets (like *Orbital 3D Gyroscope*) to spin the camera.
+- **Resize cleanly:** Drag any corner handle of a widget — 3D scenes re-render crisply at the scaled resolution.
+- **Right-click any widget:** *Lock Position & Size*, *Always on Top*, *Reset Size (100%)*, *Reload Widget*, *Edit Mode (Move All)*, *Close Widget*, or *Exit LightItUp*.
+- **System Tray icon:** Right-click the LightItUp icon near your clock to open the **Widget Showcase**, toggle **Edit Mode**, **Reload All Widgets**, or exit.
 
 ---
 
-## Included Widgets
+## 🎨 Included Widgets
 
-See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for screenshots, live previews, and detailed specs of all 8 bundled widgets:
+See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for previews and full technical specs of all 8 bundled widgets:
 
-- **[`examples/lunar-observatory`](examples/lunar-observatory)**: Real-time lunar phase lit by physical sunlight and sculpted with procedural Voronoi craters + `fbm3` maria in a WGSL surface hook over a twinkling star sky.
-- **[`examples/orbital-3d`](examples/orbital-3d)**: PBR metallic torus gyro rings, wireframe sphere cage, and emissive octahedron core on DX12 with a live CPU / GPU VRAM HUD.
-- **[`examples/shader-aurora`](examples/shader-aurora)**: Full-bleed WGSL fragment aurora reacting to CPU load and live WASAPI loopback audio FFT bands.
-- **[`examples/atelier-desk`](examples/atelier-desk)**: Frosted glass desktop console combining clock, per-core CPU histogram, memory/network telemetry, and clickable Markdown tasks from [`notes.md`](examples/atelier-desk/notes.md).
-- **[`examples/mist-suite`](examples/mist-suite)**: Frameless desktop suite with 5-day weather forecast, calendar, Recycle Bin counter, quick Wi-Fi / Bluetooth / brightness / volume controls, and mirrored upload/download network graph.
-- **[`examples/media-pill`](examples/media-pill)**: Interactive SMTC now-playing media pill with album art, transport controls, volume slider, and 16-band audio FFT bars.
-- **[`examples/minimal-clock`](examples/minimal-clock)**: Compact starter clock with CPU/RAM strip that auto-sizes to fit its content.
-- **[`examples/python-monitor`](examples/python-monitor)**: Polyglot Python NDJSON GPU + CPU widget with no JavaScript involved.
-
----
-
-## Highlights & Architecture
-
-- **Single Native Engine (`Direct2D` + `wgpu` DX12):** Renders 2D frosted glass (`HostBackdropBrush` acrylic/blur) and lazy hardware-accelerated 3D scenes (`wgpu` DX12 with zero-copy DX12↔D3D11 shared textures, pooled GPU buffers, 4× MSAA, PCF shadows, IBL reflections, and alpha-aware bloom) inside a single native Windows process.
-- **Event-Driven & Responsive:** Sleeps cleanly when idle, wakes on OS sensor updates, clicks/drags, or 60fps 3D/spring animations, and automatically hides/pauses desktop widgets when a fullscreen app or game runs.
-- **Universal OS Telemetry & Actions:** Built-in Windows sensors for time, CPU, memory, disk, network, battery, DXGI GPU/VRAM, system audio & WASAPI FFT, DDC/CI display brightness, now-playing media, active window, Recycle Bin, Wi-Fi, and Bluetooth — plus custom `fs`, `http` (`ETag` + DPAPI encrypted secrets), `stream` (WebSocket/SSE), `shm`, and `command` datasources.
-- **Multi-Runtime Widget Format:** Author widgets in TSX/JSX (`oxc` + QuickJS-NG sandbox with `useSource`, `useState`, `usePersistedState`, `useAction`, `useTheme`), polyglot NDJSON processes (`process`), or zero-VM TOML/JSON (`declarative`).
+- 🌙 **[`examples/lunar-observatory`](examples/lunar-observatory)**: Real-time lunar phase lit by physical sunlight and sculpted with Voronoi craters + `fbm3` maria in a WGSL surface hook over a star sky.
+- 🪐 **[`examples/orbital-3d`](examples/orbital-3d)**: PBR metallic torus gyro rings, wireframe sphere cage, and emissive octahedron core on DX12 with a CPU / GPU VRAM HUD.
+- 🌌 **[`examples/shader-aurora`](examples/shader-aurora)**: Full-bleed WGSL fragment aurora reacting to CPU load and live WASAPI loopback audio FFT bands.
+- 📊 **[`examples/atelier-desk`](examples/atelier-desk)**: Frosted glass desktop console combining clock, per-core CPU histogram, memory/network sparklines, and clickable Markdown tasks from [`notes.md`](examples/atelier-desk/notes.md).
+- 🌦️ **[`examples/mist-suite`](examples/mist-suite)**: Frameless desktop suite with 5-day weather forecast, calendar, Recycle Bin counter, quick Wi-Fi / Bluetooth / brightness / volume controls, and network graph.
+- 🎵 **[`examples/media-pill`](examples/media-pill)**: Interactive SMTC now-playing media pill with album art, transport controls, volume slider, and 16-band audio FFT bars.
+- 🕒 **[`examples/minimal-clock`](examples/minimal-clock)**: Compact starter clock with CPU/RAM bar strip that auto-sizes to its content.
+- 🐍 **[`examples/python-monitor`](examples/python-monitor)**: Polyglot Python NDJSON GPU + CPU widget with no JavaScript involved.
 
 ---
 
-## Release Summary (`v0.2.0`)
+## ⚡ Highlights
+
+- **Single Native Engine (`Direct2D` + `wgpu` DX12):** Renders frosted acrylic 2D glass (`HostBackdropBrush`) and lazy hardware-accelerated 3D scenes (zero-copy DX12↔D3D11 shared textures, pooled GPU buffers, 4× MSAA, PCF shadows, IBL reflections, alpha-aware bloom, and glTF 2.0) in one lightweight Windows process.
+- **Zero-Idle Wakeup & Game-Aware:** Sleeps cleanly when idle, wakes on OS telemetry changes or 60fps 3D/spring animations, and automatically pauses widgets when fullscreen apps or games run.
+- **15 Built-in OS Sensors & Actions:** Time, CPU, memory, disk, network, battery, GPU/VRAM, volume & WASAPI audio FFT, monitor brightness, media now-playing, active window, Recycle Bin, Wi-Fi, and Bluetooth — plus custom `fs`, `http` (`ETag` + DPAPI encrypted secrets), `stream` (WebSocket/SSE), `shm`, and `command` datasources.
+- **Multi-Runtime Widgets:** Author widgets in TSX/JSX (`oxc` + QuickJS-NG sandbox), polyglot NDJSON processes (Python, PowerShell, Go, etc.), or zero-VM TOML/JSON declarative templates.
+
+---
+
+## 📦 Release Summary (`v0.2.0`)
 
 | Metric | Measured (`v0.2.0`) | Notes |
 |---|---|---|
@@ -110,9 +98,9 @@ See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for screenshots, live previews, and d
 
 ---
 
-## For Developers & AI Agents
+## 🛠️ For Developers & Power Users
 
-### Build & Verify from Source
+### Build from Source
 
 - **Prerequisites:** Windows 10/11 (`x86_64-pc-windows-msvc`), [Rust](https://rustup.rs/) (Edition 2024), Visual Studio Build Tools / Windows SDK.
 
@@ -122,29 +110,19 @@ cargo test --workspace
 
 # Build optimized single-file release executable
 cargo build --release -p lightitup-cli
-
-# Inspect Win32 desktop host, monitors/DPI, and Direct2D/DX12 readiness
-cargo run -p lightitup-cli -- doctor --json
-
-# Render a 2D or 3D widget headlessly to PNG (and inspect layout overflow)
-cargo run -p lightitup-cli -- widget preview examples/lunar-observatory --out target/lunar.png --json
-
-# Capture a multi-frame filmstrip of a 60fps animated 3D widget
-cargo run -p lightitup-cli -- widget preview examples/orbital-3d --frames 4 --dt 0.12 --out target/orbital-strip.png --json
 ```
 
-### Authoring SDK, MCP & Codemode
+### CLI Quick Reference
 
 ```powershell
-# Print the full Widget Authoring Guide & TypeScript definitions
-lightitup sdk
-
-# Start the native MCP server (stdio or localhost HTTP)
-lightitup mcp
-lightitup mcp --http 127.0.0.1:7777 --token dev-secret
-
-# Run a confined QuickJS-NG Codemode script (`engine.*` sandbox)
-lightitup exec --inline "return engine.desktop.context().monitors.length;" --json
+lightitup showcase --open                                  # Start daemon (if needed) & open Web Showcase
+lightitup daemon autostart enable                          # Start automatically with Windows sign-in
+lightitup widget upsert examples\lunar-observatory         # Deploy a widget bundle onto the desktop
+lightitup widget preview examples\orbital-3d --frames 4 --dt 0.12 --out strip.png
+lightitup mcp --http 127.0.0.1:7777 --token dev-secret     # Streamable HTTP MCP server
+lightitup sdk                                              # Print Widget Authoring Guide & .d.ts types
+lightitup exec --inline "return engine.desktop.context().monitors.length;"
+lightitup doctor                                           # Check desktop host, monitors & DX12 readiness
 ```
 
 ### Workspace Crates
@@ -164,6 +142,6 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture details, [`docs/SHOWCASE
 
 ---
 
-## License
+## 📄 License
 
 [MIT](Cargo.toml)

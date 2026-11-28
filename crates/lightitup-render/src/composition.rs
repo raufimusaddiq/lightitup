@@ -14,8 +14,8 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBrush, CompositionDrawingSurface, CompositionEffectSourceParameter,
-    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-    SpriteVisual,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
+    ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{HWND, POINT, RPC_E_CHANGED_MODE, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
@@ -209,6 +209,7 @@ impl CompositionEngine {
         let surface_brush = self
             .compositor
             .CreateSurfaceBrushWithSurface(&drawing_surface)?;
+        surface_brush.SetStretch(CompositionStretch::Fill)?;
         let fg_visual = self.compositor.CreateSpriteVisual()?;
         fg_visual.SetSize(size_vec)?;
         fg_visual.SetBrush(&surface_brush)?;
@@ -227,6 +228,9 @@ impl CompositionEngine {
             cached_bitmap: None,
             width: width.max(1),
             height: height.max(1),
+            base_width: width.max(1) as f32,
+            base_corner_radius: 0.0,
+            preview_dirty: false,
             backdrop,
         })
     }
@@ -261,8 +265,31 @@ impl CompositionEngine {
         }
     }
 
-    /// Presents `layout` onto `surface` via GPU-only Direct2D bitmap reuse (zero per-frame GPU
-    /// allocation churn and zero CPU readback).
+    /// Smoothly stretches the live Composition visuals to `(width, height)` during an interactive
+    /// corner resize without reallocating the Direct2D GPU target or surface until resize completes.
+    pub fn set_live_preview_size(
+        &self,
+        surface: &mut WidgetCompositionSurface,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let size_vec = Vector2::new(w, h);
+        surface.root.SetSize(size_vec)?;
+        surface.backdrop_visual.SetSize(size_vec)?;
+        surface.clip_geom.SetSize(size_vec)?;
+        surface.fg_visual.SetSize(size_vec)?;
+        let scale = w / surface.base_width.max(1.0);
+        let radius = (surface.base_corner_radius * scale).min((w.min(h)) * 0.5);
+        surface
+            .clip_geom
+            .SetCornerRadius(Vector2::new(radius, radius))?;
+        surface.preview_dirty = true;
+        Ok(())
+    }
+
+    /// Presents `layout` onto `surface` at 1.0× scale via GPU-only Direct2D bitmap reuse.
     pub fn present(
         &self,
         surface: &mut WidgetCompositionSurface,
@@ -270,9 +297,27 @@ impl CompositionEngine {
         layout: &ComputedLayout,
         backdrop: BackdropMode,
     ) -> Result<(), RenderError> {
+        self.present_scaled(surface, renderer, layout, backdrop, 1.0)
+    }
+
+    /// Presents `layout` onto `surface` at uniform `scale` via GPU-only Direct2D bitmap reuse
+    /// (zero per-frame GPU allocation churn and zero CPU readback).
+    pub fn present_scaled(
+        &self,
+        surface: &mut WidgetCompositionSurface,
+        renderer: &D2dHeadlessRenderer,
+        layout: &ComputedLayout,
+        backdrop: BackdropMode,
+        scale: f32,
+    ) -> Result<(), RenderError> {
+        let scale = if scale.is_finite() && scale > 0.01 {
+            scale.clamp(0.4, 2.5)
+        } else {
+            1.0
+        };
         let _guard = renderer.lock_multithread();
-        let w = layout.width.ceil().max(1.0) as u32;
-        let h = layout.height.ceil().max(1.0) as u32;
+        let w = (layout.width * scale).ceil().max(1.0) as u32;
+        let h = (layout.height * scale).ceil().max(1.0) as u32;
 
         // Reuse the GPU target bitmap when widget dimensions are unchanged.
         let need_new_bitmap = match &surface.cached_bitmap {
@@ -287,7 +332,7 @@ impl CompositionEngine {
             .cached_bitmap
             .as_ref()
             .expect("cached bitmap populated above");
-        renderer.paint_into_gpu_bitmap(bitmap, layout)?;
+        renderer.paint_into_gpu_bitmap_scaled(bitmap, layout, scale)?;
 
         if surface.width != w || surface.height != h {
             let interop: ICompositionDrawingSurfaceInterop = surface.drawing_surface.cast()?;
@@ -299,12 +344,18 @@ impl CompositionEngine {
             }
             surface.width = w;
             surface.height = h;
+            surface.preview_dirty = true;
+        }
+        if surface.preview_dirty {
             let size_vec = Vector2::new(w as f32, h as f32);
             surface.root.SetSize(size_vec)?;
             surface.backdrop_visual.SetSize(size_vec)?;
             surface.clip_geom.SetSize(size_vec)?;
             surface.fg_visual.SetSize(size_vec)?;
+            surface.preview_dirty = false;
         }
+        surface.base_width = layout.width.max(1.0);
+        surface.base_corner_radius = layout.root_corner_radius();
 
         if surface.backdrop != backdrop {
             surface.backdrop = backdrop;
@@ -315,7 +366,7 @@ impl CompositionEngine {
             }
         }
 
-        let radius = layout.root_corner_radius().min((w.min(h) as f32) * 0.5);
+        let radius = (layout.root_corner_radius() * scale).min((w.min(h) as f32) * 0.5);
         surface
             .clip_geom
             .SetCornerRadius(Vector2::new(radius, radius))?;
@@ -365,6 +416,9 @@ pub struct WidgetCompositionSurface {
     cached_bitmap: Option<(ID2D1Bitmap1, u32, u32)>,
     width: u32,
     height: u32,
+    base_width: f32,
+    base_corner_radius: f32,
+    preview_dirty: bool,
     backdrop: BackdropMode,
 }
 

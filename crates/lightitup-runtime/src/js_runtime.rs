@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use lightitup_protocol::WidgetNode;
@@ -60,6 +61,14 @@ impl Drop for RuntimeGuard<'_> {
     fn drop(&mut self) {
         self.0.set_interrupt_handler(None);
         self.0.run_gc();
+    }
+}
+
+struct PassInterruptGuard<'a>(&'a Runtime);
+
+impl Drop for PassInterruptGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_interrupt_handler(None);
     }
 }
 
@@ -131,25 +140,81 @@ pub fn dispatch_js_event(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_js_inner(
+fn hash_widget_module(entry_name: &str, transpiled: &str, memory_limit_bytes: usize) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entry_name.hash(&mut h);
+    transpiled.hash(&mut h);
+    memory_limit_bytes.hash(&mut h);
+    h.finish()
+}
+
+fn init_vm_context(
     transpiled: &str,
-    sources: &BTreeMap<String, Value>,
-    theme: &Value,
-    widget_config: &Value,
-    state: &JsWidgetState,
-    dispatch: Option<(&str, &Value)>,
     cfg: &JsRenderConfig,
-) -> Result<JsRenderOutput, RuntimeError> {
+) -> Result<(Runtime, Context, Arc<AtomicBool>), RuntimeError> {
     let rt = Runtime::new().map_err(|e| RuntimeError::Js(e.to_string()))?;
     rt.set_memory_limit(cfg.memory_limit_bytes);
     rt.set_max_stack_size(512 * 1024);
 
     let timed_out = Arc::new(AtomicBool::new(false));
+    let deadline = Arc::new(Mutex::new(
+        Instant::now() + Duration::from_millis(cfg.timeout_ms.max(1)),
+    ));
     let timed_out_flag = Arc::clone(&timed_out);
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(cfg.timeout_ms.max(1));
+    let deadline_ref = Arc::clone(&deadline);
 
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        let expired = deadline_ref
+            .lock()
+            .map(|d| Instant::now() >= *d)
+            .unwrap_or(false);
+        if expired {
+            timed_out_flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    })));
+    let ctx = Context::full(&rt).map_err(|e| RuntimeError::Js(e.to_string()))?;
+    {
+        let _pass_guard = PassInterruptGuard(&rt);
+        ctx.with(|ctx| -> Result<(), RuntimeError> {
+            let mut prelude_opts = EvalOptions::default();
+            prelude_opts.filename = Some("@lightitup/ui".to_string());
+            ctx.eval_with_options::<(), _>(PRELUDE_JS, prelude_opts)
+                .catch(&ctx)
+                .map_err(|e| format_caught(e, timed_out.load(Ordering::Relaxed)))?;
+
+            let mut widget_opts = EvalOptions::default();
+            widget_opts.filename = Some(cfg.entry_name.clone());
+            ctx.eval_with_options::<(), _>(transpiled, widget_opts)
+                .catch(&ctx)
+                .map_err(|e| format_caught(e, timed_out.load(Ordering::Relaxed)))?;
+            Ok(())
+        })?;
+    }
+
+    Ok((rt, ctx, timed_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vm_pass(
+    rt: &Runtime,
+    ctx: &Context,
+    timed_out: &Arc<AtomicBool>,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    state: &JsWidgetState,
+    dispatch: Option<(&str, &Value)>,
+    timeout_ms: u64,
+    memory_limit_bytes: usize,
+    force_gc: bool,
+) -> Result<JsRenderOutput, RuntimeError> {
+    timed_out.store(false, Ordering::Relaxed);
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(timeout_ms.max(1));
+    let timed_out_flag = Arc::clone(timed_out);
     rt.set_interrupt_handler(Some(Box::new(move || {
         if Instant::now() >= deadline {
             timed_out_flag.store(true, Ordering::Relaxed);
@@ -158,23 +223,9 @@ fn eval_js_inner(
             false
         }
     })));
-    let _rt_guard = RuntimeGuard(&rt);
-
-    let ctx = Context::full(&rt).map_err(|e| RuntimeError::Js(e.to_string()))?;
+    let _pass_guard = PassInterruptGuard(rt);
 
     let envelope_json = ctx.with(|ctx| -> Result<String, RuntimeError> {
-        let mut prelude_opts = EvalOptions::default();
-        prelude_opts.filename = Some("@lightitup/ui".to_string());
-        ctx.eval_with_options::<(), _>(PRELUDE_JS, prelude_opts)
-            .catch(&ctx)
-            .map_err(|e| format_caught(e, timed_out.load(Ordering::Relaxed)))?;
-
-        let mut widget_opts = EvalOptions::default();
-        widget_opts.filename = Some(cfg.entry_name.clone());
-        ctx.eval_with_options::<(), _>(transpiled, widget_opts)
-            .catch(&ctx)
-            .map_err(|e| format_caught(e, timed_out.load(Ordering::Relaxed)))?;
-
         let sources_json = serde_json::to_string(sources)?;
         let theme_json = serde_json::to_string(theme)?;
         let config_json = serde_json::to_string(widget_config)?;
@@ -188,11 +239,11 @@ fn eval_js_inner(
             let cb_json = serde_json::to_string(cb_id)?;
             let payload_json = serde_json::to_string(payload)?;
             format!(
-                "globalThis.__lightitup_dispatch({sources_json}, {theme_json}, {config_json}, {state_json}, {cb_json}, {payload_json})"
+                "globalThis.__lightitup_logs = []; globalThis.__lightitup_dispatch({sources_json}, {theme_json}, {config_json}, {state_json}, {cb_json}, {payload_json})"
             )
         } else {
             format!(
-                "globalThis.__lightitup_render_stateful({sources_json}, {theme_json}, {config_json}, {state_json})"
+                "globalThis.__lightitup_logs = []; globalThis.__lightitup_render_stateful({sources_json}, {theme_json}, {config_json}, {state_json})"
             )
         };
 
@@ -203,8 +254,11 @@ fn eval_js_inner(
         Ok(out_str)
     })?;
 
-    rt.run_gc();
-    let mem = rt.memory_usage().memory_used_size.max(0) as usize;
+    let mut mem = rt.memory_usage().memory_used_size.max(0) as usize;
+    if force_gc || mem > memory_limit_bytes / 2 {
+        rt.run_gc();
+        mem = rt.memory_usage().memory_used_size.max(0) as usize;
+    }
     let eval_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     #[derive(Deserialize)]
@@ -230,6 +284,220 @@ fn eval_js_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_js_inner(
+    transpiled: &str,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    state: &JsWidgetState,
+    dispatch: Option<(&str, &Value)>,
+    cfg: &JsRenderConfig,
+) -> Result<JsRenderOutput, RuntimeError> {
+    let (rt, ctx, timed_out) = init_vm_context(transpiled, cfg)?;
+    let _rt_guard = RuntimeGuard(&rt);
+    run_vm_pass(
+        &rt,
+        &ctx,
+        &timed_out,
+        sources,
+        theme,
+        widget_config,
+        state,
+        dispatch,
+        cfg.timeout_ms,
+        cfg.memory_limit_bytes,
+        true,
+    )
+}
+
+enum PoolJob {
+    Eval {
+        widget_id: String,
+        transpiled: String,
+        sources: BTreeMap<String, Value>,
+        theme: Value,
+        widget_config: Value,
+        state: JsWidgetState,
+        dispatch: Option<(String, Value)>,
+        cfg: JsRenderConfig,
+        reply: mpsc::SyncSender<Result<JsRenderOutput, RuntimeError>>,
+    },
+    Evict {
+        widget_id: String,
+    },
+}
+
+struct CachedWidgetVm {
+    source_hash: u64,
+    rt: Runtime,
+    ctx: Context,
+    timed_out: Arc<AtomicBool>,
+    passes: u64,
+}
+
+/// Persistent single-threaded QuickJS-NG VM pool keyed by widget ID.
+/// Keeps `PRELUDE_JS` and each widget's transpiled module warm across renders and interactions,
+/// cutting drag/tick JS eval overhead from ~5-15 ms to sub-millisecond.
+pub struct JsWidgetPool {
+    tx: Mutex<Option<mpsc::Sender<PoolJob>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for JsWidgetPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsWidgetPool {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<PoolJob>();
+        let worker = std::thread::Builder::new()
+            .name("lightitup-js-pool".into())
+            .spawn(move || {
+                let mut cache: HashMap<String, CachedWidgetVm> = HashMap::new();
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        PoolJob::Evict { widget_id } => {
+                            cache.remove(&widget_id);
+                        }
+                        PoolJob::Eval {
+                            widget_id,
+                            transpiled,
+                            sources,
+                            theme,
+                            widget_config,
+                            state,
+                            dispatch,
+                            cfg,
+                            reply,
+                        } => {
+                            let hash = hash_widget_module(
+                                &cfg.entry_name,
+                                &transpiled,
+                                cfg.memory_limit_bytes,
+                            );
+                            let needs_init = match cache.get(&widget_id) {
+                                Some(entry) => entry.source_hash != hash,
+                                None => true,
+                            };
+                            if needs_init {
+                                cache.remove(&widget_id);
+                                match init_vm_context(&transpiled, &cfg) {
+                                    Ok((rt, ctx, timed_out)) => {
+                                        cache.insert(
+                                            widget_id.clone(),
+                                            CachedWidgetVm {
+                                                source_hash: hash,
+                                                rt,
+                                                ctx,
+                                                timed_out,
+                                                passes: 0,
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err));
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            let res = {
+                                let entry = cache.get_mut(&widget_id).expect("vm inserted");
+                                entry.passes = entry.passes.wrapping_add(1);
+                                let force_gc = entry.passes.is_multiple_of(32);
+                                run_vm_pass(
+                                    &entry.rt,
+                                    &entry.ctx,
+                                    &entry.timed_out,
+                                    &sources,
+                                    &theme,
+                                    &widget_config,
+                                    &state,
+                                    dispatch.as_ref().map(|(c, v)| (c.as_str(), v)),
+                                    cfg.timeout_ms,
+                                    cfg.memory_limit_bytes,
+                                    force_gc,
+                                )
+                            };
+                            if res.is_err() {
+                                cache.remove(&widget_id);
+                            }
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .expect("spawn lightitup-js-pool");
+        Self {
+            tx: Mutex::new(Some(tx)),
+            worker: Some(worker),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_widget(
+        &self,
+        widget_id: &str,
+        transpiled: &str,
+        sources: &BTreeMap<String, Value>,
+        theme: &Value,
+        widget_config: &Value,
+        state: &JsWidgetState,
+        dispatch: Option<(&str, &Value)>,
+        cfg: &JsRenderConfig,
+    ) -> Result<JsRenderOutput, RuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let job = PoolJob::Eval {
+            widget_id: widget_id.to_string(),
+            transpiled: transpiled.to_string(),
+            sources: sources.clone(),
+            theme: theme.clone(),
+            widget_config: widget_config.clone(),
+            state: state.clone(),
+            dispatch: dispatch.map(|(c, v)| (c.to_string(), v.clone())),
+            cfg: cfg.clone(),
+            reply: reply_tx,
+        };
+        let guard = self
+            .tx
+            .lock()
+            .map_err(|_| RuntimeError::Js("JS pool mutex poisoned".into()))?;
+        let Some(tx) = guard.as_ref() else {
+            return Err(RuntimeError::Js("JS pool shut down".into()));
+        };
+        tx.send(job)
+            .map_err(|_| RuntimeError::Js("JS pool worker exited".into()))?;
+        drop(guard);
+        reply_rx
+            .recv()
+            .map_err(|_| RuntimeError::Js("JS pool dropped reply".into()))?
+    }
+
+    pub fn evict(&self, widget_id: &str) {
+        if let Ok(guard) = self.tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(PoolJob::Evict {
+                widget_id: widget_id.to_string(),
+            });
+        }
+    }
+}
+
+impl Drop for JsWidgetPool {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn format_caught(err: rquickjs::CaughtError<'_>, was_timeout: bool) -> RuntimeError {
     if was_timeout {
         return RuntimeError::Js("execution aborted: CPU slice timeout exceeded".to_string());
@@ -242,6 +510,202 @@ mod tests {
     use super::*;
     use lightitup_protocol::NodeKind;
     use serde_json::json;
+
+    #[test]
+    fn supports_svg_d_prop_and_resets_logs_per_pass() {
+        let tsx = r##"
+export default function SvgWidget() {
+  console.log("pass");
+  return (
+    <div style={{ width: 64, height: 64 }}>
+      <svg d="M 4 4 L 28 28" style={{ width: 24, height: 24, stroke: "#ffffff" }} />
+    </div>
+  );
+}
+"##;
+        let out = render_js_widget(
+            tsx,
+            &BTreeMap::new(),
+            &json!({}),
+            &json!({}),
+            &JsRenderConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(out.tree.children[0].kind, NodeKind::Svg);
+        assert_eq!(out.tree.children[0].svg.as_deref(), Some("M 4 4 L 28 28"));
+        assert_eq!(out.console_logs, vec!["pass".to_string()]);
+    }
+
+    #[test]
+    fn js_widget_pool_warms_vm_clears_logs_and_evicts() {
+        let tsx = r#"
+export default function CounterWidget() {
+  const [n, setN] = useState(0);
+  console.log("count", n);
+  return (
+    <div onClick={() => setN((prev) => prev + 1)} style={{ width: 80, height: 40 }}>
+      <span>{String(n)}</span>
+    </div>
+  );
+}
+"#;
+        let transpiled = transpile_tsx(tsx, "src/widget.tsx").unwrap();
+        let cfg = JsRenderConfig::default();
+        let pool = JsWidgetPool::new();
+        let sources = BTreeMap::new();
+
+        let out1 = pool
+            .eval_widget(
+                "w1",
+                &transpiled,
+                &sources,
+                &json!({}),
+                &json!({}),
+                &JsWidgetState::default(),
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(out1.console_logs, vec!["count 0".to_string()]);
+        let cb_id = out1
+            .tree
+            .handlers
+            .on_click
+            .as_deref()
+            .and_then(|s| s.strip_prefix("cb:"))
+            .expect("onClick id")
+            .to_string();
+
+        let out2 = pool
+            .eval_widget(
+                "w1",
+                &transpiled,
+                &sources,
+                &json!({}),
+                &json!({}),
+                &out1.state,
+                Some((cb_id.as_str(), &json!({ "x": 10, "y": 10 }))),
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(out2.tree.children[0].text.as_deref(), Some("1"));
+        assert_eq!(
+            out2.console_logs,
+            vec!["count 1".to_string()],
+            "warm VM pass must reset __lightitup_logs instead of accumulating"
+        );
+
+        pool.evict("w1");
+        let out3 = pool
+            .eval_widget(
+                "w1",
+                &transpiled,
+                &sources,
+                &json!({}),
+                &json!({}),
+                &JsWidgetState::default(),
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(out3.tree.children[0].text.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn benchmarks_warm_pool_vs_cold_eval_on_hifi_widgets() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "system.time".into(),
+            json!({
+                "timeHms": "14:47:09",
+                "timeHm": "14:47",
+                "hour24": 14,
+                "minute": 47,
+                "second": 9,
+                "weekday": "Saturday",
+                "date": "2026-11-28",
+                "unixMs": 1795852029000i64
+            }),
+        );
+        sources.insert(
+            "audio.fft".into(),
+            json!({
+                "active": true,
+                "peak": 0.68,
+                "rms": 0.42,
+                "bands": [0.5, 0.7, 0.6, 0.4, 0.3, 0.25, 0.3, 0.4, 0.5, 0.45, 0.35, 0.2, 0.15, 0.1, 0.08, 0.05],
+                "sampleRate": 48000,
+                "frames": 512
+            }),
+        );
+        sources.insert(
+            "audio.volume".into(),
+            json!({ "volume": 64, "scalar": 0.64, "muted": false }),
+        );
+        sources.insert(
+            "media.now_playing".into(),
+            json!({ "active": true, "status": "playing", "title": "Night Flight", "artist": "Casiopea" }),
+        );
+        sources.insert("system.cpu".into(), json!({ "usagePercent": 23 }));
+        sources.insert("system.memory".into(), json!({ "usedPercent": 35 }));
+
+        let candidates = ["eval-2d-hifi-opus", "eval-2d-hifi-kimi"];
+        let pool = JsWidgetPool::new();
+        let cfg = JsRenderConfig::default();
+
+        for name in candidates {
+            let widget_path = root_dir.join("examples").join(name).join("src").join("widget.tsx");
+            if !widget_path.exists() {
+                continue;
+            }
+            let src = std::fs::read_to_string(&widget_path).expect("read eval widget");
+            let transpiled = transpile_tsx(&src, "src/widget.tsx").expect("transpile eval widget");
+            let state = JsWidgetState::default();
+
+            let mut cold_total = 0.0;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let _out = render_pretranspiled_js_widget_stateful(
+                    &transpiled,
+                    &sources,
+                    &json!({}),
+                    &json!({}),
+                    &state,
+                    &cfg,
+                )
+                .expect("cold eval");
+                cold_total += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            let cold_avg = cold_total / 5.0;
+
+            // 1 warmup call initializes the persistent VM in the pool; measure subsequent passes.
+            let warm0 = pool
+                .eval_widget(name, &transpiled, &sources, &json!({}), &json!({}), &state, None, &cfg)
+                .expect("warm init");
+            assert!(!warm0.tree.children.is_empty());
+
+            let mut warm_total = 0.0;
+            for _ in 0..10 {
+                let t0 = Instant::now();
+                let _out = pool
+                    .eval_widget(name, &transpiled, &sources, &json!({}), &json!({}), &state, None, &cfg)
+                    .expect("warm eval");
+                warm_total += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            let warm_avg = warm_total / 10.0;
+            println!(
+                "[perf] {name}: cold_avg={cold_avg:.2}ms warm_avg={warm_avg:.2}ms (speedup={:.2}x)",
+                cold_avg / warm_avg.max(0.01)
+            );
+            assert!(
+                warm_avg < cold_avg,
+                "expected warm JS pool ({warm_avg:.2}ms) faster than cold VM ({cold_avg:.2}ms) for {name}"
+            );
+        }
+    }
 
     #[test]
     fn executes_tsx_widget_with_sources_and_canvas() {

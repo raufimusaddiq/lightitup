@@ -1,6 +1,7 @@
 //! Native Windows inbox telemetry & control actions (Battery, WASAPI CoreAudio Master Volume,
 //! Windows SMTC Media Now-Playing, Foreground Window, and Recycle Bin).
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use chrono::Local;
@@ -105,6 +106,10 @@ pub fn read_battery_status() -> TopicEnvelope {
     }
 }
 
+thread_local! {
+    static CACHED_ENDPOINT_VOL: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
+}
+
 fn default_endpoint_volume() -> Result<IAudioEndpointVolume, String> {
     ensure_com();
     // SAFETY: Standard CoreAudio endpoint activation on the default render console device.
@@ -121,24 +126,34 @@ fn default_endpoint_volume() -> Result<IAudioEndpointVolume, String> {
     }
 }
 
+fn with_endpoint_volume<T>(f: impl Fn(&IAudioEndpointVolume) -> Result<T, String>) -> Result<T, String> {
+    if let Some(cached) = CACHED_ENDPOINT_VOL.with(|cell| cell.borrow().clone())
+        && let Ok(res) = f(&cached)
+    {
+        return Ok(res);
+    }
+    let fresh = default_endpoint_volume()?;
+    CACHED_ENDPOINT_VOL.with(|cell| {
+        *cell.borrow_mut() = Some(fresh.clone());
+    });
+    f(&fresh)
+}
+
 pub fn read_master_volume() -> TopicEnvelope {
     let start = Instant::now();
     let now_ms = Local::now().timestamp_millis();
-    match (|| -> Result<Value, String> {
-        let vol = default_endpoint_volume()?;
-        unsafe {
-            let scalar = vol
-                .GetMasterVolumeLevelScalar()
-                .map_err(|e| e.to_string())?;
-            let muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
-            let pct = (scalar * 100.0).round() as i32;
-            Ok(json!({
-                "volume": pct.clamp(0, 100),
-                "scalar": (scalar * 1000.0).round() / 1000.0,
-                "muted": muted,
-            }))
-        }
-    })() {
+    match with_endpoint_volume(|vol| unsafe {
+        let scalar = vol
+            .GetMasterVolumeLevelScalar()
+            .map_err(|e| e.to_string())?;
+        let muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
+        let pct = (scalar * 100.0).round() as i32;
+        Ok(json!({
+            "volume": pct.clamp(0, 100),
+            "scalar": (scalar * 1000.0).round() / 1000.0,
+            "muted": muted,
+        }))
+    }) {
         Ok(data) => TopicEnvelope {
             topic: "audio.volume".into(),
             status: SourceStatus::Ok,
@@ -160,22 +175,20 @@ pub fn read_master_volume() -> TopicEnvelope {
 
 pub fn set_master_volume_scalar(scalar: f32) -> Result<Value, String> {
     let clamped = scalar.clamp(0.0, 1.0);
-    let vol = default_endpoint_volume()?;
-    unsafe {
+    with_endpoint_volume(|vol| unsafe {
         vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null())
             .map_err(|e| e.to_string())?;
         let muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
         Ok(json!({
             "volume": (clamped * 100.0).round() as i32,
-            "scalar": clamped,
+            "scalar": (clamped * 1000.0).round() / 1000.0,
             "muted": muted,
         }))
-    }
+    })
 }
 
 pub fn adjust_master_volume_delta(delta_pct: f32) -> Result<Value, String> {
-    let vol = default_endpoint_volume()?;
-    unsafe {
+    with_endpoint_volume(|vol| unsafe {
         let cur = vol
             .GetMasterVolumeLevelScalar()
             .map_err(|e| e.to_string())?;
@@ -185,15 +198,14 @@ pub fn adjust_master_volume_delta(delta_pct: f32) -> Result<Value, String> {
         let muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
         Ok(json!({
             "volume": (next * 100.0).round() as i32,
-            "scalar": next,
+            "scalar": (next * 1000.0).round() / 1000.0,
             "muted": muted,
         }))
-    }
+    })
 }
 
 pub fn toggle_master_mute() -> Result<Value, String> {
-    let vol = default_endpoint_volume()?;
-    unsafe {
+    with_endpoint_volume(|vol| unsafe {
         let muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
         let next = !muted;
         vol.SetMute(next, std::ptr::null())
@@ -203,9 +215,10 @@ pub fn toggle_master_mute() -> Result<Value, String> {
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "volume": (scalar * 100.0).round() as i32,
+            "scalar": (scalar * 1000.0).round() / 1000.0,
             "muted": next,
         }))
-    }
+    })
 }
 
 pub fn read_media_now_playing() -> TopicEnvelope {

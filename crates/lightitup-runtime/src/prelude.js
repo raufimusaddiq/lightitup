@@ -919,7 +919,8 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
   if (p.width != null) node.width = Number(p.width);
   if (p.height != null) node.height = Number(p.height);
   if (p.src != null && kind === "Image") node.image = String(p.src);
-  if (p.path != null && kind === "Svg") node.svg = String(p.path);
+  const svgPath = p.d != null ? p.d : p.path;
+  if (svgPath != null && kind === "Svg") node.svg = String(svgPath);
   if (p.value != null) node.value = Number(p.value);
   if (p.min != null) node.min = Number(p.min);
   if (p.max != null) node.max = Number(p.max);
@@ -1006,6 +1007,7 @@ function __runWidgetPass(sources, theme, config, state) {
 }
 
 globalThis.__lightitup_render_stateful = function __lightitup_render_stateful(sources, theme, config, state) {
+  globalThis.__lightitup_logs = [];
   globalThis.__lightitup_action_queue = [];
   const tree = __runWidgetPass(sources, theme, config, state);
   return JSON.stringify({
@@ -1022,6 +1024,8 @@ globalThis.__lightitup_render_stateful = function __lightitup_render_stateful(so
 globalThis.__lightitup_dispatch = function __lightitup_dispatch(sources, theme, config, state, cbId, payload) {
   globalThis.__lightitup_action_queue = [];
   __runWidgetPass(sources, theme, config, state);
+  // Reset logs after hydrating closures so replay logs don't duplicate pre-click output.
+  globalThis.__lightitup_logs = [];
   const cb = globalThis.__lightitup_callbacks[cbId];
   if (typeof cb === "function") {
     cb(payload || {});

@@ -12,7 +12,7 @@ pub mod webview_host;
 
 pub use declarative::render_declarative_widget;
 pub use js_runtime::{
-    JsRenderConfig, JsRenderOutput, JsWidgetState, QueuedAction, dispatch_js_event,
+    JsRenderConfig, JsRenderOutput, JsWidgetPool, JsWidgetState, QueuedAction, dispatch_js_event,
     render_js_widget, render_pretranspiled_js_widget, render_pretranspiled_js_widget_stateful,
 };
 pub use process_runtime::{

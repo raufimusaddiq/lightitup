@@ -49,6 +49,10 @@ impl PolicyEngine {
             .collect()
     }
 
+    pub fn total_grants(&self) -> usize {
+        self.grants.values().map(|s| s.len()).sum()
+    }
+
     pub fn approve(&mut self, widget_id: &str, capability: impl Into<String>) {
         self.grants
             .entry(widget_id.to_string())

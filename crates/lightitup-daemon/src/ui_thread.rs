@@ -12,8 +12,9 @@ use lightitup_render::{
     WidgetFontRegistration, is_device_lost_error,
 };
 use lightitup_win::{
-    DesktopLayerController, HitRect, HotkeyManager, TrayIcon, WM_APP_FOREGROUND_CHANGED,
-    WM_APP_TRAY, WidgetWindow, WindowEvent, init_dpi_awareness,
+    DesktopLayerController, HitRect, HotkeyManager, MAX_WIDGET_SCALE, MIN_WIDGET_SCALE,
+    TrayIcon, WM_APP_FOREGROUND_CHANGED, WM_APP_TRAY, WidgetWindow, WindowEvent,
+    init_dpi_awareness,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -42,6 +43,8 @@ pub enum UiCommand {
         backdrop: BackdropMode,
         snap_edges: bool,
         keep_on_screen: bool,
+        scale: f32,
+        locked: bool,
         layout: ComputedLayout,
         reply: oneshot::Sender<Result<Rect, String>>,
     },
@@ -50,6 +53,17 @@ pub enum UiCommand {
         layout: ComputedLayout,
         backdrop: BackdropMode,
         dynamic_size: bool,
+        scale: f32,
+    },
+    PreviewResize {
+        id: String,
+        width: u32,
+        height: u32,
+    },
+    SetWidgetFlags {
+        id: String,
+        locked: Option<bool>,
+        layer: Option<WindowLayer>,
     },
     UpdateWindow {
         id: String,
@@ -164,6 +178,8 @@ struct LiveUiWidget {
     surface: Option<WidgetCompositionSurface>,
     layer: WindowLayer,
     backdrop: BackdropMode,
+    scale: f32,
+    locked: bool,
     last_layout: Option<ComputedLayout>,
     _fonts: WidgetFontRegistration,
 }
@@ -199,7 +215,12 @@ impl UiHostState {
     }
 
     fn process_commands(&mut self) -> bool {
+        let mut raw = Vec::new();
         while let Ok(cmd) = self.cmd_rx.try_recv() {
+            raw.push(cmd);
+        }
+        let batch = coalesce_ui_commands(raw);
+        for cmd in batch {
             match cmd {
                 UiCommand::UpsertSurface {
                     id,
@@ -210,6 +231,8 @@ impl UiHostState {
                     backdrop,
                     snap_edges,
                     keep_on_screen,
+                    scale,
+                    locked,
                     layout,
                     reply,
                 } => {
@@ -222,6 +245,8 @@ impl UiHostState {
                         backdrop,
                         snap_edges,
                         keep_on_screen,
+                        scale,
+                        locked,
                         layout,
                     );
                     let _ = reply.send(res);
@@ -231,8 +256,41 @@ impl UiHostState {
                     layout,
                     backdrop,
                     dynamic_size,
+                    scale,
                 } => {
-                    self.handle_present(&id, &layout, backdrop, dynamic_size);
+                    self.handle_present(&id, &layout, backdrop, dynamic_size, scale);
+                }
+                UiCommand::PreviewResize { id, width, height } => {
+                    if let (Some(comp), Some(widget)) =
+                        (&self.composition, self.widgets.get_mut(&id))
+                        && let Some(surf) = widget.surface.as_mut()
+                    {
+                        let _ = comp.set_live_preview_size(surf, width, height);
+                    }
+                }
+                UiCommand::SetWidgetFlags { id, locked, layer } => {
+                    let mut layer_changed = false;
+                    if let Some(widget) = self.widgets.get_mut(&id) {
+                        if let Some(l) = locked {
+                            widget.locked = l;
+                            widget.window.set_locked(l);
+                        }
+                        if let Some(ly) = layer {
+                            widget.layer = ly;
+                            widget.window.set_topmost(matches!(
+                                ly,
+                                WindowLayer::Topmost | WindowLayer::StayTopmost
+                            ));
+                            self.desktop_layer.apply_window_layer(widget.window.hwnd(), ly);
+                            layer_changed = true;
+                        }
+                    }
+                    if layer_changed {
+                        let desktop_hwnds = self.desktop_hwnds();
+                        if !desktop_hwnds.is_empty() {
+                            self.desktop_layer.sync_win_d_stack(&desktop_hwnds);
+                        }
+                    }
                 }
                 UiCommand::UpdateWindow {
                     id,
@@ -355,7 +413,13 @@ impl UiHostState {
                 ) {
                     Ok(mut surf) => {
                         if let Some(layout) = &w.last_layout {
-                            let _ = comp.present(&mut surf, &self.renderer, layout, w.backdrop);
+                            let _ = comp.present_scaled(
+                                &mut surf,
+                                &self.renderer,
+                                layout,
+                                w.backdrop,
+                                w.scale,
+                            );
                         }
                         w.surface = Some(surf);
                     }
@@ -376,26 +440,39 @@ impl UiHostState {
         backdrop: BackdropMode,
         snap_edges: bool,
         keep_on_screen: bool,
+        scale: f32,
+        locked: bool,
         layout: ComputedLayout,
     ) -> Result<Rect, String> {
+        let scale = scale.clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE);
+        let topmost = matches!(layer, WindowLayer::Topmost | WindowLayer::StayTopmost);
+        let base_w = layout.width.ceil().max(1.0) as i32;
+        let base_h = layout.height.ceil().max(1.0) as i32;
         let hit_rects = layout_to_hit_rects(&layout);
         let fonts = WidgetFontRegistration::load_from_widget_dir(&dir);
 
         if let Some(existing) = self.widgets.get_mut(&id) {
             existing.layer = layer;
             existing.backdrop = backdrop;
+            existing.scale = scale;
+            existing.locked = locked;
             existing._fonts = fonts;
             existing.last_layout = Some(layout.clone());
             existing.window.set_click_through(click_through);
             existing.window.set_backdrop(backdrop);
             existing.window.set_snap_config(snap_edges, keep_on_screen);
+            existing.window.set_locked(locked);
+            existing.window.set_topmost(topmost);
+            existing.window.set_scale_and_base(scale, base_w, base_h);
             existing.window.set_bounds(rect.clone());
             existing.window.set_hit_rects(hit_rects);
             self.desktop_layer
                 .apply_window_layer(existing.window.hwnd(), layer);
             let mut lost = false;
             if let (Some(comp), Some(surface)) = (&self.composition, existing.surface.as_mut()) {
-                if let Err(err) = comp.present(surface, &self.renderer, &layout, backdrop) {
+                if let Err(err) =
+                    comp.present_scaled(surface, &self.renderer, &layout, backdrop, scale)
+                {
                     lost = is_device_lost_error(&err);
                     warn!("composition present failed for `{id}`: {err}");
                 }
@@ -418,6 +495,9 @@ impl UiHostState {
         )
         .map_err(|e| e.to_string())?;
         window.set_snap_config(snap_edges, keep_on_screen);
+        window.set_locked(locked);
+        window.set_topmost(topmost);
+        window.set_scale_and_base(scale, base_w, base_h);
         window.set_hit_rects(hit_rects);
         self.desktop_layer.apply_window_layer(window.hwnd(), layer);
 
@@ -438,7 +518,7 @@ impl UiHostState {
         };
 
         if let (Some(comp), Some(surf)) = (&self.composition, surface.as_mut()) {
-            if let Err(err) = comp.present(surf, &self.renderer, &layout, backdrop) {
+            if let Err(err) = comp.present_scaled(surf, &self.renderer, &layout, backdrop, scale) {
                 warn!("initial composition present failed for `{id}`: {err}");
             }
         }
@@ -451,6 +531,8 @@ impl UiHostState {
                 surface,
                 layer,
                 backdrop,
+                scale,
+                locked,
                 last_layout: Some(layout),
                 _fonts: fonts,
             },
@@ -471,6 +553,7 @@ impl UiHostState {
         layout: &ComputedLayout,
         backdrop: BackdropMode,
         dynamic_size: bool,
+        scale: f32,
     ) {
         let mut size_changed = false;
         let mut lost = false;
@@ -478,13 +561,19 @@ impl UiHostState {
             let Some(widget) = self.widgets.get_mut(id) else {
                 return;
             };
+            let next_scale = scale.clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE);
+            let scale_changed = (widget.scale - next_scale).abs() > 1e-4;
+            widget.scale = next_scale;
             widget.backdrop = backdrop;
             widget.last_layout = Some(layout.clone());
+            let base_w = layout.width.ceil().max(1.0) as i32;
+            let base_h = layout.height.ceil().max(1.0) as i32;
+            widget.window.set_scale_and_base(next_scale, base_w, base_h);
             widget.window.set_hit_rects(layout_to_hit_rects(layout));
-            if dynamic_size {
+            if dynamic_size || scale_changed {
                 let mut bounds = widget.window.current_bounds();
-                let new_w = layout.width.ceil().max(1.0) as i32;
-                let new_h = layout.height.ceil().max(1.0) as i32;
+                let new_w = (layout.width * next_scale).ceil().max(1.0) as i32;
+                let new_h = (layout.height * next_scale).ceil().max(1.0) as i32;
                 if bounds.width != new_w || bounds.height != new_h {
                     bounds.width = new_w;
                     bounds.height = new_h;
@@ -493,7 +582,9 @@ impl UiHostState {
                 }
             }
             if let (Some(comp), Some(surf)) = (&self.composition, widget.surface.as_mut()) {
-                if let Err(err) = comp.present(surf, &self.renderer, layout, backdrop) {
+                if let Err(err) =
+                    comp.present_scaled(surf, &self.renderer, layout, backdrop, next_scale)
+                {
                     lost = is_device_lost_error(&err);
                     warn!("composition present failed for `{id}`: {err}");
                 }
@@ -531,6 +622,10 @@ impl UiHostState {
             }
             if let Some(ly) = layer {
                 widget.layer = ly;
+                widget.window.set_topmost(matches!(
+                    ly,
+                    WindowLayer::Topmost | WindowLayer::StayTopmost
+                ));
                 self.desktop_layer.apply_window_layer(widget.window.hwnd(), ly);
             }
             widget.window.current_bounds()
@@ -538,6 +633,55 @@ impl UiHostState {
         self.sync_all_sibling_rects();
         Ok(final_bounds)
     }
+}
+
+fn ui_cmd_is_barrier_for(cmd: &UiCommand, target_id: &str) -> bool {
+    match cmd {
+        UiCommand::UpsertSurface { id, .. }
+        | UiCommand::RemoveWidget { id }
+        | UiCommand::SetWidgetFlags { id, .. }
+        | UiCommand::UpdateWindow { id, .. } => id == target_id,
+        UiCommand::Shutdown => true,
+        _ => false,
+    }
+}
+
+fn coalesce_ui_commands(raw: Vec<UiCommand>) -> Vec<UiCommand> {
+    let mut out: Vec<UiCommand> = Vec::with_capacity(raw.len());
+    for cmd in raw {
+        match &cmd {
+            UiCommand::PresentLayout { id, .. } => {
+                let barrier = out.iter().rposition(|c| ui_cmd_is_barrier_for(c, id));
+                while let Some(idx) = out.iter().rposition(|c| {
+                    matches!(
+                        c,
+                        UiCommand::PresentLayout { id: pid, .. }
+                            | UiCommand::PreviewResize { id: pid, .. }
+                        if pid == id
+                    )
+                }) {
+                    if barrier.is_none_or(|b| idx > b) {
+                        out.remove(idx);
+                    } else {
+                        break;
+                    }
+                }
+                out.push(cmd);
+            }
+            UiCommand::PreviewResize { id, .. } => {
+                let barrier = out.iter().rposition(|c| ui_cmd_is_barrier_for(c, id));
+                if let Some(idx) = out.iter().rposition(|c| {
+                    matches!(c, UiCommand::PreviewResize { id: pid, .. } if pid == id)
+                }) && barrier.is_none_or(|b| idx > b)
+                {
+                    out.remove(idx);
+                }
+                out.push(cmd);
+            }
+            _ => out.push(cmd),
+        }
+    }
+    out
 }
 
 fn layout_to_hit_rects(layout: &ComputedLayout) -> Vec<HitRect> {

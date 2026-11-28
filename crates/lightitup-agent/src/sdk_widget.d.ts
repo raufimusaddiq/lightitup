@@ -519,8 +519,10 @@ export interface BaseElementProps {
   style?: StyleProps;
   children?: unknown;
   onClick?: (ev: { x?: number; y?: number; key?: string }) => void;
+  /** Fired on mouse wheel scroll (`delta` is standard Win32 wheel units, `±120` per detent, coalesced under bursts). */
   onWheel?: (ev: { delta?: number; key?: string }) => void;
-  onDrag?: (ev: { ratio?: number; x?: number; y?: number; key?: string }) => void;
+  /** Fired while pressing/dragging with mouse capture (`ratio` clamped `0..1`, `value` for `<slider>`). */
+  onDrag?: (ev: { ratio?: number; value?: number; x?: number; y?: number; key?: string }) => void;
 }
 
 declare global {
@@ -533,8 +535,10 @@ declare global {
       canvas3d: BaseElementProps & { width: number; height: number; draw: (ctx: CanvasContext3D) => void };
       scene3d: BaseElementProps & Scene3dSpec & { width: number; height: number };
       shader: BaseElementProps & { width: number; height: number; wgsl: string; time?: number; uniforms?: number[]; audioBands?: number[] };
-      svg: BaseElementProps & { d: string; width?: number; height?: number };
+      /** Path string in `d` (preferred) or `path`; stroke/fill/strokeWidth live on `style`. */
+      svg: BaseElementProps & { d?: string; path?: string; width?: number; height?: number };
       img: BaseElementProps & { src: string; width?: number; height?: number };
+      /** Native Win32 slider bar (`style.color` sets active fill/thumb accent; supports jump-on-press + mouse capture). */
       slider: BaseElementProps & { value: number; min?: number; max?: number; onChange?: (ev: { value: number; ratio: number }) => void };
       input: BaseElementProps & { value?: string; placeholder?: string; onChange?: (ev: { value: string }) => void };
     }

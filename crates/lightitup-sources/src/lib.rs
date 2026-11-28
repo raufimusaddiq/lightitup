@@ -15,7 +15,7 @@ pub mod vault;
 pub mod win_sensors;
 
 pub use actions::execute_action;
-pub use audio_fft::{compute_fft_bands, read_audio_fft};
+pub use audio_fft::{AudioFftMonitor, compute_fft_bands, read_audio_fft};
 pub use builtin::{BuiltinCollector, BuiltinTopicMeta, is_builtin_topic, list_builtin_topics};
 pub use bus::TopicBus;
 pub use command_source::run_command_source;

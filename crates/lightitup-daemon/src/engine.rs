@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use lightitup_protocol::{
-    BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport, NodeKind,
-    ProcessWidgetMsg, Rect, RpcRequest, RpcResponse, RuntimeKind, ScalarOrPx, SensorMockParams,
-    SourceSpec, SourceStatus, StyleProps, TopicEnvelope, WidgetInspectParams,
+    ActionKind, ActionSpec, BackdropMode, ClickThroughMode, DaemonStatusReport, LayoutTreeReport,
+    NodeKind, ProcessWidgetMsg, Rect, RpcRequest, RpcResponse, RuntimeKind, ScalarOrPx,
+    SensorMockParams, SourceSpec, SourceStatus, StyleProps, TopicEnvelope, WidgetInspectParams,
     WidgetInspectReport, WidgetManifest, WidgetMoveParams, WidgetNode, WidgetRollbackParams,
     WidgetSummary, WidgetUpsertParams, WindowLayer,
 };
@@ -19,18 +19,19 @@ use lightitup_render::{
     compute_layout_with_interaction, resolve_widget_assets,
 };
 use lightitup_runtime::{
-    JsRenderConfig, JsWidgetState, PersistentProcessSession, QueuedAction, dispatch_js_event,
-    prepare_webview_session, render_declarative_widget, render_pretranspiled_js_widget_stateful,
-    render_process_widget, run_script_transformer, transpile_tsx,
+    JsRenderConfig, JsWidgetPool, JsWidgetState, PersistentProcessSession, QueuedAction,
+    prepare_webview_session, render_declarative_widget, render_process_widget,
+    run_script_transformer, transpile_tsx,
 };
 use lightitup_sources::{
-    BuiltinCollector, SecretVault, StreamMessage, TopicBus, evaluate_source_spec_with_vault,
-    execute_action, is_builtin_topic, load_shared_source_spec, resolve_source_path,
-    source_topic_name, spawn_stream_task,
+    AudioFftMonitor, BuiltinCollector, SecretVault, StreamMessage, TopicBus,
+    evaluate_source_spec_with_vault, execute_action, is_builtin_topic, load_shared_source_spec,
+    resolve_source_path, source_topic_name, spawn_stream_task,
 };
 use lightitup_win::{
-    MenuAction, WindowEvent, clamp_to_rect, is_fullscreen_active, is_target_monitor_connected,
-    list_monitors, resolve_widget_rect, select_monitor,
+    MAX_WIDGET_SCALE, MIN_WIDGET_SCALE, MenuAction, WindowEvent, clamp_to_rect,
+    is_fullscreen_active, is_target_monitor_connected, list_monitors, resolve_widget_rect,
+    select_monitor,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
@@ -125,6 +126,8 @@ struct LoadedWidget {
     layer: WindowLayer,
     click_through: ClickThroughMode,
     backdrop: BackdropMode,
+    scale: f32,
+    locked: bool,
     visible: bool,
     parked: bool,
     staged: bool,
@@ -197,6 +200,9 @@ pub(crate) struct EngineCore {
     vault: SecretVault,
     policy: PolicyEngine,
     layout_measurer: DWriteTextMeasurer,
+    js_pool: JsWidgetPool,
+    audio_fft_monitor: Option<AudioFftMonitor>,
+    last_builtin_poll: HashMap<String, Instant>,
     ui: UiThreadHandle,
     widgets: BTreeMap<String, LoadedWidget>,
     stream_tx: mpsc::UnboundedSender<StreamMessage>,
@@ -293,6 +299,8 @@ impl EngineCore {
                     layer: w.layer,
                     click_through: w.click_through,
                     backdrop: w.backdrop,
+                    scale: w.scale,
+                    locked: w.locked,
                     persisted_state: w.js_state.persisted.clone(),
                 })
                 .collect(),
@@ -440,10 +448,36 @@ impl EngineCore {
         }
     }
 
+    fn read_builtin_topic(&mut self, topic: &str) -> TopicEnvelope {
+        if topic == "audio.fft"
+            && let Some(mon) = &self.audio_fft_monitor
+        {
+            return mon.latest();
+        }
+        self.collector.read(topic)
+    }
+
+    fn reconcile_audio_fft_monitor(&mut self) {
+        let wants_fft = self.widgets.values().any(|w| {
+            w.visible
+                && !w.parked
+                && w.subscribed_topics().iter().any(|t| t == "audio.fft")
+        });
+        if wants_fft && self.audio_fft_monitor.is_none() {
+            self.audio_fft_monitor = Some(AudioFftMonitor::start());
+        } else if !wants_fft && self.audio_fft_monitor.is_some() {
+            self.audio_fft_monitor = None;
+        }
+    }
+
     fn refresh_sources_for_manifest(&mut self, manifest: &WidgetManifest, dir: &Path) {
         for src in &manifest.sources {
             match src {
                 SourceSpec::Script { .. } | SourceSpec::Stream { .. } => {}
+                SourceSpec::Builtin { topic, .. } => {
+                    let env = self.read_builtin_topic(topic);
+                    self.bus.publish(env);
+                }
                 _ => {
                     let env = evaluate_source_spec_with_vault(
                         src,
@@ -458,7 +492,7 @@ impl EngineCore {
         for perm in &manifest.permissions.sources {
             if self.bus.get_data(perm).is_none() {
                 if is_builtin_topic(perm) {
-                    let env = self.collector.read(perm);
+                    let env = self.read_builtin_topic(perm);
                     self.bus.publish(env);
                 } else if !manifest
                     .sources
@@ -603,18 +637,22 @@ impl EngineCore {
                                 .map_err(|e| e.to_string())?,
                         ),
                     };
-                    let js_out = render_pretranspiled_js_widget_stateful(
-                        &compiled,
-                        &data_map,
-                        &theme_val,
-                        &json!({}),
-                        js_state,
-                        &JsRenderConfig {
-                            entry_name: manifest.entry.clone(),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let js_out = self
+                        .js_pool
+                        .eval_widget(
+                            &manifest.id,
+                            &compiled,
+                            &data_map,
+                            &theme_val,
+                            &json!({}),
+                            js_state,
+                            None,
+                            &JsRenderConfig {
+                                entry_name: manifest.entry.clone(),
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
                     (
                         js_out.tree,
                         js_out.eval_ms,
@@ -771,7 +809,7 @@ impl EngineCore {
     }
 
     pub(crate) async fn stage_widget(&mut self, dir_str: &str) -> Result<WidgetSummary, String> {
-        self.upsert_widget_with_options(dir_str, None, None, true)
+        self.upsert_widget_with_options(dir_str, None, None, None, true)
             .await
     }
 
@@ -787,6 +825,7 @@ impl EngineCore {
             visible: true,
         });
         self.reconcile_stream_tasks();
+        self.reconcile_audio_fft_monitor();
         self.reconcile_process_workers();
         self.save_state();
         Ok(summary)
@@ -797,7 +836,7 @@ impl EngineCore {
         dir_str: &str,
         override_pos: Option<(i32, i32)>,
     ) -> Result<WidgetSummary, String> {
-        self.upsert_widget_with_options(dir_str, override_pos, None, false)
+        self.upsert_widget_with_options(dir_str, override_pos, None, None, false)
             .await
     }
 
@@ -806,6 +845,7 @@ impl EngineCore {
         dir_str: &str,
         override_pos: Option<(i32, i32)>,
         initial_persisted: Option<Value>,
+        initial_scale_locked: Option<(f32, bool)>,
         staged: bool,
     ) -> Result<WidgetSummary, String> {
         let raw_dir = PathBuf::from(dir_str);
@@ -870,9 +910,14 @@ impl EngineCore {
             self.anim_notify.notify_one();
         }
 
+        let (scale, locked) = initial_scale_locked
+            .map(|(s, l)| (s.clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE), l))
+            .or_else(|| self.widgets.get(&manifest.id).map(|w| (w.scale, w.locked)))
+            .unwrap_or((1.0, false));
+
         let monitors = list_monitors().unwrap_or_default();
-        let w = layout.width.ceil().max(1.0) as i32;
-        let h = layout.height.ceil().max(1.0) as i32;
+        let w = (layout.width * scale).ceil().max(1.0) as i32;
+        let h = (layout.height * scale).ceil().max(1.0) as i32;
         let mut rect = resolve_widget_rect(&manifest.window, w, h, &monitors);
         if let Some((x, y)) = override_pos {
             rect.x = x;
@@ -897,6 +942,8 @@ impl EngineCore {
                 backdrop,
                 snap_edges: manifest.window.snap_edges,
                 keep_on_screen: manifest.window.keep_on_screen,
+                scale,
+                locked,
                 layout: layout.clone(),
                 reply: reply_tx,
             })
@@ -955,6 +1002,8 @@ impl EngineCore {
             layer,
             click_through,
             backdrop,
+            scale,
+            locked,
             visible: !staged,
             parked: false,
             staged,
@@ -980,6 +1029,7 @@ impl EngineCore {
         let summary = loaded.summary();
         self.widgets.insert(id.clone(), loaded);
         self.reconcile_stream_tasks();
+        self.reconcile_audio_fft_monitor();
         self.reconcile_process_workers();
         self.process_queued_actions(&id, queued_actions);
         self.save_state();
@@ -1042,6 +1092,7 @@ impl EngineCore {
         let bounds_now = self.widgets[id].bounds.clone();
         let interaction = self.widgets[id].interaction.clone();
         let prev_js_state = self.widgets[id].js_state.clone();
+        self.js_pool.evict(id);
         let eval_res = self.eval_and_layout(
             &manifest,
             &dir,
@@ -1073,11 +1124,13 @@ impl EngineCore {
 
         let backdrop = manifest.window.backdrop;
         let dynamic_size = manifest.window.dynamic_size;
+        let scale = self.widgets[id].scale;
         let _ = self.ui.send(UiCommand::PresentLayout {
             id: id.to_string(),
             layout: layout.clone(),
             backdrop,
             dynamic_size,
+            scale,
         });
 
         let topics = {
@@ -1107,8 +1160,8 @@ impl EngineCore {
             w.last_render_fingerprint = fp;
             w.backdrop = backdrop;
             w.js_state = js_state;
-            w.bounds.width = layout.width.ceil().max(1.0) as i32;
-            w.bounds.height = layout.height.ceil().max(1.0) as i32;
+            w.bounds.width = (layout.width * w.scale).ceil().max(1.0) as i32;
+            w.bounds.height = (layout.height * w.scale).ceil().max(1.0) as i32;
             w.last_root_node = Some(root_node);
             w.last_tree = Some(layout.report.clone());
             w.last_layout = Some(layout);
@@ -1140,6 +1193,7 @@ impl EngineCore {
         self.process_workers.remove(id);
         let summary = self.widgets[id].summary();
         self.reconcile_stream_tasks();
+        self.reconcile_audio_fft_monitor();
         self.reconcile_process_workers();
         self.process_queued_actions(id, queued_actions);
         self.save_state();
@@ -1242,6 +1296,7 @@ impl EngineCore {
         };
         let interaction = existing.interaction.clone();
         let prev_js_state = existing.js_state.clone();
+        self.js_pool.evict(&params.id);
         let (
             layout,
             root_node,
@@ -1279,6 +1334,8 @@ impl EngineCore {
                 backdrop: target.backdrop,
                 snap_edges: manifest.window.snap_edges,
                 keep_on_screen: manifest.window.keep_on_screen,
+                scale: 1.0,
+                locked: false,
                 layout: layout.clone(),
                 reply: reply_tx,
             })
@@ -1304,6 +1361,8 @@ impl EngineCore {
         w.layer = target.layer;
         w.click_through = target.click_through;
         w.backdrop = target.backdrop;
+        w.scale = 1.0;
+        w.locked = false;
         w.revision = target.revision;
         w.js_state = js_state;
         w.last_root_node = Some(root_node);
@@ -1318,6 +1377,7 @@ impl EngineCore {
         w.js_memory_bytes = js_memory_bytes;
         let summary = w.summary();
         self.reconcile_stream_tasks();
+        self.reconcile_audio_fft_monitor();
         self.reconcile_process_workers();
         self.process_queued_actions(&params.id, queued_actions);
         self.save_state();
@@ -1369,14 +1429,41 @@ impl EngineCore {
 
     pub(crate) fn remove_widget(&mut self, id: &str) -> bool {
         self.process_workers.remove(id);
+        self.js_pool.evict(id);
         let removed = self.widgets.remove(id).is_some();
         if removed {
             let _ = self.ui.send(UiCommand::RemoveWidget { id: id.to_string() });
             self.reconcile_stream_tasks();
+            self.reconcile_audio_fft_monitor();
             self.cleanup_unused_watchers();
             self.save_state();
         }
         removed
+    }
+
+    fn desired_tick_ms(&self) -> u64 {
+        let fullscreen = self.fullscreen_paused;
+        let mut min_ms = 1000u64;
+        for w in self.widgets.values() {
+            if !w.visible || w.parked || (fullscreen && w.manifest.window.pause_on_fullscreen) {
+                continue;
+            }
+            for src in &w.manifest.sources {
+                match src {
+                    SourceSpec::Builtin {
+                        interval_ms: Some(iv),
+                        ..
+                    } => {
+                        min_ms = min_ms.min((*iv).max(50));
+                    }
+                    SourceSpec::Shm { interval_ms, .. } => {
+                        min_ms = min_ms.min((*interval_ms).max(60));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        min_ms.clamp(60, 1000)
     }
 
     fn tick_sources_and_present(&mut self) {
@@ -1390,21 +1477,45 @@ impl EngineCore {
             return;
         }
 
-        // Deduplicated builtin topics subscribed by active non-paused widgets.
-        let mut needed_builtins = Vec::<String>::new();
+        // Deduplicated builtin topics subscribed by active non-paused widgets, with per-topic
+        // minimum requested interval so high-rate VU/spectrum widgets don't spin slow sensors.
+        let mut needed_builtins = BTreeMap::<String, u64>::new();
         for w in self.widgets.values() {
             if !w.visible || w.parked || (fullscreen && w.manifest.window.pause_on_fullscreen) {
                 continue;
             }
-            for topic in w.subscribed_topics() {
-                if is_builtin_topic(&topic) && !needed_builtins.contains(&topic) {
-                    needed_builtins.push(topic);
+            for src in &w.manifest.sources {
+                if let SourceSpec::Builtin {
+                    topic, interval_ms, ..
+                } = src
+                    && is_builtin_topic(topic)
+                {
+                    let iv = interval_ms.unwrap_or(1000).clamp(50, 60_000);
+                    needed_builtins
+                        .entry(topic.clone())
+                        .and_modify(|cur| *cur = (*cur).min(iv))
+                        .or_insert(iv);
+                }
+            }
+            for perm in &w.manifest.permissions.sources {
+                if is_builtin_topic(perm) {
+                    needed_builtins.entry(perm.clone()).or_insert(1000);
                 }
             }
         }
-        for topic in &needed_builtins {
-            let env = self.collector.read(topic);
-            self.bus.publish(env);
+
+        let now = Instant::now();
+        for (topic, interval_ms) in &needed_builtins {
+            let due = self
+                .last_builtin_poll
+                .get(topic)
+                .map(|t| now.duration_since(*t) >= Duration::from_millis(*interval_ms))
+                .unwrap_or(true);
+            if due {
+                let env = self.read_builtin_topic(topic);
+                self.bus.publish(env);
+                self.last_builtin_poll.insert(topic.clone(), now);
+            }
         }
 
         // Poll due `http` and `shm` sources for active non-paused widgets.
@@ -1489,6 +1600,7 @@ impl EngineCore {
             bounds,
             backdrop,
             dynamic_size,
+            scale,
             topics,
             interaction,
             js_state,
@@ -1501,6 +1613,7 @@ impl EngineCore {
                 w.bounds.clone(),
                 w.backdrop,
                 w.manifest.window.dynamic_size,
+                w.scale,
                 w.subscribed_topics(),
                 w.interaction.clone(),
                 w.js_state.clone(),
@@ -1551,10 +1664,15 @@ impl EngineCore {
                     layout: layout.clone(),
                     backdrop,
                     dynamic_size,
+                    scale,
                 });
                 if let Some(w) = self.widgets.get_mut(id) {
                     w.last_render_fingerprint = fp;
                     w.js_state = new_js_state;
+                    if dynamic_size {
+                        w.bounds.width = (layout.width * w.scale).ceil().max(1.0) as i32;
+                        w.bounds.height = (layout.height * w.scale).ceil().max(1.0) as i32;
+                    }
                     w.last_root_node = Some(root_node);
                     w.last_tree = Some(layout.report.clone());
                     w.last_layout = Some(layout);
@@ -1621,6 +1739,7 @@ impl EngineCore {
             layout: layout.clone(),
             backdrop: w.backdrop,
             dynamic_size: w.manifest.window.dynamic_size,
+            scale: w.scale,
         });
         w.last_tree = Some(layout.report.clone());
         w.last_layout = Some(layout);
@@ -1647,6 +1766,7 @@ impl EngineCore {
                     layout: layout.clone(),
                     backdrop: w.backdrop,
                     dynamic_size: w.manifest.window.dynamic_size,
+                    scale: w.scale,
                 });
                 w.last_layout = Some(layout);
             }
@@ -1777,6 +1897,56 @@ impl EngineCore {
         }
     }
 
+    fn publish_action_topic_updates(
+        &mut self,
+        manifest: &WidgetManifest,
+        dir: &Path,
+        spec: &ActionSpec,
+        action_result: &Value,
+    ) {
+        match &spec.kind {
+            ActionKind::Builtin { op } => {
+                let now_ms = Local::now().timestamp_millis();
+                match op.as_str() {
+                    "audio.set_volume" | "audio.adjust_volume" | "audio.toggle_mute" => {
+                        self.bus.publish(TopicEnvelope {
+                            topic: "audio.volume".to_string(),
+                            status: SourceStatus::Ok,
+                            updated_at_ms: now_ms,
+                            latency_ms: 0,
+                            data: action_result.clone(),
+                            error: None,
+                        });
+                    }
+                    "display.set_brightness" | "display.adjust_brightness" => {
+                        let env = self.read_builtin_topic("system.brightness");
+                        self.bus.publish(env);
+                    }
+                    "os.wifi_toggle"
+                    | "os.wifi_set"
+                    | "os.bluetooth_toggle"
+                    | "os.bluetooth_set" => {
+                        let env = self.read_builtin_topic("system.network");
+                        self.bus.publish(env);
+                    }
+                    "media.play_pause" | "media.next" | "media.prev" => {
+                        let env = self.read_builtin_topic("media.now_playing");
+                        self.bus.publish(env);
+                    }
+                    "os.empty_recycle_bin" => {
+                        let env = self.read_builtin_topic("system.recycle_bin");
+                        self.bus.publish(env);
+                    }
+                    _ => {}
+                }
+                self.evaluate_script_sources(manifest, dir);
+            }
+            _ => {
+                self.refresh_sources_for_manifest(manifest, dir);
+            }
+        }
+    }
+
     fn invoke_widget_action(
         &mut self,
         widget_id: &str,
@@ -1797,12 +1967,15 @@ impl EngineCore {
             .ok_or_else(|| format!("action `{action_id}` not declared on widget `{widget_id}`"))?;
 
         let interactive = self.config.interactive_prompts;
+        let grants_before = self.policy.total_grants();
         self.policy
             .check_action(widget_id, &dir, &manifest, &spec, interactive)?;
-        self.save_state();
+        if self.policy.total_grants() != grants_before {
+            self.save_state();
+        }
 
         let result = execute_action(&spec, args, Some(&dir), Some(&self.vault))?;
-        self.refresh_sources_for_manifest(&manifest, &dir);
+        self.publish_action_topic_updates(&manifest, &dir, &spec, &result);
         self.rerender_live_widget(widget_id);
         Ok(result)
     }
@@ -1834,6 +2007,7 @@ impl EngineCore {
             });
         }
         self.reconcile_stream_tasks();
+        self.reconcile_audio_fft_monitor();
         ids
     }
 
@@ -1853,6 +2027,7 @@ impl EngineCore {
             transpiled_js,
             backdrop,
             dynamic_size,
+            scale,
             interaction,
             prev_state,
         )) = self.widgets.get(id).map(|w| {
@@ -1863,6 +2038,7 @@ impl EngineCore {
                 w.transpiled_js.clone(),
                 w.backdrop,
                 w.manifest.window.dynamic_size,
+                w.scale,
                 w.interaction.clone(),
                 w.js_state.clone(),
             )
@@ -1886,14 +2062,14 @@ impl EngineCore {
         };
         let data_map = self.bus.snapshot_data_map();
         let theme_val = Value::Object(self.theme.clone());
-        let Ok(out) = dispatch_js_event(
+        let Ok(out) = self.js_pool.eval_widget(
+            id,
             &compiled,
             &data_map,
             &theme_val,
             &json!({}),
             &prev_state,
-            cb_id,
-            payload,
+            Some((cb_id, payload)),
             &JsRenderConfig {
                 entry_name: manifest.entry.clone(),
                 ..Default::default()
@@ -1905,6 +2081,39 @@ impl EngineCore {
 
         let mut tree = out.tree;
         resolve_tree_assets(&mut tree, &dir);
+        let state_changed = out.state.ephemeral != prev_state.ephemeral
+            || out.state.persisted != prev_state.persisted;
+        let persisted_changed = out.state.persisted != prev_state.persisted;
+
+        if !out.queued_actions.is_empty() {
+            // Defer layout + Direct2D present until queued OS actions update their topic(s) so
+            // volume sliders & control callbacks only perform a single UI present per event.
+            let pre_fp = self
+                .widgets
+                .get(id)
+                .map(|w| w.last_render_fingerprint)
+                .unwrap_or(0);
+            if let Some(w) = self.widgets.get_mut(id) {
+                w.js_state = out.state;
+                w.last_root_node = Some(tree);
+                w.last_error = None;
+                w.js_eval_ms = out.eval_ms;
+                w.js_memory_bytes = out.js_memory_bytes;
+                w.console_logs = out.console_logs;
+            }
+            self.process_queued_actions(id, out.queued_actions);
+            if state_changed
+                && let Some(w) = self.widgets.get(id)
+                && w.last_render_fingerprint == pre_fp
+            {
+                self.rerender_live_widget(id);
+            }
+            if persisted_changed {
+                self.save_state();
+            }
+            return;
+        }
+
         let Ok(mut layout) = compute_layout_with_interaction(
             &tree,
             manifest.window.width,
@@ -1915,7 +2124,6 @@ impl EngineCore {
             return;
         };
 
-        let persisted_changed = out.state.persisted != prev_state.persisted;
         let anim_active = if let Some(w) = self.widgets.get_mut(id) {
             w.animator.sync_targets(&layout);
             if w.animator.is_active() {
@@ -1933,6 +2141,7 @@ impl EngineCore {
             layout: layout.clone(),
             backdrop,
             dynamic_size,
+            scale,
         });
         if let Some(w) = self.widgets.get_mut(id) {
             w.js_state = out.state;
@@ -1944,7 +2153,6 @@ impl EngineCore {
             w.js_memory_bytes = out.js_memory_bytes;
             w.console_logs = out.console_logs;
         }
-        self.process_queued_actions(id, out.queued_actions);
         if persisted_changed {
             self.save_state();
         }
@@ -2062,6 +2270,71 @@ fn has_any_state_styles(node: &WidgetNode) -> bool {
         return true;
     }
     node.children.iter().any(has_any_state_styles)
+}
+
+fn last_click_index_for(out: &[WindowEvent], widget_id: &str) -> Option<usize> {
+    out.iter().rposition(|prev| {
+        matches!(prev, WindowEvent::Click { id, .. } if id == widget_id)
+    })
+}
+
+fn coalesce_window_events(batch: Vec<WindowEvent>) -> Vec<WindowEvent> {
+    let mut out: Vec<WindowEvent> = Vec::with_capacity(batch.len());
+    for ev in batch {
+        match &ev {
+            WindowEvent::Drag { id, node_key, .. } => {
+                let boundary = last_click_index_for(&out, id);
+                if let Some(prev_idx) = out.iter().rposition(|prev| {
+                    matches!(prev, WindowEvent::Drag { id: pid, node_key: pk, .. } if pid == id && pk == node_key)
+                }) && boundary.is_none_or(|b| prev_idx > b)
+                {
+                    out.remove(prev_idx);
+                }
+                out.push(ev);
+            }
+            WindowEvent::Wheel { id, node_key, delta } => {
+                let mut combined = *delta;
+                let boundary = last_click_index_for(&out, id);
+                if let Some(prev_idx) = out.iter().rposition(|prev| {
+                    matches!(prev, WindowEvent::Wheel { id: pid, node_key: pk, .. } if pid == id && pk == node_key)
+                }) && boundary.is_none_or(|b| prev_idx > b)
+                    && let WindowEvent::Wheel { delta: pd, .. } = out.remove(prev_idx)
+                {
+                    combined = combined.saturating_add(pd);
+                }
+                out.push(WindowEvent::Wheel {
+                    id: id.clone(),
+                    node_key: node_key.clone(),
+                    delta: combined,
+                });
+            }
+            WindowEvent::HoverChanged { id, .. } => {
+                out.retain(|prev| !matches!(prev, WindowEvent::HoverChanged { id: pid, .. } if pid == id));
+                out.push(ev);
+            }
+            WindowEvent::ActiveChanged { id, .. } => {
+                let boundary = last_click_index_for(&out, id);
+                if let Some(prev_idx) = out.iter().rposition(|prev| {
+                    matches!(prev, WindowEvent::ActiveChanged { id: pid, .. } if pid == id)
+                }) && boundary.is_none_or(|b| prev_idx > b)
+                {
+                    out.remove(prev_idx);
+                }
+                out.push(ev);
+            }
+            WindowEvent::Resized { id, .. } => {
+                out.retain(|prev| {
+                    !matches!(
+                        prev,
+                        WindowEvent::Resized { id: pid, finished: false, .. } if pid == id
+                    )
+                });
+                out.push(ev);
+            }
+            _ => out.push(ev),
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -2261,6 +2534,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         vault: SecretVault::in_dir(&config.data_dir),
         policy: PolicyEngine::new(initial_mode, initial_grants),
         layout_measurer,
+        js_pool: JsWidgetPool::new(),
+        audio_fft_monitor: None,
+        last_builtin_poll: HashMap::new(),
         ui,
         widgets: BTreeMap::new(),
         stream_tx,
@@ -2286,6 +2562,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                     &saved.dir,
                     Some((saved.x, saved.y)),
                     Some(saved.persisted_state),
+                    Some((saved.scale, saved.locked)),
                     false,
                 )
                 .await
@@ -2306,12 +2583,11 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         })
     });
 
-    // Spawn telemetry & fullscreen-pause loop.
+    // Spawn adaptive telemetry & fullscreen-pause loop.
     let tick_core = Arc::clone(&core);
     let mut tick_shutdown = shutdown_rx.clone();
     let tick_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut sleep_ms = 1000u64;
         loop {
             tokio::select! {
                 _ = tick_shutdown.changed() => {
@@ -2319,9 +2595,10 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         break;
                     }
                 }
-                _ = interval.tick() => {
+                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {
                     let mut guard = tick_core.lock().await;
                     guard.tick_sources_and_present();
+                    sleep_ms = guard.desired_tick_ms();
                 }
             }
         }
@@ -2457,11 +2734,17 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                     if anim {
                                         guard.anim_notify.notify_one();
                                     }
+                                    let proc_scale = guard
+                                        .widgets
+                                        .get(&wid)
+                                        .map(|w| w.scale)
+                                        .unwrap_or(1.0);
                                     let _ = guard.ui.send(UiCommand::PresentLayout {
                                         id: wid.clone(),
                                         layout: layout.clone(),
                                         backdrop,
                                         dynamic_size,
+                                        scale: proc_scale,
                                     });
                                     if let Some(wm) = guard.widgets.get_mut(&wid) {
                                         wm.last_root_node = Some(tree);
@@ -2491,184 +2774,337 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         }
                     }
                 }
-                Some(ev) = win_event_rx.recv() => {
+                Some(first_ev) = win_event_rx.recv() => {
+                    let mut raw_batch = vec![first_ev];
+                    while let Ok(more) = win_event_rx.try_recv() {
+                        raw_batch.push(more);
+                    }
+                    let batch = coalesce_window_events(raw_batch);
                     let mut guard = ev_core.lock().await;
-                    match ev {
-                        WindowEvent::Moved { id, x, y } => {
-                            if let Some(w) = guard.widgets.get_mut(&id) {
-                                w.bounds.x = x;
-                                w.bounds.y = y;
-                            }
-                            let _ = guard.ui.send(UiCommand::SyncSiblings);
-                            guard.save_state();
-                        }
-                        WindowEvent::Menu { id, action } => match action {
-                            MenuAction::ToggleEditMode => {
-                                guard.edit_mode = !guard.edit_mode;
-                                let enabled = guard.edit_mode;
-                                let _ = guard.ui.send(UiCommand::SetEditMode { enabled });
-                            }
-                            MenuAction::RefreshWidget => {
-                                if let Some(wid) = id {
-                                    let _ = guard.reload_widget(&wid).await;
+                    for ev in batch {
+                        match ev {
+                            WindowEvent::Moved { id, x, y } => {
+                                if let Some(w) = guard.widgets.get_mut(&id) {
+                                    w.bounds.x = x;
+                                    w.bounds.y = y;
                                 }
+                                let _ = guard.ui.send(UiCommand::SyncSiblings);
+                                guard.save_state();
                             }
-                            MenuAction::ReloadAll => {
-                                let ids: Vec<String> = guard.widgets.keys().cloned().collect();
-                                for wid in ids {
-                                    let _ = guard.reload_widget(&wid).await;
-                                }
-                            }
-                            MenuAction::RemoveWidget => {
-                                if let Some(wid) = id {
-                                    guard.remove_widget(&wid);
-                                }
-                            }
-                            MenuAction::OpenShowcase => {
-                                if let Some(url) = guard.showcase_url.clone() {
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/C", "start", "", &url])
-                                        .spawn();
+                            WindowEvent::Resized {
+                                id,
+                                x,
+                                y,
+                                width,
+                                height,
+                                finished,
+                            } => {
+                                if !finished {
+                                    let _ = guard.ui.send(UiCommand::PreviewResize {
+                                        id,
+                                        width: width.max(1) as u32,
+                                        height: height.max(1) as u32,
+                                    });
                                 } else {
-                                    warn!("OpenShowcase triggered but showcase server is disabled");
-                                }
-                            }
-                            MenuAction::ExitDaemon => {
-                                let _ = guard.shutdown_tx.send(true);
-                            }
-                        },
-                        WindowEvent::DpiChanged { id, rect, .. } => {
-                            if let Some(w) = guard.widgets.get_mut(&id) {
-                                w.bounds = rect;
-                            }
-                            guard.rerender_live_widget(&id);
-                        }
-                        WindowEvent::HoverChanged { id, node_key } => {
-                            guard.handle_interaction_change(&id, Some(node_key), None);
-                        }
-                        WindowEvent::ActiveChanged { id, node_key } => {
-                            guard.handle_interaction_change(&id, None, Some(node_key));
-                        }
-                        WindowEvent::DisplayChanged => {
-                            guard.handle_display_change().await;
-                        }
-                        WindowEvent::Click { id, node_key, x, y } => {
-                            let spec = guard
-                                .widgets
-                                .get(&id)
-                                .and_then(|w| w.last_layout.as_ref())
-                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), HandlerKind::Click));
-                            if let Some(spec_str) = spec {
-                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
-                                    guard.dispatch_js_callback(
-                                        &id,
-                                        cb_id,
-                                        &json!({
-                                            "key": node_key,
-                                            "x": x,
-                                            "y": y
-                                        }),
-                                    );
-                                } else if let Some((action_id, args)) = parse_action_uri(&spec_str) {
-                                    if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
-                                        warn!("click action `{action_id}` on `{id}` failed: {err}");
+                                    let mut resized = false;
+                                    if let Some(w) = guard.widgets.get_mut(&id) {
+                                        let base_w = w
+                                            .last_layout
+                                            .as_ref()
+                                            .map(|l| l.width)
+                                            .unwrap_or(w.manifest.window.width)
+                                            .max(1.0);
+                                        w.bounds = Rect {
+                                            x,
+                                            y,
+                                            width: width.max(1),
+                                            height: height.max(1),
+                                        };
+                                        w.scale = (width.max(1) as f32 / base_w)
+                                            .clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE);
+                                        resized = true;
+                                    }
+                                    if resized {
+                                        guard.rerender_live_widget(&id);
+                                        let _ = guard.ui.send(UiCommand::SyncSiblings);
+                                        guard.save_state();
                                     }
                                 }
                             }
-                        }
-                        WindowEvent::Wheel { id, node_key, delta } => {
-                            let spec = guard
-                                .widgets
-                                .get(&id)
-                                .and_then(|w| w.last_layout.as_ref())
-                                .and_then(|l| find_handler_spec(l, node_key.as_deref(), HandlerKind::Wheel));
-                            if let Some(spec_str) = spec {
-                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
-                                    guard.dispatch_js_callback(
-                                        &id,
-                                        cb_id,
-                                        &json!({ "key": node_key, "delta": delta }),
-                                    );
-                                } else if let Some((action_id, mut args)) = parse_action_uri(&spec_str) {
-                                    if let Some(obj) = args.as_object_mut() {
-                                        let step = if delta >= 0 { 5 } else { -5 };
-                                        obj.entry("delta").or_insert(json!(step));
+                            WindowEvent::Menu { id, action } => match action {
+                                MenuAction::ToggleEditMode => {
+                                    guard.edit_mode = !guard.edit_mode;
+                                    let enabled = guard.edit_mode;
+                                    let _ = guard.ui.send(UiCommand::SetEditMode { enabled });
+                                }
+                                MenuAction::ToggleLock => {
+                                    if let Some(wid) = id
+                                        && let Some(w) = guard.widgets.get_mut(&wid)
+                                    {
+                                        w.locked = !w.locked;
+                                        let locked = w.locked;
+                                        let _ = guard.ui.send(UiCommand::SetWidgetFlags {
+                                            id: wid,
+                                            locked: Some(locked),
+                                            layer: None,
+                                        });
+                                        guard.save_state();
                                     }
-                                    if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
-                                        warn!("wheel action `{action_id}` on `{id}` failed: {err}");
+                                }
+                                MenuAction::ToggleTopmost => {
+                                    if let Some(wid) = id
+                                        && let Some(w) = guard.widgets.get_mut(&wid)
+                                    {
+                                        w.layer = match w.layer {
+                                            WindowLayer::Topmost | WindowLayer::StayTopmost => {
+                                                WindowLayer::Desktop
+                                            }
+                                            WindowLayer::Desktop | WindowLayer::Normal => {
+                                                WindowLayer::Topmost
+                                            }
+                                        };
+                                        let layer = w.layer;
+                                        let _ = guard.ui.send(UiCommand::SetWidgetFlags {
+                                            id: wid,
+                                            locked: None,
+                                            layer: Some(layer),
+                                        });
+                                        guard.save_state();
+                                    }
+                                }
+                                MenuAction::ResetSize => {
+                                    if let Some(wid) = id {
+                                        let mut reset_dims = false;
+                                        if let Some(w) = guard.widgets.get_mut(&wid)
+                                            && (w.scale - 1.0).abs() > 1e-4
+                                        {
+                                            w.scale = 1.0;
+                                            let base_w = w
+                                                .last_layout
+                                                .as_ref()
+                                                .map(|l| l.width)
+                                                .unwrap_or(w.manifest.window.width);
+                                            let base_h = w
+                                                .last_layout
+                                                .as_ref()
+                                                .map(|l| l.height)
+                                                .unwrap_or(w.manifest.window.height);
+                                            w.bounds.width = base_w.ceil().max(1.0) as i32;
+                                            w.bounds.height = base_h.ceil().max(1.0) as i32;
+                                            reset_dims = true;
+                                        }
+                                        if reset_dims {
+                                            guard.rerender_live_widget(&wid);
+                                            let _ = guard.ui.send(UiCommand::SyncSiblings);
+                                            guard.save_state();
+                                        }
+                                    }
+                                }
+                                MenuAction::RefreshWidget => {
+                                    if let Some(wid) = id {
+                                        let _ = guard.reload_widget(&wid).await;
+                                    }
+                                }
+                                MenuAction::ReloadAll => {
+                                    let ids: Vec<String> = guard.widgets.keys().cloned().collect();
+                                    for wid in ids {
+                                        let _ = guard.reload_widget(&wid).await;
+                                    }
+                                }
+                                MenuAction::RemoveWidget => {
+                                    if let Some(wid) = id {
+                                        guard.remove_widget(&wid);
+                                    }
+                                }
+                                MenuAction::OpenShowcase => {
+                                    if let Some(url) = guard.showcase_url.clone() {
+                                        let _ = std::process::Command::new("cmd")
+                                            .args(["/C", "start", "", &url])
+                                            .spawn();
+                                    } else {
+                                        warn!("OpenShowcase triggered but showcase server is disabled");
+                                    }
+                                }
+                                MenuAction::ExitDaemon => {
+                                    let _ = guard.shutdown_tx.send(true);
+                                }
+                            },
+                            WindowEvent::DpiChanged { id, rect, .. } => {
+                                if let Some(w) = guard.widgets.get_mut(&id) {
+                                    w.bounds = rect;
+                                }
+                                guard.rerender_live_widget(&id);
+                            }
+                            WindowEvent::HoverChanged { id, node_key } => {
+                                guard.handle_interaction_change(&id, Some(node_key), None);
+                            }
+                            WindowEvent::ActiveChanged { id, node_key } => {
+                                guard.handle_interaction_change(&id, None, Some(node_key));
+                            }
+                            WindowEvent::DisplayChanged => {
+                                guard.handle_display_change().await;
+                            }
+                            WindowEvent::Click { id, node_key, x, y } => {
+                                let spec = guard
+                                    .widgets
+                                    .get(&id)
+                                    .and_then(|w| w.last_layout.as_ref())
+                                    .and_then(|l| {
+                                        find_handler_spec(l, node_key.as_deref(), HandlerKind::Click)
+                                    });
+                                if let Some(spec_str) = spec {
+                                    if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                        guard.dispatch_js_callback(
+                                            &id,
+                                            cb_id,
+                                            &json!({
+                                                "key": node_key,
+                                                "x": x,
+                                                "y": y
+                                            }),
+                                        );
+                                    } else if let Some((action_id, args)) =
+                                        parse_action_uri(&spec_str)
+                                    {
+                                        if let Err(err) =
+                                            guard.invoke_widget_action(&id, &action_id, &args)
+                                        {
+                                            warn!(
+                                                "click action `{action_id}` on `{id}` failed: {err}"
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
-                        WindowEvent::Drag { id, node_key, x, y, value_ratio } => {
-                            let info = guard
-                                .widgets
-                                .get(&id)
-                                .and_then(|w| w.last_layout.as_ref())
-                                .and_then(|l| {
-                                    let spec = find_handler_spec(l, node_key.as_deref(), HandlerKind::Drag)?;
-                                    let range = find_slider_range(l, node_key.as_deref());
-                                    Some((spec, range))
-                                });
-                            if let Some((spec_str, (min_v, max_v))) = info {
-                                let value = min_v + (value_ratio as f64) * (max_v - min_v);
-                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
-                                    guard.dispatch_js_callback(
-                                        &id,
-                                        cb_id,
-                                        &json!({
-                                            "key": node_key,
-                                            "x": x,
-                                            "y": y,
-                                            "ratio": value_ratio,
-                                            "value": value
-                                        }),
-                                    );
-                                } else if let Some((action_id, mut args)) = parse_action_uri(&spec_str) {
-                                    if let Some(obj) = args.as_object_mut() {
-                                        obj.entry("value").or_insert(json!(value));
-                                        let vol = value.round().clamp(0.0, 100.0) as u64;
-                                        obj.entry("volume").or_insert(json!(vol));
-                                    }
-                                    if let Err(err) = guard.invoke_widget_action(&id, &action_id, &args) {
-                                        warn!("drag action `{action_id}` on `{id}` failed: {err}");
+                            WindowEvent::Wheel {
+                                id,
+                                node_key,
+                                delta,
+                            } => {
+                                let spec = guard
+                                    .widgets
+                                    .get(&id)
+                                    .and_then(|w| w.last_layout.as_ref())
+                                    .and_then(|l| {
+                                        find_handler_spec(l, node_key.as_deref(), HandlerKind::Wheel)
+                                    });
+                                if let Some(spec_str) = spec {
+                                    if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                        guard.dispatch_js_callback(
+                                            &id,
+                                            cb_id,
+                                            &json!({ "key": node_key, "delta": delta }),
+                                        );
+                                    } else if let Some((action_id, mut args)) =
+                                        parse_action_uri(&spec_str)
+                                    {
+                                        if let Some(obj) = args.as_object_mut() {
+                                            let notches = (delta as f32 / 120.0).round() as i32;
+                                            let step = if notches == 0 {
+                                                if delta >= 0 { 5 } else { -5 }
+                                            } else {
+                                                notches * 5
+                                            };
+                                            obj.entry("delta").or_insert(json!(step));
+                                        }
+                                        if let Err(err) =
+                                            guard.invoke_widget_action(&id, &action_id, &args)
+                                        {
+                                            warn!(
+                                                "wheel action `{action_id}` on `{id}` failed: {err}"
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
-                        WindowEvent::CharInput { id, node_key, ch } => {
-                            let info = guard
-                                .widgets
-                                .get(&id)
-                                .and_then(|w| w.last_layout.as_ref())
-                                .and_then(|l| {
-                                    let (k, cur) = find_input_text_and_key(l, node_key.as_deref())?;
-                                    let spec = find_handler_spec(l, Some(&k), HandlerKind::Change)?;
-                                    Some((k, cur, spec))
-                                });
-                            if let Some((k, mut cur, spec_str)) = info {
-                                let submit = ch == '\r' || ch == '\n';
-                                if ch == '\x08' {
-                                    cur.pop();
-                                } else if !submit && !ch.is_control() {
-                                    cur.push(ch);
-                                }
-                                if let Some(cb_id) = spec_str.strip_prefix("cb:") {
-                                    guard.dispatch_js_callback(
-                                        &id,
-                                        cb_id,
-                                        &json!({
-                                            "key": k,
-                                            "value": cur,
-                                            "char": ch.to_string(),
-                                            "submit": submit
-                                        }),
-                                    );
+                            WindowEvent::Drag {
+                                id,
+                                node_key,
+                                x,
+                                y,
+                                value_ratio,
+                            } => {
+                                let info = guard
+                                    .widgets
+                                    .get(&id)
+                                    .and_then(|w| w.last_layout.as_ref())
+                                    .and_then(|l| {
+                                        let spec = find_handler_spec(
+                                            l,
+                                            node_key.as_deref(),
+                                            HandlerKind::Drag,
+                                        )?;
+                                        let range = find_slider_range(l, node_key.as_deref());
+                                        Some((spec, range))
+                                    });
+                                if let Some((spec_str, (min_v, max_v))) = info {
+                                    let value = min_v + (value_ratio as f64) * (max_v - min_v);
+                                    if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                        guard.dispatch_js_callback(
+                                            &id,
+                                            cb_id,
+                                            &json!({
+                                                "key": node_key,
+                                                "x": x,
+                                                "y": y,
+                                                "ratio": value_ratio,
+                                                "value": value
+                                            }),
+                                        );
+                                    } else if let Some((action_id, mut args)) =
+                                        parse_action_uri(&spec_str)
+                                    {
+                                        if let Some(obj) = args.as_object_mut() {
+                                            obj.entry("value").or_insert(json!(value));
+                                            let vol = value.round().clamp(0.0, 100.0) as u64;
+                                            obj.entry("volume").or_insert(json!(vol));
+                                        }
+                                        if let Err(err) =
+                                            guard.invoke_widget_action(&id, &action_id, &args)
+                                        {
+                                            warn!(
+                                                "drag action `{action_id}` on `{id}` failed: {err}"
+                                            );
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        WindowEvent::Hotkey { chord, command } => {
-                            guard.execute_hotkey_command(&chord, &command).await;
+                            WindowEvent::CharInput { id, node_key, ch } => {
+                                let info = guard
+                                    .widgets
+                                    .get(&id)
+                                    .and_then(|w| w.last_layout.as_ref())
+                                    .and_then(|l| {
+                                        let (k, cur) =
+                                            find_input_text_and_key(l, node_key.as_deref())?;
+                                        let spec =
+                                            find_handler_spec(l, Some(&k), HandlerKind::Change)?;
+                                        Some((k, cur, spec))
+                                    });
+                                if let Some((k, mut cur, spec_str)) = info {
+                                    let submit = ch == '\r' || ch == '\n';
+                                    if ch == '\x08' {
+                                        cur.pop();
+                                    } else if !submit && !ch.is_control() {
+                                        cur.push(ch);
+                                    }
+                                    if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                        guard.dispatch_js_callback(
+                                            &id,
+                                            cb_id,
+                                            &json!({
+                                                "key": k,
+                                                "value": cur,
+                                                "char": ch.to_string(),
+                                                "submit": submit
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                            WindowEvent::Hotkey { chord, command } => {
+                                guard.execute_hotkey_command(&chord, &command).await;
+                            }
                         }
                     }
                 }
@@ -3148,6 +3584,81 @@ async fn dispatch_rpc(core: Arc<Mutex<EngineCore>>, req: RpcRequest) -> RpcRespo
 mod tests {
     use super::*;
     use crate::ipc::PipeClient;
+
+    #[test]
+    fn coalesce_window_events_keeps_latest_drag_sums_wheel_and_preserves_click_order() {
+        let batch = vec![
+            WindowEvent::Drag {
+                id: "w1".into(),
+                node_key: Some("vol".into()),
+                x: 10.0,
+                y: 5.0,
+                value_ratio: 0.2,
+            },
+            WindowEvent::Drag {
+                id: "w1".into(),
+                node_key: Some("vol".into()),
+                x: 40.0,
+                y: 5.0,
+                value_ratio: 0.8,
+            },
+            WindowEvent::Wheel {
+                id: "w1".into(),
+                node_key: Some("knob".into()),
+                delta: 120,
+            },
+            WindowEvent::Wheel {
+                id: "w1".into(),
+                node_key: Some("knob".into()),
+                delta: 120,
+            },
+            WindowEvent::Resized {
+                id: "w1".into(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+                finished: false,
+            },
+            WindowEvent::Resized {
+                id: "w1".into(),
+                x: 0,
+                y: 0,
+                width: 480,
+                height: 240,
+                finished: true,
+            },
+            WindowEvent::Click {
+                id: "w1".into(),
+                node_key: Some("mute".into()),
+                x: 5.0,
+                y: 5.0,
+            },
+        ];
+        let coalesced = coalesce_window_events(batch);
+        assert_eq!(coalesced.len(), 4);
+        assert!(matches!(
+            &coalesced[0],
+            WindowEvent::Drag { value_ratio, .. } if (*value_ratio - 0.8).abs() < 1e-4
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            WindowEvent::Wheel { delta: 240, .. }
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            WindowEvent::Resized { width: 480, height: 240, finished: true, .. }
+        ));
+        assert!(matches!(&coalesced[3], WindowEvent::Click { .. }));
+    }
+
+    #[test]
+    fn persisted_widget_backwards_compatible_defaults() {
+        let legacy = r#"{"id":"w1","dir":"C:\\w","x":10,"y":20,"layer":"desktop","clickThrough":"transparent","backdrop":"none"}"#;
+        let parsed: PersistedWidget = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.scale, 1.0);
+        assert!(!parsed.locked);
+    }
 
     #[tokio::test]
     async fn daemon_named_pipe_lifecycle_upsert_move_inspect_rollback_stop() {

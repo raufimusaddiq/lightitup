@@ -8,17 +8,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_MENU,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TrackPopupMenu, WM_CHAR, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING,
-    WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, IDC_ARROW, LoadCursorW,
+    MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, WM_CAPTURECHANGED, WM_CHAR,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCRBUTTONUP,
+    WM_RBUTTONUP, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, w};
@@ -44,6 +48,9 @@ pub struct HitRect {
 pub enum MenuAction {
     RefreshWidget,
     ToggleEditMode,
+    ToggleLock,
+    ToggleTopmost,
+    ResetSize,
     RemoveWidget,
     ReloadAll,
     OpenShowcase,
@@ -56,6 +63,14 @@ pub enum WindowEvent {
         id: String,
         x: i32,
         y: i32,
+    },
+    Resized {
+        id: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        finished: bool,
     },
     DpiChanged {
         id: String,
@@ -106,13 +121,26 @@ pub enum WindowEvent {
 
 const CMD_REFRESH_WIDGET: usize = 1001;
 const CMD_TOGGLE_EDIT_MODE: usize = 1002;
+const CMD_TOGGLE_LOCK: usize = 1005;
+const CMD_TOGGLE_TOPMOST: usize = 1006;
+const CMD_RESET_SIZE: usize = 1007;
 const CMD_REMOVE_WIDGET: usize = 1003;
 const CMD_EXIT_DAEMON: usize = 1004;
+
+pub const MIN_WIDGET_SCALE: f32 = 0.4;
+pub const MAX_WIDGET_SCALE: f32 = 2.5;
+const RESIZE_GRIP_PX: i32 = 12;
 
 struct WindowState {
     id: String,
     click_through: ClickThroughMode,
     edit_mode: bool,
+    locked: bool,
+    topmost: bool,
+    scale: f32,
+    base_width: i32,
+    base_height: i32,
+    sizing_in_progress: bool,
     snap_edges: bool,
     keep_on_screen: bool,
     hit_rects: Vec<HitRect>,
@@ -126,6 +154,11 @@ struct WindowState {
 }
 
 impl WindowState {
+    fn to_layout_coords(&self, px: i32, py: i32) -> (f32, f32) {
+        let s = self.scale.max(0.1);
+        (px as f32 / s, py as f32 / s)
+    }
+
     fn hit_test_full(&self, lx: f32, ly: f32) -> (bool, Option<&HitRect>) {
         let mut hit_opaque = false;
         let mut fallback_rect = None;
@@ -200,6 +233,12 @@ impl WidgetWindow {
                 id,
                 click_through,
                 edit_mode,
+                locked: false,
+                topmost: false,
+                scale: 1.0,
+                base_width: rect.width.max(1),
+                base_height: rect.height.max(1),
+                sizing_in_progress: false,
                 snap_edges: true,
                 keep_on_screen: true,
                 hit_rects: Vec::new(),
@@ -243,6 +282,29 @@ impl WidgetWindow {
         // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
         unsafe {
             (*self.state_ptr).edit_mode = enabled;
+        }
+    }
+
+    pub fn set_locked(&mut self, locked: bool) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).locked = locked;
+        }
+    }
+
+    pub fn set_topmost(&mut self, topmost: bool) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).topmost = topmost;
+        }
+    }
+
+    pub fn set_scale_and_base(&mut self, scale: f32, base_width: i32, base_height: i32) {
+        // SAFETY: `state_ptr` is valid while `WidgetWindow` lives.
+        unsafe {
+            (*self.state_ptr).scale = scale.clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE);
+            (*self.state_ptr).base_width = base_width.max(1);
+            (*self.state_ptr).base_height = base_height.max(1);
         }
     }
 
@@ -339,6 +401,23 @@ fn hiword(val: isize) -> i16 {
     ((val >> 16) & 0xFFFF) as i16
 }
 
+fn corner_hit_test(pt: POINT, cw: i32, ch: i32) -> Option<u32> {
+    if cw < RESIZE_GRIP_PX * 3 || ch < RESIZE_GRIP_PX * 3 {
+        return None;
+    }
+    let near_left = pt.x >= 0 && pt.x < RESIZE_GRIP_PX;
+    let near_right = pt.x >= cw - RESIZE_GRIP_PX && pt.x <= cw;
+    let near_top = pt.y >= 0 && pt.y < RESIZE_GRIP_PX;
+    let near_bottom = pt.y >= ch - RESIZE_GRIP_PX && pt.y <= ch;
+    match (near_top, near_bottom, near_left, near_right) {
+        (true, false, true, false) => Some(HTTOPLEFT),
+        (true, false, false, true) => Some(HTTOPRIGHT),
+        (false, true, true, false) => Some(HTBOTTOMLEFT),
+        (false, true, false, true) => Some(HTBOTTOMRIGHT),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn widget_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -355,26 +434,122 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             let alt_down = (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
-            if state.edit_mode || alt_down {
+            let mut pt = POINT {
+                x: loword(lparam.0) as i32,
+                y: hiword(lparam.0) as i32,
+            };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let mut client_rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut client_rc) };
+            let cw = client_rc.right - client_rc.left;
+            let ch = client_rc.bottom - client_rc.top;
+
+            if (state.edit_mode || alt_down) && !state.locked {
+                if let Some(corner) = corner_hit_test(pt, cw, ch) {
+                    return LRESULT(corner as isize);
+                }
                 return LRESULT(HTCAPTION as isize);
             }
+
+            let (lx, ly) = state.to_layout_coords(pt.x, pt.y);
+            let (opaque, hit_rect) = state.hit_test_full(lx, ly);
+            let is_interactive = hit_rect.is_some_and(|r| r.interactive);
+
             match state.click_through {
-                ClickThroughMode::Always => return LRESULT(HTTRANSPARENT as isize),
-                ClickThroughMode::Never => return LRESULT(HTCLIENT as isize),
-                ClickThroughMode::Transparent => {
-                    let mut pt = POINT {
-                        x: loword(lparam.0) as i32,
-                        y: hiword(lparam.0) as i32,
-                    };
-                    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-                    let (opaque, _) = state.hit_test_local(pt.x as f32, pt.y as f32);
-                    if opaque || state.hit_rects.is_empty() {
-                        return LRESULT(HTCLIENT as isize);
+                ClickThroughMode::Always => LRESULT(HTTRANSPARENT as isize),
+                ClickThroughMode::Never => {
+                    if is_interactive {
+                        LRESULT(HTCLIENT as isize)
+                    } else if !state.locked {
+                        if let Some(corner) = corner_hit_test(pt, cw, ch) {
+                            LRESULT(corner as isize)
+                        } else {
+                            LRESULT(HTCAPTION as isize)
+                        }
                     } else {
-                        return LRESULT(HTTRANSPARENT as isize);
+                        LRESULT(HTCLIENT as isize)
+                    }
+                }
+                ClickThroughMode::Transparent => {
+                    if is_interactive {
+                        LRESULT(HTCLIENT as isize)
+                    } else if opaque || state.hit_rects.is_empty() {
+                        if !state.locked {
+                            if let Some(corner) = corner_hit_test(pt, cw, ch) {
+                                LRESULT(corner as isize)
+                            } else {
+                                LRESULT(HTCAPTION as isize)
+                            }
+                        } else {
+                            LRESULT(HTCLIENT as isize)
+                        }
+                    } else {
+                        LRESULT(HTTRANSPARENT as isize)
                     }
                 }
             }
+        }
+        WM_SIZING => {
+            if lparam.0 != 0 && !state.locked {
+                let rc = unsafe { &mut *(lparam.0 as *mut RECT) };
+                let base_w = state.base_width.max(1) as f32;
+                let base_h = state.base_height.max(1) as f32;
+
+                let mut max_scale = MAX_WIDGET_SCALE;
+                if state.keep_on_screen {
+                    let hmon = unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+                        let work_w = (mi.rcWork.right - mi.rcWork.left).max(64) as f32;
+                        let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(64) as f32;
+                        max_scale = max_scale
+                            .min(work_w / base_w)
+                            .min(work_h / base_h)
+                            .max(MIN_WIDGET_SCALE);
+                    }
+                }
+                let min_scale = MIN_WIDGET_SCALE.min(max_scale);
+
+                let cand_w = (rc.right - rc.left).max(1) as f32;
+                let cand_h = (rc.bottom - rc.top).max(1) as f32;
+                let scale = (((cand_w / base_w) + (cand_h / base_h)) * 0.5).clamp(min_scale, max_scale);
+                let new_w = (base_w * scale).round().max(1.0) as i32;
+                let new_h = (base_h * scale).round().max(1.0) as i32;
+
+                match wparam.0 as u32 {
+                    WMSZ_TOPLEFT => {
+                        rc.left = rc.right - new_w;
+                        rc.top = rc.bottom - new_h;
+                    }
+                    WMSZ_TOPRIGHT | WMSZ_TOP => {
+                        rc.right = rc.left + new_w;
+                        rc.top = rc.bottom - new_h;
+                    }
+                    WMSZ_BOTTOMLEFT | WMSZ_LEFT => {
+                        rc.left = rc.right - new_w;
+                        rc.bottom = rc.top + new_h;
+                    }
+                    WMSZ_BOTTOMRIGHT | WMSZ_RIGHT | WMSZ_BOTTOM | _ => {
+                        rc.right = rc.left + new_w;
+                        rc.bottom = rc.top + new_h;
+                    }
+                }
+
+                state.sizing_in_progress = true;
+                let _ = state.events.send(WindowEvent::Resized {
+                    id: state.id.clone(),
+                    x: rc.left,
+                    y: rc.top,
+                    width: new_w,
+                    height: new_h,
+                    finished: false,
+                });
+                return LRESULT(1);
+            }
+            LRESULT(0)
         }
         WM_MOVING => {
             if lparam.0 != 0 && (state.snap_edges || state.keep_on_screen) {
@@ -424,8 +599,7 @@ unsafe extern "system" fn widget_wnd_proc(
                     state.tracking_leave = true;
                 }
             }
-            let lx = loword(lparam.0) as f32;
-            let ly = hiword(lparam.0) as f32;
+            let (lx, ly) = state.to_layout_coords(loword(lparam.0) as i32, hiword(lparam.0) as i32);
             if let Some((ref drag_key, rx, rw)) = state.dragging_rect
                 && (wparam.0 & 0x0001) != 0
             {
@@ -450,14 +624,16 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_MOUSELEAVE => {
             state.tracking_leave = false;
-            state.dragging_rect = None;
+            if unsafe { GetCapture() } != hwnd {
+                state.dragging_rect = None;
+            }
             if state.hovered_key.take().is_some() {
                 let _ = state.events.send(WindowEvent::HoverChanged {
                     id: state.id.clone(),
                     node_key: None,
                 });
             }
-            if state.active_key.take().is_some() {
+            if state.dragging_rect.is_none() && state.active_key.take().is_some() {
                 let _ = state.events.send(WindowEvent::ActiveChanged {
                     id: state.id.clone(),
                     node_key: None,
@@ -466,8 +642,7 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let lx = loword(lparam.0) as f32;
-            let ly = hiword(lparam.0) as f32;
+            let (lx, ly) = state.to_layout_coords(loword(lparam.0) as i32, hiword(lparam.0) as i32);
             let hit = state
                 .hit_test_full(lx, ly)
                 .1
@@ -476,6 +651,17 @@ unsafe extern "system" fn widget_wnd_proc(
             if let Some((ref rkey, rx, rw, true)) = hit {
                 state.dragging_rect = Some((rkey.clone(), rx, rw));
                 state.focused_key = rkey.clone();
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+                let ratio = ((lx - rx) / rw.max(1.0)).clamp(0.0, 1.0);
+                let _ = state.events.send(WindowEvent::Drag {
+                    id: state.id.clone(),
+                    node_key: rkey.clone(),
+                    x: lx,
+                    y: ly,
+                    value_ratio: ratio,
+                });
             } else {
                 state.dragging_rect = None;
                 state.focused_key = None;
@@ -492,11 +678,29 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_EXITSIZEMOVE => {
             let mut rc = RECT::default();
             if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
-                let _ = state.events.send(WindowEvent::Moved {
-                    id: state.id.clone(),
-                    x: rc.left,
-                    y: rc.top,
-                });
+                if state.sizing_in_progress {
+                    state.sizing_in_progress = false;
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    state.scale = (w as f32 / state.base_width.max(1) as f32)
+                        .clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE);
+                    let _ = state.events.send(WindowEvent::Resized {
+                        id: state.id.clone(),
+                        x: rc.left,
+                        y: rc.top,
+                        width: w,
+                        height: h,
+                        finished: true,
+                    });
+                } else {
+                    let _ = state.events.send(WindowEvent::Moved {
+                        id: state.id.clone(),
+                        x: rc.left,
+                        y: rc.top,
+                    });
+                }
+            } else {
+                state.sizing_in_progress = false;
             }
             LRESULT(0)
         }
@@ -528,15 +732,17 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            state.dragging_rect = None;
+            let was_dragging = state.dragging_rect.take().is_some();
+            if was_dragging && unsafe { GetCapture() } == hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
             if state.active_key.take().is_some() {
                 let _ = state.events.send(WindowEvent::ActiveChanged {
                     id: state.id.clone(),
                     node_key: None,
                 });
             }
-            let lx = loword(lparam.0) as f32;
-            let ly = hiword(lparam.0) as f32;
+            let (lx, ly) = state.to_layout_coords(loword(lparam.0) as i32, hiword(lparam.0) as i32);
             let (_, key) = state.hit_test_local(lx, ly);
             let _ = state.events.send(WindowEvent::Click {
                 id: state.id.clone(),
@@ -544,6 +750,16 @@ unsafe extern "system" fn widget_wnd_proc(
                 x: lx,
                 y: ly,
             });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.dragging_rect = None;
+            if state.active_key.take().is_some() {
+                let _ = state.events.send(WindowEvent::ActiveChanged {
+                    id: state.id.clone(),
+                    node_key: None,
+                });
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -572,7 +788,8 @@ unsafe extern "system" fn widget_wnd_proc(
                 y: hiword(lparam.0) as i32,
             };
             let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-            let (_, key) = state.hit_test_local(pt.x as f32, pt.y as f32);
+            let (lx, ly) = state.to_layout_coords(pt.x, pt.y);
+            let (_, key) = state.hit_test_local(lx, ly);
             let _ = state.events.send(WindowEvent::Wheel {
                 id: state.id.clone(),
                 node_key: key,
@@ -580,7 +797,7 @@ unsafe extern "system" fn widget_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_RBUTTONUP => {
+        WM_RBUTTONUP | WM_NCRBUTTONUP => {
             show_widget_context_menu(hwnd, state);
             LRESULT(0)
         }
@@ -600,13 +817,34 @@ fn show_widget_context_menu(hwnd: HWND, state: &WindowState) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
+        let lock_flags = MF_STRING | if state.locked { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, lock_flags, CMD_TOGGLE_LOCK, w!("Lock Position & Size"));
+
+        let top_flags = MF_STRING | if state.topmost { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, top_flags, CMD_TOGGLE_TOPMOST, w!("Always on Top"));
+
+        let reset_flags = MF_STRING
+            | if (state.scale - 1.0).abs() < 0.02 {
+                MF_GRAYED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(menu, reset_flags, CMD_RESET_SIZE, w!("Reset Size (100%)"));
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH_WIDGET, w!("Reload Widget"));
-        let edit_label = if state.edit_mode {
-            w!("Disable Edit Mode (Drag)")
-        } else {
-            w!("Enable Edit Mode (Drag)")
-        };
-        let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EDIT_MODE, edit_label);
+        let edit_flags = MF_STRING
+            | if state.edit_mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(
+            menu,
+            edit_flags,
+            CMD_TOGGLE_EDIT_MODE,
+            w!("Edit Mode (Move All)"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_REMOVE_WIDGET, w!("Close Widget"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT_DAEMON, w!("Exit LightItUp"));
@@ -626,6 +864,9 @@ fn show_widget_context_menu(hwnd: HWND, state: &WindowState) {
         let _ = DestroyMenu(menu);
 
         let action = match cmd.0 as usize {
+            CMD_TOGGLE_LOCK => Some(MenuAction::ToggleLock),
+            CMD_TOGGLE_TOPMOST => Some(MenuAction::ToggleTopmost),
+            CMD_RESET_SIZE => Some(MenuAction::ResetSize),
             CMD_REFRESH_WIDGET => Some(MenuAction::RefreshWidget),
             CMD_TOGGLE_EDIT_MODE => Some(MenuAction::ToggleEditMode),
             CMD_REMOVE_WIDGET => Some(MenuAction::RemoveWidget),

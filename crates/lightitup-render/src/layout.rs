@@ -72,7 +72,8 @@ impl ComputedLayout {
         let Some(node) = self.nodes.get(idx) else {
             return;
         };
-        let interactive = node.node.handlers.on_click.is_some()
+        let interactive = matches!(node.node.kind, NodeKind::Slider | NodeKind::TextInput)
+            || node.node.handlers.on_click.is_some()
             || node.node.handlers.on_wheel.is_some()
             || node.node.handlers.on_hover.is_some()
             || node.node.handlers.on_drag.is_some();

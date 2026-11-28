@@ -22,6 +22,10 @@ pub fn default_data_dir() -> PathBuf {
         .join(".lightitup")
 }
 
+fn default_widget_scale() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedWidget {
@@ -32,6 +36,10 @@ pub struct PersistedWidget {
     pub layer: WindowLayer,
     pub click_through: ClickThroughMode,
     pub backdrop: BackdropMode,
+    #[serde(default = "default_widget_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub locked: bool,
     #[serde(default)]
     pub persisted_state: serde_json::Value,
 }

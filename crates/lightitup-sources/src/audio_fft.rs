@@ -3,7 +3,9 @@
 
 use std::f32::consts::PI;
 use std::ptr::null_mut;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use lightitup_protocol::{SourceStatus, TopicEnvelope};
@@ -127,6 +129,17 @@ pub fn compute_fft_bands(samples: &[f32], num_bands: usize) -> Vec<f32> {
     bands
 }
 
+fn silent_fft_data(sample_rate: u32) -> Value {
+    json!({
+        "active": false,
+        "peak": 0.0,
+        "rms": 0.0,
+        "bands": vec![0.0; 16],
+        "sampleRate": sample_rate,
+        "frames": 0,
+    })
+}
+
 /// Captures a short WASAPI loopback snapshot (~22 ms) on the default render endpoint and computes
 /// 16 log-spaced spectrum bands (`audio.fft`). Returns `{ active: false, ... }` cleanly when silent.
 pub fn read_audio_fft() -> TopicEnvelope {
@@ -147,15 +160,169 @@ pub fn read_audio_fft() -> TopicEnvelope {
             status: SourceStatus::Unavailable,
             updated_at_ms: now_ms,
             latency_ms: start.elapsed().as_millis() as u64,
-            data: json!({
-                "active": false,
-                "peak": 0.0,
-                "rms": 0.0,
-                "bands": vec![0.0; 16],
-            }),
+            data: silent_fft_data(0),
             error: Some(err),
         },
     }
+}
+
+#[derive(Clone, Copy)]
+struct MixFormatInfo {
+    channels: usize,
+    sample_rate: u32,
+    bits: u16,
+    is_float: bool,
+}
+
+unsafe fn parse_mix_format(wf_ptr: *const WAVEFORMATEX) -> MixFormatInfo {
+    let wf = unsafe { &*wf_ptr };
+    let channels = wf.nChannels.max(1) as usize;
+    let sample_rate = wf.nSamplesPerSec;
+    let bits = wf.wBitsPerSample;
+    let fmt_tag = wf.wFormatTag;
+    let is_float = if fmt_tag == 3 {
+        true
+    } else if fmt_tag == 0xFFFE && wf.cbSize >= 22 {
+        // In WAVEFORMATEXTENSIBLE, SubFormat GUID starts at offset sizeof(WAVEFORMATEX) + 6.
+        let base = unsafe { wf_ptr.cast::<u8>().add(std::mem::size_of::<WAVEFORMATEX>() + 6) };
+        let sub_data1 = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) };
+        sub_data1 == 3
+    } else {
+        false
+    };
+    MixFormatInfo {
+        channels,
+        sample_rate,
+        bits,
+        is_float,
+    }
+}
+
+unsafe fn drain_capture_packets(
+    capture: &IAudioCaptureClient,
+    fmt: MixFormatInfo,
+    mono: &mut Vec<f32>,
+) -> Result<usize, ()> {
+    let mut drained = 0usize;
+    let mut hops = 0u32;
+    while hops < 32 {
+        hops += 1;
+        let Ok(packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
+            return Err(());
+        };
+        if packet_frames == 0 {
+            break;
+        }
+        let mut data_ptr: *mut u8 = null_mut();
+        let mut frames_read = 0u32;
+        let mut flags = 0u32;
+        if unsafe { capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None) }
+            .is_err()
+        {
+            return Err(());
+        }
+
+        let silent = (flags & 0x2) != 0 || data_ptr.is_null();
+        if silent {
+            mono.extend(std::iter::repeat_n(0.0f32, frames_read as usize));
+        } else if fmt.is_float && fmt.bits == 32 {
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    data_ptr.cast::<f32>(),
+                    (frames_read as usize) * fmt.channels,
+                )
+            };
+            for frame in slice.chunks_exact(fmt.channels) {
+                let avg: f32 = frame.iter().sum::<f32>() / (fmt.channels as f32);
+                mono.push(avg);
+            }
+        } else if fmt.bits == 16 {
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    data_ptr.cast::<i16>(),
+                    (frames_read as usize) * fmt.channels,
+                )
+            };
+            for frame in slice.chunks_exact(fmt.channels) {
+                let avg: f32 =
+                    frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>() / (fmt.channels as f32);
+                mono.push(avg);
+            }
+        }
+
+        drained += frames_read as usize;
+        let _ = unsafe { capture.ReleaseBuffer(frames_read) };
+    }
+    Ok(drained)
+}
+
+fn samples_to_fft_json(mono: &[f32], sample_rate: u32) -> Value {
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    for &s in mono {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += s * s;
+    }
+    let rms = if mono.is_empty() {
+        0.0
+    } else {
+        (sum_sq / mono.len() as f32).sqrt()
+    };
+    let active = peak > 0.0005;
+    let bands = if active {
+        compute_fft_bands(mono, 16)
+    } else {
+        vec![0.0; 16]
+    };
+
+    json!({
+        "active": active,
+        "peak": (peak * 1000.0).round() / 1000.0,
+        "rms": (rms * 1000.0).round() / 1000.0,
+        "bands": bands,
+        "sampleRate": sample_rate,
+        "frames": mono.len(),
+    })
+}
+
+unsafe fn open_loopback_stream(
+    buffer_duration_100ns: i64,
+) -> Result<(IAudioClient, IAudioCaptureClient, MixFormatInfo), String> {
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("Activate IAudioClient failed: {e}"))?;
+
+    let wf_ptr: *mut WAVEFORMATEX = unsafe { client.GetMixFormat() }
+        .map_err(|e| format!("GetMixFormat failed: {e}"))?;
+    let _wf_guard = CoTaskMemGuard(wf_ptr.cast());
+    if wf_ptr.is_null() {
+        return Err("GetMixFormat returned null".into());
+    }
+    let fmt = unsafe { parse_mix_format(wf_ptr) };
+
+    unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            buffer_duration_100ns,
+            0,
+            wf_ptr,
+            None,
+        )
+    }
+    .map_err(|e| format!("IAudioClient::Initialize failed: {e}"))?;
+    let capture: IAudioCaptureClient = unsafe { client.GetService() }
+        .map_err(|e| format!("GetService IAudioCaptureClient failed: {e}"))?;
+
+    unsafe { client.Start() }.map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
+    Ok((client, capture, fmt))
 }
 
 fn capture_loopback_fft() -> Result<Value, String> {
@@ -166,134 +333,162 @@ fn capture_loopback_fft() -> Result<Value, String> {
             hr.ok().map_err(|e| e.to_string())?;
         }
 
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
-        let client: IAudioClient = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| format!("Activate IAudioClient failed: {e}"))?;
-
-        let wf_ptr: *mut WAVEFORMATEX = client
-            .GetMixFormat()
-            .map_err(|e| format!("GetMixFormat failed: {e}"))?;
-        let _wf_guard = CoTaskMemGuard(wf_ptr.cast());
-        if wf_ptr.is_null() {
-            return Err("GetMixFormat returned null".into());
-        }
-        let wf = &*wf_ptr;
-        let channels = wf.nChannels.max(1) as usize;
-        let sample_rate = wf.nSamplesPerSec;
-        let bits = wf.wBitsPerSample;
-        let fmt_tag = wf.wFormatTag;
-        let is_float = if fmt_tag == 3 {
-            true
-        } else if fmt_tag == 0xFFFE && wf.cbSize >= 22 {
-            // In WAVEFORMATEXTENSIBLE, SubFormat GUID starts at offset sizeof(WAVEFORMATEX) + 6.
-            let base = wf_ptr.cast::<u8>().add(std::mem::size_of::<WAVEFORMATEX>() + 6);
-            let sub_data1 = std::ptr::read_unaligned(base.cast::<u32>());
-            sub_data1 == 3
-        } else {
-            false
-        };
-
-        // 50 ms buffer in 100ns units = 500_000.
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                500_000,
-                0,
-                wf_ptr,
-                None,
-            )
-            .map_err(|e| format!("IAudioClient::Initialize failed: {e}"))?;
-        let capture: IAudioCaptureClient = client
-            .GetService()
-            .map_err(|e| format!("GetService IAudioCaptureClient failed: {e}"))?;
-
-        client
-            .Start()
-            .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
+        let (client, capture, fmt) = open_loopback_stream(500_000)?;
         let _stop_guard = AudioClientStopGuard(&client);
 
-        std::thread::sleep(std::time::Duration::from_millis(22));
+        std::thread::sleep(Duration::from_millis(22));
 
         let mut mono = Vec::<f32>::with_capacity(1024);
-        let mut hops = 0u32;
-        while hops < 32 {
-            hops += 1;
-            let packet_frames = capture.GetNextPacketSize().unwrap_or(0);
-            if packet_frames == 0 {
-                break;
-            }
-            let mut data_ptr: *mut u8 = null_mut();
-            let mut frames_read = 0u32;
-            let mut flags = 0u32;
-            if capture
-                .GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-                .is_err()
-            {
-                break;
-            }
+        let _ = drain_capture_packets(&capture, fmt, &mut mono);
+        Ok(samples_to_fft_json(&mono, fmt.sample_rate))
+    }
+}
 
-            let silent = (flags & 0x2) != 0 || data_ptr.is_null();
-            if silent {
-                mono.extend(std::iter::repeat_n(0.0f32, frames_read as usize));
-            } else if is_float && bits == 32 {
-                let slice = std::slice::from_raw_parts(
-                    data_ptr.cast::<f32>(),
-                    (frames_read as usize) * channels,
-                );
-                for frame in slice.chunks_exact(channels) {
-                    let avg: f32 = frame.iter().sum::<f32>() / (channels as f32);
-                    mono.push(avg);
-                }
-            } else if bits == 16 {
-                let slice = std::slice::from_raw_parts(
-                    data_ptr.cast::<i16>(),
-                    (frames_read as usize) * channels,
-                );
-                for frame in slice.chunks_exact(channels) {
-                    let avg: f32 =
-                        frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>() / (channels as f32);
-                    mono.push(avg);
-                }
-            }
+/// Persistent non-blocking WASAPI loopback monitor started on demand when a live widget subscribes
+/// to `audio.fft`. Keeps one loopback `IAudioClient` stream open and updates the latest spectrum
+/// lock-free so polling `audio.fft` never blocks on `std::thread::sleep`.
+pub struct AudioFftMonitor {
+    latest: Arc<RwLock<TopicEnvelope>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
 
-            let _ = capture.ReleaseBuffer(frames_read);
-        }
-
-        let mut peak = 0.0f32;
-        let mut sum_sq = 0.0f32;
-        for &s in &mono {
-            let a = s.abs();
-            if a > peak {
-                peak = a;
-            }
-            sum_sq += s * s;
-        }
-        let rms = if mono.is_empty() {
-            0.0
-        } else {
-            (sum_sq / mono.len() as f32).sqrt()
+impl AudioFftMonitor {
+    pub fn start() -> Self {
+        let initial = TopicEnvelope {
+            topic: "audio.fft".into(),
+            status: SourceStatus::Ok,
+            updated_at_ms: Local::now().timestamp_millis(),
+            latency_ms: 0,
+            data: silent_fft_data(0),
+            error: None,
         };
-        let active = peak > 0.0005;
-        let bands = if active {
-            compute_fft_bands(&mono, 16)
-        } else {
-            vec![0.0; 16]
-        };
+        let latest = Arc::new(RwLock::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest_bg = Arc::clone(&latest);
+        let stop_bg = Arc::clone(&stop);
 
-        Ok(json!({
-            "active": active,
-            "peak": (peak * 1000.0).round() / 1000.0,
-            "rms": (rms * 1000.0).round() / 1000.0,
-            "bands": bands,
-            "sampleRate": sample_rate,
-            "frames": mono.len(),
-        }))
+        let worker = std::thread::Builder::new()
+            .name("lightitup-audio-fft".into())
+            .spawn(move || {
+                // SAFETY: COM MTA initialization on dedicated background audio monitor thread.
+                unsafe {
+                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                        let _ = hr;
+                    }
+                }
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let opened = unsafe { open_loopback_stream(1_000_000) };
+                    let (client, capture, fmt) = match opened {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Ok(mut guard) = latest_bg.write() {
+                                *guard = TopicEnvelope {
+                                    topic: "audio.fft".into(),
+                                    status: SourceStatus::Unavailable,
+                                    updated_at_ms: Local::now().timestamp_millis(),
+                                    latency_ms: 0,
+                                    data: silent_fft_data(0),
+                                    error: Some(err),
+                                };
+                            }
+                            for _ in 0..10 {
+                                if stop_bg.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            continue;
+                        }
+                    };
+
+                    let _stop_guard = AudioClientStopGuard(&client);
+                    let mut ring = Vec::<f32>::with_capacity(1024);
+                    let mut idle_hops = 0u32;
+
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(16));
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        let t0 = Instant::now();
+                        match unsafe { drain_capture_packets(&capture, fmt, &mut ring) } {
+                            Ok(drained) => {
+                                if drained > 0 {
+                                    idle_hops = 0;
+                                    if ring.len() > 1024 {
+                                        let excess = ring.len() - 1024;
+                                        ring.drain(..excess);
+                                    }
+                                    let env = TopicEnvelope {
+                                        topic: "audio.fft".into(),
+                                        status: SourceStatus::Ok,
+                                        updated_at_ms: Local::now().timestamp_millis(),
+                                        latency_ms: t0.elapsed().as_millis() as u64,
+                                        data: samples_to_fft_json(&ring, fmt.sample_rate),
+                                        error: None,
+                                    };
+                                    if let Ok(mut guard) = latest_bg.write() {
+                                        *guard = env;
+                                    }
+                                } else {
+                                    idle_hops += 1;
+                                    if idle_hops == 4 {
+                                        ring.clear();
+                                        let env = TopicEnvelope {
+                                            topic: "audio.fft".into(),
+                                            status: SourceStatus::Ok,
+                                            updated_at_ms: Local::now().timestamp_millis(),
+                                            latency_ms: 0,
+                                            data: silent_fft_data(fmt.sample_rate),
+                                            error: None,
+                                        };
+                                        if let Ok(mut guard) = latest_bg.write() {
+                                            *guard = env;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(()) => {
+                                // Device invalidated / disconnected; reopen on next outer iteration.
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn lightitup-audio-fft");
+
+        Self {
+            latest,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn latest(&self) -> TopicEnvelope {
+        self.latest
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| TopicEnvelope {
+                topic: "audio.fft".into(),
+                status: SourceStatus::Unavailable,
+                updated_at_ms: Local::now().timestamp_millis(),
+                latency_ms: 0,
+                data: silent_fft_data(0),
+                error: Some("audio FFT lock poisoned".into()),
+            })
+    }
+}
+
+impl Drop for AudioFftMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

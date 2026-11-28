@@ -28,7 +28,9 @@ pub use placement::{
     select_monitor, snap_rect_to_edges,
 };
 pub use tray::{TrayIcon, WM_APP_TRAY};
-pub use window::{HitRect, MenuAction, WidgetWindow, WindowEvent};
+pub use window::{
+    HitRect, MAX_WIDGET_SCALE, MIN_WIDGET_SCALE, MenuAction, WidgetWindow, WindowEvent,
+};
 
 use thiserror::Error;
 

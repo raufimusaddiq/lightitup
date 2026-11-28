@@ -279,6 +279,32 @@ impl D2dHeadlessRenderer {
         target: &ID2D1Bitmap1,
         layout: &ComputedLayout,
     ) -> Result<(), RenderError> {
+        self.paint_into_gpu_bitmap_scaled(target, layout, 1.0)
+    }
+
+    /// Paints `layout` into an existing GPU `ID2D1Bitmap1` scaled uniformly by `scale`.
+    /// Passing `scale != 1.0` renders vector shapes and DirectWrite glyphs crisply at native
+    /// pixel density when widgets are user-resized on the desktop.
+    pub(crate) fn paint_into_gpu_bitmap_scaled(
+        &self,
+        target: &ID2D1Bitmap1,
+        layout: &ComputedLayout,
+        scale: f32,
+    ) -> Result<(), RenderError> {
+        let scale = if scale.is_finite() && scale > 0.01 {
+            scale
+        } else {
+            1.0
+        };
+        let xform = windows_numerics::Matrix3x2 {
+            M11: scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        let identity = windows_numerics::Matrix3x2::identity();
         // SAFETY: Caller holds `lock_multithread` or executes exclusively on the owning device context.
         unsafe {
             self.d2d_ctx.SetTarget(target);
@@ -289,9 +315,13 @@ impl D2dHeadlessRenderer {
                 b: 0.0,
                 a: 0.0,
             }));
+            self.d2d_ctx.SetTransform(&xform);
         }
 
         let paint_res = self.paint_node(layout, layout.root_idx, 1.0);
+        unsafe {
+            self.d2d_ctx.SetTransform(&identity);
+        }
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) };
         unsafe {
             self.d2d_ctx.SetTarget(None);
@@ -743,10 +773,53 @@ impl D2dHeadlessRenderer {
                 }
 
                 let clip = n.style.overflow.as_deref() == Some("hidden");
+                let clip_radius = n
+                    .style
+                    .border_radius
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    .min((n.width.min(n.height)) * 0.5);
+                let mut pushed_rounded_layer = false;
                 if clip {
-                    unsafe {
-                        self.d2d_ctx
-                            .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if clip_radius > 0.5 {
+                        use windows::Win32::Graphics::Direct2D::{
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
+                            D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT, ID2D1Geometry,
+                        };
+                        let rounded = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: clip_radius,
+                            radiusY: clip_radius,
+                        };
+                        if let Ok(rrect_geom) =
+                            unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rounded) }
+                            && let Ok(geom) = rrect_geom.cast::<ID2D1Geometry>()
+                        {
+                            let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+                                contentBounds: rect,
+                                geometricMask: std::mem::ManuallyDrop::new(Some(geom)),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: windows_numerics::Matrix3x2::identity(),
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                            };
+                            unsafe {
+                                self.d2d_ctx.PushLayer(&layer_params, None);
+                                std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
+                            }
+                            pushed_rounded_layer = true;
+                        } else {
+                            unsafe {
+                                self.d2d_ctx
+                                    .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            self.d2d_ctx
+                                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        }
                     }
                 }
 
@@ -760,7 +833,11 @@ impl D2dHeadlessRenderer {
 
                 if clip {
                     unsafe {
-                        self.d2d_ctx.PopAxisAlignedClip();
+                        if pushed_rounded_layer {
+                            self.d2d_ctx.PopLayer();
+                        } else {
+                            self.d2d_ctx.PopAxisAlignedClip();
+                        }
                     }
                 }
                 res?;
@@ -2534,5 +2611,48 @@ mod tests {
         assert!(buf.chunks_exact(4).filter(|p| p[3] > 200).count() > 20, "text pixels present");
         let d = renderer.take_diagnostics();
         assert!(d.iter().any(|d| d.code == "gpu_unavailable"), "{d:?}");
+    }
+
+    #[test]
+    fn renders_rounded_overflow_hidden_clip_and_scaled_gpu_bitmap() {
+        let renderer = D2dHeadlessRenderer::new().expect("renderer");
+        let root = WidgetNode {
+            kind: NodeKind::Box,
+            style: StyleProps {
+                width: Some(ScalarOrPx::Px(80.0)),
+                height: Some(ScalarOrPx::Px(80.0)),
+                border_radius: Some(32.0),
+                overflow: Some("hidden".into()),
+                ..Default::default()
+            },
+            children: vec![WidgetNode {
+                kind: NodeKind::Box,
+                style: StyleProps {
+                    width: Some(ScalarOrPx::Px(80.0)),
+                    height: Some(ScalarOrPx::Px(80.0)),
+                    background: Some("#ff4400".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let layout = crate::compute_layout(&root, 80.0, 80.0, &renderer).unwrap();
+        let png = renderer.render_to_png(&layout).expect("rounded clip png");
+        let dec = png::Decoder::new(Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        // Corner pixel (0, 0) must be transparent because the child is clipped to the rounded box.
+        assert_eq!(buf[3], 0, "expected corner (0,0) clipped by rounded overflow");
+        // Center pixel (40, 40) must remain opaque.
+        let center_idx = (40 * 80 + 40) * 4;
+        assert!(buf[center_idx + 3] > 240, "expected center pixel opaque");
+
+        // Scaled GPU bitmap paint check.
+        let bmp = renderer.create_gpu_bitmap(160, 160).expect("gpu bitmap");
+        renderer
+            .paint_into_gpu_bitmap_scaled(&bmp, &layout, 2.0)
+            .expect("scaled paint");
     }
 }

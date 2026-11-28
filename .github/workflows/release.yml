@@ -125,7 +125,11 @@ jobs:
 
           Copy-Item 'target\release\lightitup.exe' 'dist\lightitup-windows-x86_64.exe'
           Copy-Item 'target\release\lightitup.exe' (Join-Path $stage 'lightitup.exe')
-          Copy-Item -Recurse 'examples' (Join-Path $stage 'examples')
+          $stageExamples = Join-Path $stage 'examples'
+          New-Item -ItemType Directory -Force -Path $stageExamples | Out-Null
+          Get-ChildItem -Directory 'examples' | Where-Object { $_.Name -notlike 'eval-*' } | ForEach-Object {
+            Copy-Item -Recurse $_.FullName (Join-Path $stageExamples $_.Name)
+          }
           Copy-Item 'README.md' (Join-Path $stage 'README.md')
           if (Test-Path 'CHANGELOG.md') { Copy-Item 'CHANGELOG.md' (Join-Path $stage 'CHANGELOG.md') }
           if (Test-Path 'dist\lightitup-signing-public.cer') {

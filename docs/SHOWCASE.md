@@ -1,8 +1,8 @@
 # LightItUp Widget Showcase
 
-**Native Windows 2D Direct2D + Lazy 3D `wgpu` DX12 + WGSL Shaders + Zero Browser Overhead**
+**Native Windows 2D Direct2D + Lazy Zero-Copy 3D `wgpu` DX12 PBR & WGSL Shaders**
 
-Every widget below is a real bundle from [`examples/`](../examples). Each preview was rendered headlessly by the same Direct2D + `wgpu` pipeline that draws the widget on your desktop.
+Every widget below is a real bundle from [`examples/`](../examples). Each preview was rendered headlessly by the same Direct2D + `wgpu` DX12 pipeline that draws the widget on your desktop.
 
 [← README](../README.md) · [Changelog](../CHANGELOG.md) · [Gallery](#live-widget-showcase-gallery) · [2D + 3D Reference](#2d--3d-canvas--wgsl-reference) · [Headless Verification](#discover-and-verify-headlessly) · [Launch & Releases](#launch-the-live-interactive-showcase)
 
@@ -12,21 +12,34 @@ Every widget below is a real bundle from [`examples/`](../examples). Each previe
 
 | Widget | Runtime | Size | Capabilities |
 | --- | --- | --- | --- |
-| [`orbital-3d`](#orbital-3d--orbital-3d-gyroscope) | `js` | 380 × 220 | 3D wgpu DX12 · 2D Direct2D |
+| [`lunar-observatory`](#lunar-observatory--lunar-observatory) | `js` | 440 × 232 | 3D `wgpu` DX12 PBR · WGSL Surface & Sky · Direct2D |
+| [`orbital-3d`](#orbital-3d--orbital-3d-gyroscope) | `js` | 380 × 220 | 3D `wgpu` DX12 PBR · IBL · Orbit · Direct2D |
 | [`shader-aurora`](#shader-aurora--aurora-wgsl-shader) | `js` | 360 × 148 | WGSL Fragment Shader · WASAPI FFT |
 | [`atelier-desk`](#atelier-desk--atelier-desk) | `js` | 780 × 324 | 2D Direct2D · FS Markdown Tasks |
-| [`media-pill`](#media-pill--media--audio-pill) | `js` | 360 × 136 | 2D Direct2D · WASAPI FFT |
+| [`mist-suite`](#mist-suite--mist-desktop-suite) | `js` | 480 × 840 | 2D Direct2D · `textShadow` · OS Radio & Volume Controls |
+| [`media-pill`](#media-pill--media--audio-pill) | `js` | 360 × 136 | 2D Direct2D · WASAPI FFT · SMTC |
 | [`minimal-clock`](#minimal-clock--minimal-clock) | `js` | 360 × 176 | 2D Direct2D |
 | [`python-monitor`](#python-monitor--python-gpu-monitor) | `process` | 280 × 104 | Python NDJSON |
+
+### `lunar-observatory` · Lunar Observatory
+
+<img src="../examples/lunar-observatory/preview.png" alt="Lunar Observatory widget: real-time physically lit 3D cratered moon over a WGSL starfield sky alongside phase name, illumination percentage, lunation age, and timeline" width="440" />
+
+Computes today's lunar cycle from `system.time`, lights a 3D sphere with real directional sunlight at the lunation angle, sculpts Voronoi craters and `fbm3` basalt maria inside a per-mesh WGSL `fn surface(s: SurfaceIn)` hook, and composites it over a twinkling `SKY_WGSL` starfield sky with a hemisphere toggle (`N · HEMI` / `S · HEMI`).
+
+- **Runtime:** `js` · **Size:** 440 × 232 · **Groups:** `desktop`, `3d`
+- **Capabilities:** `3D wgpu DX12`, `WGSL Surface Hook`, `WGSL Sky Shader`, `2D Direct2D`
+- **Sources:** `system.time`
+- **Files:** [`widget.toml`](../examples/lunar-observatory/widget.toml) · [`src/widget.tsx`](../examples/lunar-observatory/src/widget.tsx)
 
 ### `orbital-3d` · Orbital 3D Gyroscope
 
 <img src="../examples/orbital-3d/preview.png" alt="Orbital 3D Gyroscope widget: coral metallic torus, ice-blue wireframe torus and white octahedron core beside a clock, GPU name, CPU and VRAM readout" width="380" />
 
-Two metallic torus gyro rings (one wireframe) and an emissive octahedron core, plus an orbiting satellite sphere. They're lit by a directional light and an accent point light on `wgpu` DX12. A DirectWrite HUD shows the clock, GPU adapter, CPU load and VRAM. Drag the stage to orbit.
+Metallic PBR torus gyro rings, a wireframe ring, an emissive octahedron core, and an orbiting satellite sphere lit by physical directional + point lights and a WGSL studio reflection environment on `wgpu` DX12. Paired with a DirectWrite clock, GPU adapter, CPU, and VRAM readout. Drag the 3D stage to orbit.
 
 - **Runtime:** `js` · **Size:** 380 × 220 · **Groups:** `desktop`, `3d`
-- **Capabilities:** `3D wgpu DX12`, `2D Direct2D`
+- **Capabilities:** `3D wgpu DX12 PBR`, `WGSL IBL`, `2D Direct2D`
 - **Sources:** `system.time`, `system.cpu`, `system.gpu`
 - **Files:** [`widget.toml`](../examples/orbital-3d/widget.toml) · [`src/widget.tsx`](../examples/orbital-3d/src/widget.tsx)
 
@@ -34,7 +47,7 @@ Two metallic torus gyro rings (one wireframe) and an emissive octahedron core, p
 
 <img src="../examples/shader-aurora/preview.png" alt="Aurora WGSL Shader widget: teal-to-coral aurora band behind CPU percentage and time" width="360" />
 
-A full-bleed WGSL fragment shader: a teal-to-coral aurora band animated by `u.resolution_time.z`, warmed by CPU load in `u.params0.x` and rippled by `fft_band(1u)` / `fft_band(5u)` from the WASAPI loopback FFT. A DirectWrite HUD sits on top.
+A full-bleed WGSL fragment shader: a teal-to-coral aurora band animated by `u.resolution_time.z`, warmed by CPU load in `u.params0.x` and rippled by `fft_band(1u)` / `fft_band(5u)` from the WASAPI loopback FFT. A DirectWrite HUD sits cleanly on top.
 
 - **Runtime:** `js` · **Size:** 360 × 148 · **Groups:** `desktop`, `3d`
 - **Capabilities:** `WGSL Fragment Shader`, `3D wgpu DX12`, `WASAPI FFT`
@@ -51,6 +64,17 @@ A frosted desk console with a thin display clock, a per-core CPU histogram with 
 - **Capabilities:** `2D Direct2D`, `FS Markdown Tasks`
 - **Sources:** `system.time`, `system.cpu`, `system.memory`, `system.network`, `todos` (`fs` · `markdown-tasks`)
 - **Files:** [`widget.toml`](../examples/atelier-desk/widget.toml) · [`src/widget.tsx`](../examples/atelier-desk/src/widget.tsx) · [`notes.md`](../examples/atelier-desk/notes.md)
+
+### `mist-suite` · Mist Desktop Suite
+
+<img src="../examples/mist-suite/preview.png" alt="Mist Desktop Suite widget: frameless transparent weather forecast, calendar, Recycle Bin counter, quick Wi-Fi/BT/brightness/volume toggles, and mirrored upload/download traffic chart" width="280" />
+
+A Rainmeter-inspired zero-card transparent desktop overlay using Direct2D `textShadow` legibility, a 5-day Open-Meteo weather forecast with vector cloud icons, a live calendar, Recycle Bin launcher, interactive Wi-Fi / Bluetooth / brightness / volume quick toggles, hairline CPU/RAM/GPU meters, and a mirrored UP/DOWN network graph.
+
+- **Runtime:** `js` · **Size:** 480 × 840 · **Groups:** `desktop`, `minimal`
+- **Capabilities:** `2D Direct2D`, `textShadow`, `OS Radio & Audio Actions`, `HTTP Weather`
+- **Sources:** `system.time`, `system.cpu`, `system.memory`, `system.gpu`, `system.network`, `os.recycle_bin`, `os.wifi`, `os.bluetooth`, `display.brightness`, `audio.volume`, `weather.forecast`
+- **Files:** [`widget.toml`](../examples/mist-suite/widget.toml) · [`src/widget.tsx`](../examples/mist-suite/src/widget.tsx)
 
 ### `media-pill` · Media & Audio Pill
 
@@ -90,7 +114,7 @@ A Tier-2 polyglot widget with no JavaScript. `widget.py` reads `{"type":"source"
 
 ## 2D + 3D Canvas & WGSL Reference
 
-Widgets are TSX modules evaluated in a sandboxed QuickJS runtime. Data comes from `useSource(topic)`; state comes from `useState` / `usePersistedState`; theme tokens come from `useTheme()`. Full typings live in [`sdk_widget.d.ts`](../crates/lightitup-agent/src/sdk_widget.d.ts).
+Widgets are TSX modules evaluated in a sandboxed QuickJS runtime. Data comes from `useSource(topic)`; state comes from `useState` / `usePersistedState`; theme tokens come from `useTheme()`. Full typings live in [`sdk_widget.d.ts`](../crates/lightitup-agent/src/sdk_widget.d.ts) (also printed via `lightitup sdk`).
 
 ### 2D: `<canvas>` (`CanvasContext2D`, Direct2D)
 
@@ -106,47 +130,16 @@ Widgets are TSX modules evaluated in a sandboxed QuickJS runtime. Data comes fro
 | `sparkline` | `(x, y, w, h, values[], { stroke, fill?, width?, dot? })` |
 | `radialGlow` | `(cx, cy, rx, ry, { inner?, outer? })` |
 
-```tsx
-export default function FrostedSpark() {
-  const cpu = useSource("system.cpu") || {};
-  const series = (cpu.cores || [22, 41, 33, 58, 47, 71]).map((v) => Number(v) / 100);
+### 3D: `<canvas3d>` / `<scene3d>` (`CanvasContext3D`, `wgpu` DX12 `v0.2.0`)
 
-  return (
-    <div style={{ width: 340, height: 150, padding: 16, borderRadius: 18, backdropBlur: "frosted",
-                  background: "rgba(36,36,34,0.62)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" }}>
-      <canvas
-        width={308}
-        height={84}
-        draw={(ctx) => {
-          ctx.radialGlow(250, 30, 130, 60, { inner: "rgba(255,90,54,0.30)", outer: "rgba(255,90,54,0)" });
-          ctx.line(0, 83, 308, 83, { stroke: "rgba(255,255,255,0.2)", width: 1 });
-          ctx.sparkline(0, 6, 308, 74, series, { stroke: "#ff5a36", fill: "rgba(255,90,54,0.16)", width: 2, dot: "#ff5a36" });
-        }}
-      />
-      <span style={{ fontSize: 24, fontWeight: "semibold", color: "#f6f5f1", fontVariant: "tabular-nums" }}>
-        {`${Math.round(cpu.usage || 0)}% CPU`}
-      </span>
-    </div>
-  );
-}
-```
+The 3D engine initializes lazily when a widget includes `<canvas3d>`, `<scene3d>`, or `<shader>`. On supported DX12 adapters it renders directly into shared DX12↔D3D11 textures with zero CPU pixel readback (falling back cleanly to CPU composition when needed).
 
-### 3D: `<canvas3d>` / `<scene3d>` (`CanvasContext3D`, `wgpu` DX12)
-
-The 3D path is **lazy**: the DX12 device is only created once a widget actually contains a `<canvas3d>`, `<scene3d>` or `<shader>` node. Rendering uses 4× MSAA, a `depth32float` depth buffer and premultiplied-alpha output composited into the 2D surface.
-
-**Primitives (`Primitive3D`):** `cube`, `box`, `sphere`, `icosphere`, `torus`, `cylinder`, `cone`, `octahedron`, `plane`, `ring`
-
-| Context call | Purpose |
-| --- | --- |
-| `ctx.clear(color \| null)` | Clear color (`"rgba(0,0,0,0)"` for transparent) |
-| `ctx.ambient(color?, intensity?)` | Ambient light |
-| `ctx.camera(position, target?, { fovDeg?, near?, far?, up? })` | Perspective camera |
-| `ctx.light(position, { color?, intensity?, kind?: "directional" \| "point" })` | Add a light |
-| `ctx.mesh(primitive, opts)` / `ctx.torus(opts)` / `ctx.sphere(opts)` / … | Add a mesh |
-| `ctx.shader(wgsl, { time?, uniforms?, audioBands? })` | Fullscreen WGSL pass |
-
-**Mesh options (`Mesh3dSpec`):** `position`, `rotationDeg` (or `rotation`), `scale` (number or `[x, y, z]`), `color`, `emissive`, `metallic`, `roughness`, `opacity`, `wireframe`, `segments`.
+- **Primitives (`Primitive3D`):** `box` (`cube`), `sphere`, `icosphere`, `torus`, `cylinder`, `cone`, `octahedron`, `plane`, `ring`
+- **Procedural Builders:** `ctx.lathe(profile, opts)`, `ctx.loft(rings, opts)`, `ctx.tube(points, radiusOrFn, opts)`, `ctx.extrude(poly2d, depth, opts)`, `ctx.geometry({ positions, indices, ... }, opts)`
+- **glTF 2.0 / GLB:** `ctx.model("asset://...", { animation, animationTime, animationSpeed, animationLoop, morphWeights, ... })` (supports static meshes, TRS animations, linear-blend skinning, and morph targets)
+- **Scene Controls:** `ctx.clear`, `ctx.camera(pos, target?, { type?, fov?, orthoHeight?, fit?, near?, far? })`, `ctx.light("directional"|"point"|"spot"|"hemisphere"|"ambient", opts)` (supports `castShadow` on up to 2 directional/spot lights), `ctx.environment({ map?, wgsl?, intensity?, background? })`, `ctx.fog`, `ctx.bloom({ threshold, strength, radius })`, `ctx.toneMapping`, `ctx.exposure`, `ctx.instances`, `ctx.group`, `ctx.shader`
+- **Material Options:** `color`, `metalness`, `roughness`, `emissive`, `emissiveIntensity`, `opacity`, `transparent`, `side`, `map`, `normalMap`, `roughnessMap`, `metalnessMap`, `emissiveMap`, `aoMap`, `castShadow`, `receiveShadow`, `wireframe`, `wgsl`, `uniforms`
+- **Animation & Interaction Props on `<canvas3d>`:** `animate`, `fps`, `orbit`, `onMeshClick`, `onMeshHover`, per-mesh `onClick` / `onHover`
 
 ```tsx
 export default function OrbitalGyro() {
@@ -158,103 +151,51 @@ export default function OrbitalGyro() {
     <canvas3d
       width={186}
       height={186}
+      orbit
       draw={(ctx) => {
-        ctx.clear("rgba(0,0,0,0)");
-        ctx.ambient("#89b4fa", 0.42);
-        ctx.camera([0, 1.35, 3.65], [0, 0, 0], { fovDeg: 40 });
-        ctx.light([4.5, 5.5, 4.0], { color: "#ffffff", intensity: 1.35, kind: "directional" });
-        ctx.light([-3.5, -2.0, 2.5], { color: accent, intensity: 1.6, kind: "point" });
+        ctx.clear(null);
+        ctx.environment({
+          wgsl: "fn sky(d: vec3f) -> vec3f { return mix(vec3f(0.02, 0.025, 0.04), vec3f(0.55, 0.6, 0.7), smoothstep(-0.3, 0.9, d.y)); }",
+          intensity: 1.2,
+        });
+        ctx.ambient("#89b4fa", 0.55);
+        ctx.camera([0, 1.35, 3.65], [0, 0, 0], { fov: 40 });
+        ctx.light("directional", { position: [4.5, 5.5, 4.0], color: "#ffffff", intensity: 3.0 });
+        ctx.light("point", { position: [-3.5, -2.0, 2.5], color: accent, intensity: 18.0 });
+        ctx.bloom({ threshold: 0.9, strength: 0.35, radius: 0.6 });
 
-        ctx.torus({ color: accent, rotationDeg: [60, spin, 14], scale: 1.08, metallic: 0.85, roughness: 0.22, segments: 40 });
-        ctx.torus({ color: "#7aa2f7", rotationDeg: [-45, -spin * 0.7, 52], scale: 0.84, wireframe: true, segments: 28 });
-        ctx.octahedron({ color: "#f6f5f1", emissive: accent, scale: 0.36, metallic: 0.45, roughness: 0.2 });
+        ctx.torus({ color: accent, rotationDeg: [60, spin, 14], scale: 1.8, metalness: 0.85, roughness: 0.22, segments: 64 });
+        ctx.torus({ color: "#7aa2f7", rotationDeg: [-45, -spin * 0.7, 52], scale: 1.4, wireframe: true, segments: 32 });
+        ctx.octahedron({ color: "#f6f5f1", emissive: accent, emissiveIntensity: 0.6, scale: 0.58, metalness: 0.45, roughness: 0.2 });
       }}
     />
   );
 }
 ```
 
-`<scene3d>` is the declarative form of the same `Scene3dSpec`. It takes props in place of a `draw` callback:
+### WGSL: Fullscreen `<shader>` & Per-Mesh `material.wgsl` Hooks
 
-```tsx
-<scene3d
-  width={160}
-  height={160}
-  clearColor="rgba(0,0,0,0)"
-  ambientColor="#89b4fa"
-  ambientIntensity={0.4}
-  camera={{ position: [0, 1.4, 3.6], target: [0, 0, 0], fovDeg: 40 }}
-  lights={[{ position: [4, 5, 4], color: "#ffffff", intensity: 1.3, kind: "directional" }]}
-  meshes={[
-    { primitive: "icosphere", color: "#7aa2f7", wireframe: true, scale: 0.9 },
-    { primitive: "cone", color: "#ff5a36", metallic: 0.7, roughness: 0.3, scale: 0.4 },
-  ]}
-/>
-```
+`<shader>` wraps a fragment body in `fn fs_main(in: VsOut) -> @location(0) vec4<f32>` (or accepts a full module). Inside `canvas3d`, per-mesh `material.wgsl` exposes `fn surface(s: SurfaceIn) -> Surface` and `environment.wgsl` exposes `fn sky(dir: vec3f) -> vec3f`, with shared helpers (`fbm2`, `fbm3`, `simplex2`, `simplex3`, `voronoi2`, `voronoi3`, `srgb_to_linear`, `rotate2`).
 
-### WGSL: `<shader>`
-
-`wgsl` may be **a fragment body only**. LightItUp wraps it in `fn fs_main(in: VsOut) -> @location(0) vec4<f32>` behind a fullscreen-triangle vertex shader. It may also be a full module that defines its own `fn fs_main` (and optionally `fn vs_main`).
-
-| Binding | Value |
-| --- | --- |
-| `u.resolution_time` | `vec4(width, height, time, aspect)` |
-| `u.params0` | `uniforms[0..3]` |
-| `u.params1` | `uniforms[4..7]` |
-| `u.fft` | `array<vec4<f32>, 4>`: 16 audio bands |
-| `fft_band(i: u32)` | `audioBands[i]`, clamped to `0..15` |
-| `in.uv`, `in.ndc` | Fullscreen varyings (`uv` 0..1, top-left origin) |
-
-```tsx
-const AURORA_WGSL = `
-let uv = in.uv;
-let t = u.resolution_time.z;
-let cpu_norm = clamp(u.params0.x / 100.0, 0.08, 1.0);
-let wave = sin(uv.x * 6.2831 + t * 0.9 + fft_band(1u) * 3.0) * 0.16;
-let band = smoothstep(0.42, 0.0, abs(uv.y - 0.56 - wave));
-let glow = mix(vec3<f32>(0.18, 0.84, 0.72), vec3<f32>(1.0, 0.35, 0.21), cpu_norm);
-return vec4<f32>(vec3<f32>(0.06, 0.07, 0.11) + glow * band, 0.92);
-`;
-
-export default function Aurora() {
-  const time = useSource("system.time") || {};
-  const cpu = useSource("system.cpu") || {};
-  const fft = useSource("audio.fft") || {};
-
-  return (
-    <shader
-      width={360}
-      height={148}
-      time={Number(time.second || 0)}
-      uniforms={[Math.round(cpu.usage || 0)]}
-      audioBands={fft.bands || []}
-      wgsl={AURORA_WGSL}
-      style={{ borderRadius: 16 }}
-    />
-  );
-}
-```
+| Surface | Binding | Value |
+| --- | --- | --- |
+| `<shader>` | `u.resolution_time` | `vec4(width, height, time, aspect)` |
+| `<shader>` | `u.params0` / `u.params1` | `uniforms[0..3]` / `uniforms[4..7]` |
+| `<shader>` | `u.fft` / `fft_band(i: u32)` | 16 audio bands (`0..15`) |
+| `material.wgsl` | `s` (`SurfaceIn`) | `world_pos`, `local_pos`, `normal`, `uv`, `time`, `params` |
+| `material.wgsl` | `o` (`Surface`) | `albedo`, `alpha`, `normal`, `roughness`, `metalness`, `emissive`, `ao` |
 
 ---
 
 ## Discover and Verify Headlessly
 
-Humans and agents use the same three surfaces to find out what the machine can render. They can then rasterise a draft to PNG without putting a window on the desktop.
+Humans and agents use the same three surfaces to inspect capabilities and rasterise drafts (single PNG or `--frames N --dt S` animated filmstrips) without placing a window on the desktop:
 
 | Surface | Discover capabilities | Render a draft headlessly |
 | --- | --- | --- |
-| **MCP** (`lightitup mcp`) | `render_capabilities` returns `canvas2d` methods, `canvas3d` primitives, tags and `wgslUniforms` | `widget_preview_draft` with `{ dir?, code?, width?, height?, mocks?, theme?, outPath? }` returns a PNG and layout report |
-| **Codemode** (sandboxed JS) | `engine.render.capabilities()` and `engine.desktop.context().gpu3d` (`available`, `adapterName`, `backend`, `features`, `primitives`) | `engine.widgets.previewDraft({ code, width, height })` |
-| **Showcase HTTP** (`127.0.0.1`) | `GET /api/overview` returns `gpu3d`, `sensorsCount`, `daemonStatus`, `examples` | `POST /api/preview/draft` with `{ code, width, height }` |
-
-A draft render reports `jsEvalMs`, `renderMs`, `jsMemoryBytes`, `clippedNodes`, `zeroSizedNodes`, `warnings`, `consoleLogs` and `pngBase64`. A widget is ready to ship when it renders with **0 clipped nodes** and **0 zero-sized nodes**.
-
-```js
-// Codemode
-const caps = engine.render.capabilities();
-const gpu = engine.desktop.context().gpu3d;   // e.g. { available: true, adapterName: "NVIDIA GeForce RTX 4060", backend: "Dx12", ... }
-const draft = engine.widgets.previewDraft({ dir: "examples/orbital-3d" });
-```
+| **MCP** (`lightitup mcp`) | `render_capabilities` returns `canvas2d`, `canvas3d` (builders, lights, hooks, glTF), and `wgslUniforms` | `widget_preview_draft` with `{ dir?, code?, width?, height?, mocks?, theme?, outPath? }` returns a PNG, layout tree, `diagnostics`, and `stats3d` |
+| **Codemode** (sandboxed JS) | `engine.render.capabilities()` and `engine.desktop.context().gpu3d` | `engine.widgets.previewDraft({ code, width, height })` |
+| **Showcase HTTP** (`127.0.0.1`) | `GET /api/overview` returns `gpu3d`, `sensorsCount`, `daemonStatus`, `examples` | `POST /api/preview/draft` with `{ code, width, height, theme }` |
 
 ---
 
@@ -265,37 +206,29 @@ lightitup showcase --open      # starts the daemon if needed and opens http://12
 lightitup showcase --json      # prints { "showcaseUrl": ..., "opened": ... }
 ```
 
-You can also right-click the tray icon and choose **Open Widget Showcase**.
+You can also right-click the system tray icon and choose **Open Widget Showcase**.
 
 The [live console](../showcase/index.html) includes:
 
-- A live engine strip showing PID, working set, active widgets, the `gpu3d` adapter and backend, the 15 OS sensors, and CPU, GPU/VRAM, time, media/volume and Wi-Fi/BT telemetry
-- **Theme Studio** accents (Coral `#ff5a36`, Glacier `#7aa2f7`, Emerald `#7ee787`, Ultraviolet `#c084fc`, Amber `#f59e0b`), pushed to every live widget through `POST /api/theme`
-- A gallery with **Deploy Live** / **Stage Hidden** / **Promote** / **Reload** / **Remove** per example, plus a toggle between `preview.png` and a live desktop capture (`/api/widgets/<id>/live.png`)
-- A TSX playground with `<canvas3d>`, `<shader>` and `<canvas>` presets that renders through `POST /api/preview/draft`
+- A live engine strip showing PID, working set, active widgets, the `gpu3d` adapter and backend, the 15 OS sensors, and CPU, GPU/VRAM, time, media/volume, and Wi-Fi/BT telemetry
+- **Theme Studio** presets plus automatic desktop **Wallpaper** accent detection pushed to every live widget and playground preview
+- A gallery of all 8 curated examples with **Deploy Live** / **Stage Hidden** / **Promote** / **Reload** / **Remove**, plus a toggle between `preview.png` and live desktop capture (`/api/widgets/<id>/live.png`)
+- A 4-preset TSX playground (*3D PBR Orbital Gyro*, *3D Sculpt & Surface*, *WGSL Fragment Shader*, *2D Frosted Glass + Canvas*) surfacing layout clipping, `diagnostics`, and `stats3d` via `POST /api/preview/draft`
 
-The server binds loopback only and rejects `POST` requests from non-loopback `Origin`s. If you open `showcase/index.html` straight from disk, it falls back to a static gallery built from `examples/*/preview.png`.
+The server binds loopback only (`127.0.0.1`) and rejects `POST` requests from non-loopback `Origin`s. Opening `showcase/index.html` straight from disk falls back to a static offline gallery built from `examples/*/preview.png`.
 
 ## Signed Releases
 
 Tagged builds come from [`.github/workflows/release.yml`](../.github/workflows/release.yml). Each GitHub Release attaches:
 
-- `lightitup-windows-x86_64.zip`: an Authenticode-signed `lightitup.exe`, plus `examples/`, `README.md`, `CHANGELOG.md` and, when present, `lightitup-signing-public.cer`
+- `lightitup-windows-x86_64.exe`: standalone Authenticode-signed `lightitup.exe`
+- `lightitup-windows-x86_64.zip`: Authenticode-signed `lightitup.exe`, curated `examples/`, `README.md`, `CHANGELOG.md`, and `lightitup-signing-public.cer` when signed with the workflow's ephemeral certificate
 - `SHA256SUMS.txt`: SHA-256 hashes of every release asset
 
 Verify a download in PowerShell:
 
 ```powershell
-# 1. Hash matches the published SHA256SUMS.txt
 (Get-FileHash .\lightitup-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
 Select-String lightitup-windows-x86_64.zip .\SHA256SUMS.txt
-
-# 2. Authenticode signature on the extracted binary (SHA-256 digest, RFC 3161 timestamp)
 Get-AuthenticodeSignature .\lightitup.exe | Format-List Status, StatusMessage, SignerCertificate
-
-# 3. Optional: compare the signer thumbprint to the bundled public certificate
-$cer = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 .\lightitup-signing-public.cer
-(Get-AuthenticodeSignature .\lightitup.exe).SignerCertificate.Thumbprint -eq $cer.Thumbprint
 ```
-
-> If the build was signed with the workflow's ephemeral self-signed certificate rather than a CA-issued one, `Get-AuthenticodeSignature` reports `UnknownError` / "not trusted". That is expected. In that case the signature only proves the binary is unchanged since signing. Your integrity anchor is the `SHA256SUMS.txt` downloaded from the GitHub Release page, because the `.cer` ships inside the same zip it vouches for.

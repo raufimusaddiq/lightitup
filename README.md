@@ -1,174 +1,166 @@
 # LightItUp
 
-**A native Windows desktop widget engine built in Rust** combining Rainmeter's ultra-light footprint and wallpaper-pinned ergonomics with JSX/TSX and polyglot authoring, universal custom datasources, and an agent-first Co-Design control plane.
+**A native Windows desktop widget engine built in Rust** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets on your wallpaper — without Electron or background Chromium bloat.
 
-> **Release `v0.1.0`:** First public release delivering **Milestones 1–3 + v0.1.0 parity** — live Win32 desktop daemon, single-GPU `Windows.UI.Composition` `HostBackdropBrush` frosted glass, Helper-Window `Win+D` stack, hardened current-user Named Pipe DACL + `balanced`/`strict`/`dev` policy engine, zero-CPU idle ticks & 60fps spring/`_hover`/`_active` animator (width/height/RGBA color + layout), GPU device-loss recovery, `WM_DISPLAYCHANGE` monitor parking & `WM_MOVING` magnetic edge snapping, HMR file watcher, `oxc` + QuickJS-NG stateful JS hooks (`useState`, `usePersistedState`, `useAction`) / persistent polyglot NDJSON `process` / zero-VM `declarative` / lazy `webview` bridge runtimes, native `<slider>` & `<input>` controls, all **15** built-in OS sensors (including `os.wifi`, `os.bluetooth`, WASAPI loopback `audio.fft`, DXGI `system.gpu`, DDC/CI `display.brightness`), shared datasources + `toml`/`yaml`/`jsonl-tail`/`csv`/`sqlite-query` + `ETag` `304` HTTP caching, localhost-only `--webhook` push server, global Win32 hotkeys (`hotkey register|list|unregister`), WCAG wallpaper palette context (`desktop context`), staged rollout (`widget stage|promote`), widget groups, `HKCU` auto-start, native MCP server (`engine://*` + `widget://*/*` resources + multi-state previews), and confined Codemode (`60` workspace tests passing, **`13.36 MB`** release binary, **`0%`** idle CPU, **`34.30 ms`** live reload across **3 simultaneous desktop widgets**).
+> **Release `v0.2.0`:** Adds the native **`wgpu` DirectX 12 3D engine** with zero-copy DX12↔D3D11 texture interop, GPU buffer pooling, 60fps 3D animation loop, physical PBR lighting, shadows, IBL reflections, alpha-aware bloom, glTF 2.0 (static, animations, skinning, morph targets), procedural 3D sculpt builders, 3D raycast picking & spherical camera orbit, direct desktop drag & corner resize scaling, right-click widget controls, D2D `textShadow`, WinRT Wi-Fi/Bluetooth toggles, the upgraded **Widget Showcase** console, `lunar-observatory` & `mist-suite` examples, and `proptest` math verification (`197` workspace tests passing, **`20.96 MB`** single-file Windows binary).
 
 <p align="center">
   <img src="examples/atelier-desk/preview.png" alt="Atelier Desk transparent frosted widget rendered natively by LightItUp Direct2D" width="780" />
   <br />
-  <sub><code>examples/atelier-desk</code> rendered natively via <code>oxc</code> &rarr; <code>rquickjs</code> &rarr; <code>taffy</code> &rarr; Direct2D / DirectWrite with live <code>fs</code> markdown-tasks and transparent frosted glass (zero browser engine).</sub>
+  <sub><code>examples/atelier-desk</code> rendered natively via <code>oxc</code> &rarr; <code>rquickjs</code> &rarr; <code>taffy</code> &rarr; Direct2D / DirectWrite with live Markdown tasks and frosted glass (zero browser engine).</sub>
 </p>
 
 ---
 
-## Core Principles
+## How to Use
 
-- **Native, Light, and Fast by Default:** A single Rust daemon renders widgets directly with **Direct2D / DirectWrite / `Windows.UI.Composition`** (`HostBackdropBrush` + pure-Rust `IGraphicsEffectD2D1Interop` Gaussian blur) and **Taffy** Flexbox/Grid. No Chromium or WebView2 process unless a widget explicitly opts into the lazy escape hatch.
-- **Zero Lock-In Across Every Layer:** Write widgets in **JSX/TSX** (default, via `oxc` + embedded QuickJS-NG), or bring planned **polyglot NDJSON processes** (Python, PowerShell, Go, Rust) and **zero-VM declarative TOML/JSON**. Style with utility classes, inline style objects, SVG, Canvas 2D primitives, and analytic springs.
-- **Minimal Universal Core:** Zero hardcoded app-specific integrations (no bundled RTSS, HWiNFO, Obsidian, or Docker adapters). Instead, LightItUp exposes universal OS primitives (`builtin`, `http`, `stream`, `fs`, `shm`, `script`, `command`, `push`) so humans and AI agents compose any integration on demand without bloating the daemon.
-- **Agent-First Closed Loop:** Headless PNG capture, layout/overflow `tree.json` inspection, `--mock` sensor overrides, structured `--json` CLI output, instant revision rollback, and upcoming MCP / confined Codemode surfaces let agents verify visuals instead of coding blind.
+### 1. Download & Extract
 
----
+1. Go to [GitHub Releases](https://github.com/raufimusaddiq/lightitup/releases) and download `lightitup-windows-x86_64.zip`.
+2. Right-click the `.zip` file → **Extract All...** into any folder you like (for example `C:\Users\<YourName>\LightItUp`).
 
-## Measured Release Footprint (Windows x64, 3 Simultaneous Widgets)
+> **Note:** LightItUp runs on **Windows 10 and Windows 11 (64-bit)**. No Rust installation, Node.js, or developer tools are needed to run the release download.
 
-| Metric | Target Budget | Measured (`target/release/lightitup.exe`) | Notes |
-|---|---:|---:|---|
-| **Release Binary Size** | **~5 - 15 MB** | **13.36 MB** | Single LTO-stripped binary (`14,008,320` bytes; CLI + daemon + MCP + D2D + QuickJS + `oxc`) |
-| **Live Daemon Working Set** | **15 - 35 MB (CPU-only) / GPU host** | **70.23 MB** | Includes D3D11 / Direct2D / DirectWrite / `Windows.UI.Composition` driver heaps for `minimal-clock` + `atelier-desk` + `media-pill` |
-| **Idle CPU** | **< 0.1%** | **0.000%** | Event-driven `Notify` animation wakeup + fingerprint skip when idle |
-| **JS Widget Re-Eval** | **< 5 ms** | **1.32 - 2.84 ms** | `rquickjs` eval on `media-pill` / `atelier-desk` (`~151 - 176 KB` JS heap) |
-| **Live Pipe HMR Reload** | **< 50 ms** | **34.30 ms** | Full CLI -> Named Pipe -> JSX eval -> Taffy -> Composition round-trip (`atelier-desk`) |
-| **Headless PNG Preview** | **~1 - 5 ms JS** | **1.32 ms JS** | `media-pill` (`360x136`) with 0 clipped nodes (`--wallpaper` composites live Gaussian-blurred backdrop) |
+### 2. Open the Widget Showcase (Recommended)
 
----
-
-## Quick Start
-
-### Prerequisites
-
-- **OS:** Windows 10 or Windows 11 (`x86_64-pc-windows-msvc`)
-- **Toolchain:** [Rust](https://rustup.rs/) (Edition 2024) + Visual Studio Build Tools / Windows SDK
-
-### Run Tests & Headless Preview
+Open the extracted folder, right-click inside the folder → **Open in Terminal** (or PowerShell), and run:
 
 ```powershell
-# Run workspace unit and live Named Pipe daemon integration tests
+.\lightitup.exe showcase --open
+```
+
+This starts LightItUp quietly in your system tray and opens the interactive **Widget Showcase** page in your browser:
+
+- Browse all built-in widgets (`3D & WGSL`, `2D Desktop`, and `Polyglot Process`).
+- Click **Deploy Live** on any card to place that widget directly onto your desktop.
+- Click **Remove** to take a widget off your desktop, or **Reload** to refresh it.
+- Use **Theme Studio** at the top to switch accent colors (or match your Windows wallpaper color) across every live widget at once.
+
+### 3. Move, Resize & Manage Widgets on Your Desktop
+
+- **Move a widget:** Drag any widget directly on your desktop (or hold `Alt` and drag anywhere on it). Widgets gently snap to screen edges and other widgets, and stay pinned cleanly on your desktop layer even when you press `Win+D`.
+- **Orbit 3D widgets:** On interactive 3D widgets like *Orbital 3D Gyroscope*, drag the 3D stage to spin the view or click interactive 3D parts.
+- **Resize a widget:** Drag any corner of a widget window to scale it up or down — 3D scenes re-render crisply at the new resolution.
+- **Right-click menu on any widget:**
+  - **Lock Position & Size** — prevent accidental dragging or resizing.
+  - **Always on Top** — float a widget above normal windows when needed.
+  - **Reset Size (100%)** — return a resized widget back to its default dimensions.
+  - **Reload Widget** / **Edit Mode (Move All)** / **Close Widget** / **Exit LightItUp**.
+- **System Tray icon:** Right-click the LightItUp icon near your Windows clock anytime to reopen the **Widget Showcase**, toggle **Edit Mode**, **Reload All Widgets**, or **Exit LightItUp**.
+
+### 4. Start Automatically with Windows (Optional)
+
+If you want your desktop widgets to return automatically after signing into Windows:
+
+```powershell
+.\lightitup.exe daemon autostart enable
+```
+
+To turn auto-start off later, or quit the background app cleanly:
+
+```powershell
+.\lightitup.exe daemon autostart disable
+.\lightitup.exe daemon stop
+```
+
+### 5. Add More Widgets or Share Bundles
+
+- Place a widget folder on your desktop:
+  ```powershell
+  .\lightitup.exe widget upsert examples\lunar-observatory
+  ```
+- Export or import a portable single-file `.liup` widget package:
+  ```powershell
+  .\lightitup.exe widget import .\my-widget.liup
+  ```
+
+---
+
+## Included Widgets
+
+See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for screenshots, live previews, and detailed specs of all 8 bundled widgets:
+
+- **[`examples/lunar-observatory`](examples/lunar-observatory)**: Real-time lunar phase lit by physical sunlight and sculpted with procedural Voronoi craters + `fbm3` maria in a WGSL surface hook over a twinkling star sky.
+- **[`examples/orbital-3d`](examples/orbital-3d)**: PBR metallic torus gyro rings, wireframe sphere cage, and emissive octahedron core on DX12 with a live CPU / GPU VRAM HUD.
+- **[`examples/shader-aurora`](examples/shader-aurora)**: Full-bleed WGSL fragment aurora reacting to CPU load and live WASAPI loopback audio FFT bands.
+- **[`examples/atelier-desk`](examples/atelier-desk)**: Frosted glass desktop console combining clock, per-core CPU histogram, memory/network telemetry, and clickable Markdown tasks from [`notes.md`](examples/atelier-desk/notes.md).
+- **[`examples/mist-suite`](examples/mist-suite)**: Frameless desktop suite with 5-day weather forecast, calendar, Recycle Bin counter, quick Wi-Fi / Bluetooth / brightness / volume controls, and mirrored upload/download network graph.
+- **[`examples/media-pill`](examples/media-pill)**: Interactive SMTC now-playing media pill with album art, transport controls, volume slider, and 16-band audio FFT bars.
+- **[`examples/minimal-clock`](examples/minimal-clock)**: Compact starter clock with CPU/RAM strip that auto-sizes to fit its content.
+- **[`examples/python-monitor`](examples/python-monitor)**: Polyglot Python NDJSON GPU + CPU widget with no JavaScript involved.
+
+---
+
+## Highlights & Architecture
+
+- **Single Native Engine (`Direct2D` + `wgpu` DX12):** Renders 2D frosted glass (`HostBackdropBrush` acrylic/blur) and lazy hardware-accelerated 3D scenes (`wgpu` DX12 with zero-copy DX12↔D3D11 shared textures, pooled GPU buffers, 4× MSAA, PCF shadows, IBL reflections, and alpha-aware bloom) inside a single native Windows process.
+- **Event-Driven & Responsive:** Sleeps cleanly when idle, wakes on OS sensor updates, clicks/drags, or 60fps 3D/spring animations, and automatically hides/pauses desktop widgets when a fullscreen app or game runs.
+- **Universal OS Telemetry & Actions:** Built-in Windows sensors for time, CPU, memory, disk, network, battery, DXGI GPU/VRAM, system audio & WASAPI FFT, DDC/CI display brightness, now-playing media, active window, Recycle Bin, Wi-Fi, and Bluetooth — plus custom `fs`, `http` (`ETag` + DPAPI encrypted secrets), `stream` (WebSocket/SSE), `shm`, and `command` datasources.
+- **Multi-Runtime Widget Format:** Author widgets in TSX/JSX (`oxc` + QuickJS-NG sandbox with `useSource`, `useState`, `usePersistedState`, `useAction`, `useTheme`), polyglot NDJSON processes (`process`), or zero-VM TOML/JSON (`declarative`).
+
+---
+
+## Release Summary (`v0.2.0`)
+
+| Metric | Measured (`v0.2.0`) | Notes |
+|---|---|---|
+| **Release Binary (`lightitup.exe`)** | **20.96 MB** | Single LTO-stripped Windows x64 binary (`21,979,648` bytes; CLI + daemon + Showcase + MCP + Direct2D + `wgpu` DX12 + QuickJS-NG + `oxc`) |
+| **Workspace Test Suite** | **197 passed, 0 failed** | Across all 8 workspace crates (`+ 2` opt-in ignored GPU soak/frame-budget benchmarks), including `proptest` math invariants |
+| **Release Integrity** | **Signed + `SHA256SUMS.txt`** | Tagged releases attach Authenticode-signed executables, curated `examples/`, and SHA-256 checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml) |
+
+---
+
+## For Developers & AI Agents
+
+### Build & Verify from Source
+
+- **Prerequisites:** Windows 10/11 (`x86_64-pc-windows-msvc`), [Rust](https://rustup.rs/) (Edition 2024), Visual Studio Build Tools / Windows SDK.
+
+```powershell
+# Run unit tests, property tests, and live Named Pipe integration tests
 cargo test --workspace
 
-# Check Win32 desktop host (SHELLDLL_DefView), monitors/DPI, and Direct2D GPU readiness
+# Build optimized single-file release executable
+cargo build --release -p lightitup-cli
+
+# Inspect Win32 desktop host, monitors/DPI, and Direct2D/DX12 readiness
 cargo run -p lightitup-cli -- doctor --json
 
-# Render Atelier Desk headlessly over your cropped real desktop wallpaper
-cargo run -p lightitup-cli -- widget preview examples/atelier-desk `
-  --wallpaper `
-  --out target/atelier-desk.png `
-  --tree target/atelier-desk.tree.json `
-  --json
+# Render a 2D or 3D widget headlessly to PNG (and inspect layout overflow)
+cargo run -p lightitup-cli -- widget preview examples/lunar-observatory --out target/lunar.png --json
 
-# Test custom `fs`, `http`, `shm`, `stream` (WebSocket/SSE), and structured `command` sources
-cargo run -p lightitup-cli -- source test fs examples/atelier-desk/notes.md --parser markdown-tasks --json
-cargo run -p lightitup-cli -- source test shm Local\\MySharedMem --max-bytes 256 --json
-cargo run -p lightitup-cli -- source test stream ws://127.0.0.1:9001/ws --protocol ws --json
-cargo run -p lightitup-cli -- source test command --cmd powershell --cmd "-NoProfile" --cmd "-Command" --cmd "Write-Output ok" --json
-cargo run -p lightitup-cli -- sensor list --json
-cargo run -p lightitup-cli -- sensor read system.gpu --json
-cargo run -p lightitup-cli -- sensor read audio.fft --json
+# Capture a multi-frame filmstrip of a 60fps animated 3D widget
+cargo run -p lightitup-cli -- widget preview examples/orbital-3d --frames 4 --dt 0.12 --out target/orbital-strip.png --json
 ```
 
-### Run Live Desktop Widgets
+### Authoring SDK, MCP & Codemode
 
 ```powershell
-# Start the background desktop daemon (single native process + System Tray)
-cargo run -p lightitup-cli -- daemon start --json
+# Print the full Widget Authoring Guide & TypeScript definitions
+lightitup sdk
 
-# Deploy transparent frosted widgets directly onto your Windows desktop
-cargo run -p lightitup-cli -- widget upsert examples/atelier-desk --json
-cargo run -p lightitup-cli -- widget upsert examples/minimal-clock --json
-cargo run -p lightitup-cli -- widget upsert examples/media-pill --json
-cargo run -p lightitup-cli -- widget stage examples/python-monitor --json
-cargo run -p lightitup-cli -- widget promote python-monitor --json
+# Start the native MCP server (stdio or localhost HTTP)
+lightitup mcp
+lightitup mcp --http 127.0.0.1:7777 --token dev-secret
 
-# Register global hotkeys, query WCAG wallpaper palette, control groups, or toggle auto-start
-cargo run -p lightitup-cli -- desktop context --json
-cargo run -p lightitup-cli -- hotkey register "Ctrl+Alt+G" "group.toggle:desktop" --json
-cargo run -p lightitup-cli -- hotkey list --json
-cargo run -p lightitup-cli -- group list --json
-cargo run -p lightitup-cli -- group toggle workspace --json
-cargo run -p lightitup-cli -- policy get --json
-cargo run -p lightitup-cli -- policy set balanced --json
-cargo run -p lightitup-cli -- daemon autostart status --json
-cargo run -p lightitup-cli -- widget inspect atelier-desk --screenshot target/live.png --json
-cargo run -p lightitup-cli -- daemon edit-mode --enabled true --json
-cargo run -p lightitup-cli -- widget rollback atelier-desk --json
-cargo run -p lightitup-cli -- daemon stop --json
+# Run a confined QuickJS-NG Codemode script (`engine.*` sandbox)
+lightitup exec --inline "return engine.desktop.context().monitors.length;" --json
 ```
 
-### Agent Co-Design (MCP, Codemode & DPAPI Vault)
+### Workspace Crates
 
-```powershell
-# Start native MCP server over stdio (or localhost-only Streamable HTTP)
-cargo run -p lightitup-cli -- mcp
-cargo run -p lightitup-cli -- mcp --http 127.0.0.1:7777 --token dev-secret
-
-# Run a confined QuickJS-NG Codemode script (`engine.*` Proxy sandbox)
-cargo run -p lightitup-cli -- exec --inline "return engine.desktop.context().monitors.length;" --json
-
-# Push TTL-scoped events, export/import `.liup` bundles, or update shared theme tokens
-cargo run -p lightitup-cli -- data push push.build --data '{"state":"passing"}' --ttl-ms 30000 --json
-cargo run -p lightitup-cli -- widget export examples/atelier-desk --out target/atelier-desk.liup --json
-cargo run -p lightitup-cli -- widget import target/atelier-desk.liup --out-dir target/imported-atelier --json
-cargo run -p lightitup-cli -- secret set OLLAMA_TOKEN "local-token"
-cargo run -p lightitup-cli -- theme set accent "#FF5A36" --json
-```
-
----
-
-## Example Widgets
-
-- **[`examples/atelier-desk`](examples/atelier-desk)**: Transparent frosted glass desktop instrument combining `system.time`, `system.cpu`, `system.memory`, `system.network`, live `fs` (`markdown-tasks`) from [`notes.md`](examples/atelier-desk/notes.md), a Direct2D Bezier load curve, and a 20-core histogram.
-- **[`examples/minimal-clock`](examples/minimal-clock)**: Compact starter clock + CPU/RAM telemetry widget ([`widget.toml`](examples/minimal-clock/widget.toml), [`src/widget.tsx`](examples/minimal-clock/src/widget.tsx)).
-- **[`examples/media-pill`](examples/media-pill)**: Interactive frosted media & audio controller using `media.now_playing`, `audio.volume`, 16-band WASAPI `audio.fft`, play/next actions, wheel/drag volume `<slider>`, and custom SVG fallback ([`widget.toml`](examples/media-pill/widget.toml), [`src/widget.tsx`](examples/media-pill/src/widget.tsx), [`preview.png`](examples/media-pill/preview.png)).
-- **[`examples/python-monitor`](examples/python-monitor)**: Tier 2 polyglot Python NDJSON GPU + CPU widget reading `system.cpu` and `system.gpu` over stdio ([`widget.toml`](examples/python-monitor/widget.toml), [`widget.py`](examples/python-monitor/widget.py)).
-
----
-
-## Workspace Layout
-
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, COM/WinRT threading model, protocol schemas, and design rationale, and [`CHANGELOG.md`](CHANGELOG.md) for the `v0.1.0` release notes.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture details, [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for the widget gallery & 2D/3D API reference, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
 | Crate | Responsibility |
 |---|---|
-| `lightitup-protocol` | `WidgetManifest`, `WidgetNode` scene IR, style structs, JSON-RPC / NDJSON / `WallpaperPalette` schemas |
-| `lightitup-win` | Win32 desktop host (`SHELLDLL_DefView`), `IDesktopWallpaper`, Helper-Window `Win+D` stack, live `WM_MOVING` edge snapping, monitor disconnect/hotplug helpers, drag/char input, global `RegisterHotKey`/`UnregisterHotKey`, `HKCU` auto-start, System Tray |
-| `lightitup-render` | Taffy Flexbox/Grid layout + `_hover`/`_active`, `WidgetSpringAnimator` (position/scale/width/height/RGBA background), CSS `transform`, Direct2D/DirectWrite + private widget fonts (`AddFontResourceExW`) + WIC `Image` + D2D `Svg` + native `Slider`/`TextInput` + `CLSID_D2D1GaussianBlur` wallpaper previews + WCAG `extract_wallpaper_palette` + `DXGI` device-loss recovery |
-| `lightitup-sources` | Topic bus (TTL expiry), 15 built-in telemetry topics (WASAPI `audio.fft`, DXGI `system.gpu`, DDC/CI `display.brightness`, SMTC thumbnail, `os.wifi`, `os.bluetooth`), shared `source.toml` specs, `fs` (`markdown-tasks`/`toml`/`yaml`/`jsonl-tail`/`csv`/`sqlite-query`), WinHTTP `http` (`ETag`/`304`) & `stream` (WS/SSE), `shm`, `command`, `[[actions]]` (incl. `os.clipboard_set`/`os.launch`/`os.empty_recycle_bin`/`os.lock`), DPAPI vault |
-| `lightitup-runtime` | `oxc` + QuickJS-NG stateful `js` (`useState`, `usePersistedState`, `useAction`, inline closure callbacks), confined `script` transformers, persistent & one-shot polyglot NDJSON `process`, zero-VM `declarative`, zero-idle-RAM lazy `webview` session bridge |
-| `lightitup-daemon` | Single-GPU STA UI + GPU recovery, current-user DACL Named Pipe, `balanced`/`strict`/`dev` policy engine, zero-CPU idle ticks + 60fps `Notify` springs, `WM_DISPLAYCHANGE` parking, `widget.stage`/`widget.promote`, global hotkeys, localhost `--webhook`, streams, groups, `.liup` archives |
-| `lightitup-agent` | Agent SDK `.d.ts` / guides, multi-state `StateMatrixRequest` + wallpaper palette desktop context, native MCP server (`engine://*` + `widget://*/*` resources + multi-image state matrix), confined Codemode |
-| `lightitup-cli` | Unified `lightitup` binary (`doctor`, `desktop`, `hotkey`, `monitor`, `sensor`, `source`, `data`, `group`, `policy`, `daemon`, `widget`, `mcp`, `exec`, `secret`, `theme`, `sdk`) |
-
----
-
-## Roadmap & Status
-
-### Milestone 1A — Native Vertical Slice
-- [x] Cargo workspace (`edition = "2024"`, `x86_64-pc-windows-msvc`) and protocol crate
-- [x] Win32 desktop host (`SHELLDLL_DefView`) & monitor/DPI diagnostics (`doctor`, `monitor list`)
-- [x] `oxc` JSX/TS transpiler + `rquickjs` QuickJS-NG micro-runtime (`<div>`, `<span>`, `<canvas>`, `useSource`)
-- [x] Taffy Flexbox/Grid + Direct2D/DirectWrite headless PNG + `tree.json` overflow inspection
-- [x] Built-in OS telemetry (`system.time`, `system.cpu`, `system.memory`, `system.network`) + `--mock` overrides
-- [x] Unified CLI (`lightitup`) + [`examples/minimal-clock`](examples/minimal-clock)
-
-### Milestone 1B — Live Desktop Daemon & Composition
-- [x] Live Win32 desktop-pinned windows (`SHELLDLL_DefView` + Helper-Window `Win+D` + `TaskbarCreated` recovery)
-- [x] `Windows.UI.Composition` `HostBackdropBrush` frosted glass + pure-Rust `IGraphicsEffectD2D1Interop` Gaussian blur + rounded geometry clip
-- [x] Node-accurate `WM_NCHITTEST` click-through, `Alt+Drag`, anchor placement, `pause_on_fullscreen`, System Tray
-- [x] Named Pipe IPC (`\\.\pipe\lightitup`), HMR file watcher with last-known-good preservation, `http` (WinHTTP) & `fs` datasources, `widget upsert|list|move|reload|rollback|inspect|remove`
-- [x] [`examples/atelier-desk`](examples/atelier-desk) transparent frosted glass showcase widget
-
-### Milestone 2 — Agent Co-Design Plane
-- [x] `lightitup mcp` (`stdio` + hardened `127.0.0.1` Streamable HTTP) with `desktop_context`, `source_test`, `widget_preview_draft` (multimodal PNG + `tree.json`), `widget_upsert|list|move|rollback|remove|inspect`, `sensor_mock`, `theme_set`, and `execute_code`
-- [x] Confined Codemode (`execute_code` / `lightitup exec`) with lazy `Proxy` namespaces, Levenshtein typo suggestions, and hard heap/CPU watchdogs
-- [x] Windows DPAPI secret vault (`${secret:...}` via `CryptProtectData`/`CryptUnprotectData`) and shared persistent `useTheme()` workspace store
-
-### Milestone 3 — Polyglot Runtimes, Leak Hardening & Full Windows Parity
-- [x] External `process` NDJSON runtime (Python, PowerShell, Bun/Node, cmd, native executables with RAII child reap) & zero-VM `declarative` TOML/JSON runtime
-- [x] Generic Windows `shm` shared-memory datasource (`OpenFileMappingW` + `VirtualQuery` with RAII handle/view guards), TTL `data.push` topics, and `.liup` bundle export/import
-- [x] Single-GPU daemon (`DWriteTextMeasurer` + cached `ID2D1Bitmap1` + WinRT `.Close()` + zero-alloc idle ticks + QuickJS GC + watcher unwatch + automated memory-leak soak tests)
-- [x] **Milestone 3B — Interactive Actions, Rich Rendering, Sensors & Groups:** Bidirectional `[[actions]]` (`toggle_markdown_task`, `append_line`, `audio.*`, `media.*`, `http`, `command`, `emit`) + live `onClick`/`onWheel` dispatch, `command` & `script` datasources, `${secret:KEY}` HTTP auto-interpolation, WIC `Image` + Direct2D `Svg` paths, `system.disk` / `system.battery` / `audio.volume` / `media.now_playing` / `os.window` / `os.recycle_bin`, `IDesktopWallpaper` context, `group list|show|hide|toggle|reload`
-- [x] **v0.1.0 Release Polish (`1–4` Parity):** Stateful JS hooks (`useState`, `usePersistedState`, `useAction`, inline closure `cb:` callbacks), native `Slider` + `TextInput` controls with drag/`WM_CHAR` dispatch, `PersistentProcessSession` streaming NDJSON workers, `WidgetFontRegistration` (`FR_PRIVATE`) & safe `asset://` resolution, 16x16 WCAG `WallpaperPalette` + `CLSID_D2D1GaussianBlur` wallpaper previews, `os.wifi` & `os.bluetooth` sensors (15 built-in topics) + `os.{clipboard_set,launch,empty_recycle_bin,lock}` actions, `fs` parsers (`toml`, `yaml`, `jsonl-tail`, `csv`, `sqlite-query`) & HTTP `ETag`/`304`, shared `source.toml` topics, global Win32 hotkeys, localhost-only `--webhook`, `widget stage`/`promote`, multi-state MCP previews (`widget_preview_states`) & `engine://*`/`widget://*/*` resources, plus [`examples/media-pill`](examples/media-pill) and [`examples/python-monitor`](examples/python-monitor) (`60` workspace tests passing, `13.36 MB` binary, `70.23 MB` live working set on 3 simultaneous widgets, `0%` idle CPU, `34.30 ms` CLI reload)
+| `lightitup-protocol` | `WidgetManifest`, `WidgetNode`, `Scene3dSpec`, animation/picking types, JSON-RPC / NDJSON schemas |
+| `lightitup-win` | Win32 desktop host (`SHELLDLL_DefView`), `IDesktopWallpaper`, Helper-Window `Win+D`, direct drag & corner resize, right-click context menu, `WM_MOVING` snapping, hotkeys, tray, autostart |
+| `lightitup-render` | Taffy Flexbox/Grid layout, Direct2D/DirectWrite/WIC/Svg renderer, `WidgetSpringAnimator`, zero-copy DX12↔D3D11 interop, `wgpu` 3D PBR/shadows/IBL/bloom/fog/glTF/WGSL hooks/picking, property tests |
+| `lightitup-sources` | Topic bus, 15 built-in OS sensors, shared `source.toml`, `fs`/`http`/`stream`/`shm`/`command` sources, `[[actions]]`, DPAPI secret vault |
+| `lightitup-runtime` | `oxc` + warm QuickJS-NG pool (`useState`, `usePersistedState`, `useAction`, `<canvas3d>` recorder/orbit), polyglot `process` NDJSON, `declarative` runtime, lazy `webview` bridge |
+| `lightitup-daemon` | Single-GPU STA engine, Named Pipe IPC + SDDL DACL, policy engine, 60fps 3D & spring loop, HMR watcher, group/stage management, HTTP Showcase console, webhook server |
+| `lightitup-agent` | Agent SDK guides & `.d.ts`, headless draft & multi-state matrix previews, native MCP server, confined QuickJS Codemode |
+| `lightitup-cli` | Unified `lightitup` binary (`showcase`, `widget`, `daemon`, `sdk`, `mcp`, `exec`, `doctor`, `desktop`, `hotkey`, `sensor`, `source`, `data`, `group`, `policy`, `secret`, `theme`, `monitor`) |
 
 ---
 

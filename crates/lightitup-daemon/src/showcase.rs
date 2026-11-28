@@ -254,6 +254,13 @@ fn discover_examples(live_map: &BTreeMap<String, String>) -> Vec<ShowcaseExample
         if !dir.is_dir() {
             continue;
         }
+        if dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("eval-"))
+        {
+            continue;
+        }
         let manifest_path = dir.join("widget.toml");
         let Ok(raw) = fs::read_to_string(&manifest_path) else {
             continue;
@@ -512,8 +519,10 @@ fn render_bundle_preview_png(dir: &Path) -> Result<Vec<u8>, String> {
     )
     .map_err(|e| e.to_string())?;
     let renderer = D2dHeadlessRenderer::new().map_err(|e| e.to_string())?;
+    let mut tree = out.tree;
+    let _ = resolve_widget_assets(&mut tree, Some(dir));
     let layout = compute_layout(
-        &out.tree,
+        &tree,
         manifest.window.width,
         manifest.window.height,
         &renderer,
@@ -655,5 +664,90 @@ export default function ShowcaseDraft3D() {
         assert_eq!(out["height"], 120);
         assert!(out["pngBase64"].as_str().unwrap_or("").len() > 200);
         assert_eq!(out["clippedNodes"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn discover_examples_includes_curated_widgets_and_excludes_eval_archives() {
+        let examples = discover_examples(&BTreeMap::new());
+        let ids: Vec<&str> = examples.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            !ids.iter().any(|id| id.starts_with("eval-")),
+            "eval-* benchmark archives must be excluded from showcase discovery: {ids:?}"
+        );
+        for expected in [
+            "atelier-desk",
+            "lunar-observatory",
+            "media-pill",
+            "minimal-clock",
+            "mist-suite",
+            "orbital-3d",
+            "python-monitor",
+            "shader-aurora",
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "expected curated widget `{expected}` in showcase examples, got: {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn showcase_embedded_html_presets_render_cleanly() {
+        let _heavy = crate::HEAVY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rest = EMBEDDED_SHOWCASE_HTML;
+        let mut presets = Vec::new();
+        while let Some(pos) = rest.find("<script type=\"text/plain\" id=\"preset-") {
+            let tag_and_after = &rest[pos..];
+            let Some(gt) = tag_and_after.find('>') else {
+                break;
+            };
+            let open_tag = &tag_and_after[..gt];
+            let after_open = &tag_and_after[gt + 1..];
+            let Some(end) = after_open.find("</script>") else {
+                break;
+            };
+            let code = &after_open[..end];
+            let extract_attr = |name: &str| -> Option<String> {
+                let needle = format!("{name}=\"");
+                let start = open_tag.find(&needle)? + needle.len();
+                let tail = &open_tag[start..];
+                let q = tail.find('"')?;
+                Some(tail[..q].to_string())
+            };
+            let id = extract_attr("id").unwrap_or_default();
+            let w: f32 = extract_attr("data-w").and_then(|s| s.parse().ok()).unwrap_or(360.0);
+            let h: f32 = extract_attr("data-h").and_then(|s| s.parse().ok()).unwrap_or(200.0);
+            presets.push((id, w, h, code.to_string()));
+            rest = &after_open[end + "</script>".len()..];
+        }
+
+        assert!(
+            presets.len() >= 4,
+            "expected at least 4 embedded showcase presets, found {}",
+            presets.len()
+        );
+        for (id, w, h, code) in presets {
+            let out = render_draft_json(&ShowcaseDraftReq {
+                code: Some(code),
+                width: Some(w),
+                height: Some(h),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("preset `{id}` failed to render: {e}"));
+            assert!(
+                out["pngBase64"].as_str().unwrap_or("").len() > 200,
+                "preset `{id}` returned empty PNG"
+            );
+            let clipped = out["clippedNodes"].as_array().unwrap();
+            assert!(
+                clipped.is_empty(),
+                "preset `{id}` has clipped nodes: {clipped:?}"
+            );
+            let diags = out["diagnostics"].as_array().unwrap();
+            assert!(
+                diags.is_empty(),
+                "preset `{id}` emitted 3D/render diagnostics: {diags:?}"
+            );
+        }
     }
 }

@@ -2,6 +2,34 @@
 
 All notable changes to LightItUp are documented in this file.
 
+## [0.2.0] - 2026-11-28
+
+Native Windows **`wgpu` DirectX 12 3D Engine**, zero-copy DX12↔D3D11/D2D interop, 60fps animation & glTF 2.0 support, interactive desktop UX, and upgraded Showcase console.
+
+### Highlights
+
+- **Native 3D Engine (`lightitup-render`, `lightitup-protocol`, `lightitup-runtime`):**
+  - Linear HDR PBR pipeline on `wgpu` DX12 with 4× MSAA, physical lights (`directional`, `point`, `spot`, `hemisphere`, `ambient`), `toneMapping` (`neutral`, `aces`, `agx`, `reinhard`, `none`), PCF shadow maps (`castShadow` / `receiveShadow`), equirectangular & WGSL `fn sky(dir: vec3f)` IBL environments, alpha-aware HDR bloom, distance/exponential fog, and PBR texture maps (`map`, `normalMap`, `roughnessMap`, `metalnessMap`, `emissiveMap`, `aoMap`) with LRU GPU caching.
+  - Procedural 3D mesh builders (`ctx.lathe`, `ctx.loft`, `ctx.tube`, `ctx.extrude`, `ctx.geometry`), GPU instancing (`ctx.instances`), transform groups (`ctx.group`), orthographic & auto-fit cameras, low-poly segment control, shared WGSL math library (`fbm2/3`, `simplex2/3`, `voronoi2/3`, `srgb_to_linear`, `rotate2`), per-mesh `material.wgsl` `fn surface(s: SurfaceIn) -> Surface` hooks, and confined `asset://` resolution with structured diagnostics (`Widget` render warnings, mapped WGSL errors, blank/clipped detection).
+  - Full **glTF 2.0 / GLB** loading: static meshes, node TRS keyframe animations (`STEP`, `LINEAR`, `CUBICSPLINE`), linear-blend skeletal skinning, and morph target blending (`animation`, `animationTime`, `animationSpeed`, `animationLoop`, `morphWeights`).
+  - **Zero-copy DX12↔D3D11 shared texture interop** with LUID adapter matching, double-buffered per-node render slots, pooled GPU vertex/uniform/shadow/readback buffers, untextured bind-group reuse, and automatic CPU fallback.
+  - **60fps 3D animation loop & interaction:** `<canvas3d animate fps={60} orbit onMeshClick onMeshHover>` plus per-mesh `onClick`/`onHover` via CPU raycast picking, built-in spherical orbit drag/wheel camera, zero-JS uniform-only fast path for running shaders/surface hooks/glTF clips, fullscreen-app pause, and CLI `--frames N --dt S` horizontal filmstrip PNG preview.
+
+- **Desktop UX, 2D Polish & Runtime Performance (`lightitup-win`, `lightitup-daemon`, `lightitup-sources`, `lightitup-runtime`):**
+  - Direct widget window drag (plus `Alt+Drag` edit mode) and corner-handle resize scaling with native-resolution 3D re-rendering (`scale` passed into renderer without blurry bitmap stretch).
+  - Native Windows right-click context menu on widget windows (*Lock Position & Size*, *Always on Top*, *Reset Size (100%)*, *Reload Widget*, *Edit Mode*, *Close Widget*, *Exit LightItUp*).
+  - Warm QuickJS-NG widget VM pool for faster re-evaluations, targeted source refresh after brightness/Wi-Fi/Bluetooth/Recycle Bin actions, Direct2D `textShadow`, WinRT Wi-Fi & Bluetooth radio toggle actions (`os.wifi_toggle`, `os.bluetooth_toggle`), CSS shorthand padding string parsing, and inherited `<div>` text typography.
+
+- **Showcase Console, Examples & Verification (`showcase/`, `examples/`, `lightitup-agent`):**
+  - Upgraded **Widget Showcase** (`showcase/index.html` + `showcase.rs`): displays all 8 curated examples cleanly without benchmark clutter (`eval-*` excluded from discovery & release zip), responsive preview framing, wallpaper palette swatch in Theme Studio, flicker-free status polling, four verified v0.2.0 playground presets (*3D PBR Orbital Gyro*, *3D Sculpt & Surface*, *WGSL Fragment Shader*, *2D Frosted Glass + Canvas*) surfacing `diagnostics` & `stats3d`.
+  - Added [`examples/lunar-observatory`](examples/lunar-observatory) and [`examples/mist-suite`](examples/mist-suite), and upgraded [`examples/orbital-3d`](examples/orbital-3d) and [`examples/shader-aurora`](examples/shader-aurora) to v0.2.0 HDR PBR.
+  - Added `proptest` property-based verification across 3D camera/projection math, raycast picking, glTF animation sampling, procedural geometry winding/Euler/bounds, shadow/color helpers, spring convergence, and `asset://` confinement, fixing real `NaN`/`Inf` edge-case bugs in `SpringState::step`, `norm3`/`look_at`, and `keyframe_interval`.
+
+### Verified Release Metrics (`v0.2.0`)
+
+- Workspace tests: **197 passed, 0 failed** across all 8 workspace crates (`+ 2` opt-in ignored GPU soak/frame-budget benchmarks)
+- Release binary (`target/release/lightitup.exe`): **20.96 MB** (`21,979,648` bytes)
+
 ## [0.1.0] - 2026-11-27
 
 Initial public release of **LightItUp**, a native Windows desktop widget engine built in Rust (`Direct2D` / `DirectWrite` / `Windows.UI.Composition` + `taffy` + `oxc` + QuickJS-NG).

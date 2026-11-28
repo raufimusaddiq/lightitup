@@ -306,8 +306,10 @@ pub fn probe_3d_gpu() -> Wgpu3dInfo {
                 adapter_name: Some(info.name),
                 backend: format!("{:?}", info.backend),
                 features: [
-                    "msaa-4x", "hdr-linear", "pbr", "tone-mapping", "shadows", "ibl", "bloom", "fog", "gltf", "surface-hooks",
-                    "instancing", "wgsl-custom-shader", "wireframe", "premultiplied-alpha",
+                    "msaa-4x", "hdr-linear", "pbr", "tone-mapping", "shadows", "ibl", "bloom", "fog",
+                    "gltf", "gltf-anim-skin-morph", "procedural-builders", "surface-hooks",
+                    "instancing", "wgsl-custom-shader", "animate-60fps", "picking", "orbit",
+                    "zero-copy-dx12", "wireframe", "premultiplied-alpha",
                 ]
                     .map(String::from)
                     .to_vec(),

@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>LightItUp Widget Showcase</title>
-<meta name="description" content="LightItUp native Windows 2D Direct2D + 3D wgpu DX12 widget showcase and live control console." />
+<meta name="description" content="LightItUp native Windows 2D Direct2D + zero-copy 3D wgpu DX12 widget showcase and live control console." />
 <style>
 :root {
   --onyx: #141413;
@@ -63,13 +63,18 @@ h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 h2 { font-size: 20px; }
 .section { margin-top: 36px; }
 .section-head { display: flex; align-items: end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
-.section-head p { margin: 4px 0 0; color: var(--ink-2); max-width: 70ch; }
+.section-head p { margin: 4px 0 0; color: var(--ink-2); max-width: 72ch; }
 
 /* ---------- header ---------- */
 .top { display: grid; grid-template-columns: 1fr auto; gap: 20px; align-items: center; }
 .brand { display: flex; gap: 14px; align-items: center; }
 .brand svg { flex: none; }
+.title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .brand h1 { font-size: 24px; }
+.ver {
+  font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+  color: var(--ice); background: var(--ice-soft); border: 1px solid rgba(122,162,247,0.32);
+}
 .brand p { margin: 2px 0 0; color: var(--ink-2); font-size: 13px; }
 .mode {
   display: inline-flex; align-items: center; gap: 8px;
@@ -120,20 +125,23 @@ h2 { font-size: 20px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; }
 .card { display: flex; flex-direction: column; overflow: hidden; }
 .stage {
-  position: relative; display: grid; place-items: center; padding: 22px; min-height: 240px;
+  position: relative; display: grid; place-items: center; padding: 22px; height: 260px; overflow: hidden;
   background:
     radial-gradient(60% 70% at 50% 40%, rgba(255,255,255,0.05), transparent 70%),
     repeating-linear-gradient(45deg, rgba(255,255,255,0.015) 0 8px, transparent 8px 16px),
     #0f0f0e;
   border-bottom: 1px solid var(--line);
 }
-.stage img { max-width: 100%; height: auto; display: block; border-radius: 12px; image-rendering: auto; filter: drop-shadow(0 14px 22px rgba(0,0,0,0.55)); }
+.stage img {
+  max-width: 100%; max-height: 216px; width: auto; height: auto; object-fit: contain;
+  display: block; border-radius: 10px; image-rendering: auto; filter: drop-shadow(0 14px 22px rgba(0,0,0,0.55));
+}
 .stage .missing { color: var(--ink-3); font-size: 12px; text-align: center; }
-.stage .corner { position: absolute; top: 10px; left: 12px; display: flex; gap: 6px; }
-.stage .live-toggle { position: absolute; top: 10px; right: 12px; }
+.stage .corner { position: absolute; top: 10px; left: 12px; display: flex; gap: 6px; z-index: 2; }
+.stage .live-toggle { position: absolute; top: 10px; right: 12px; z-index: 2; }
 .badge {
   font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; font-weight: 700;
-  padding: 3px 8px; border-radius: 6px; border: 1px solid currentColor; background: rgba(0,0,0,0.35);
+  padding: 3px 8px; border-radius: 6px; border: 1px solid currentColor; background: rgba(0,0,0,0.48);
 }
 .badge.b3d { color: var(--ice); }
 .badge.b2d { color: var(--accent); }
@@ -148,6 +156,7 @@ h2 { font-size: 20px; }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .chip { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,0.04); border: 1px solid var(--line); color: var(--ink-2); }
 .chip.g { color: var(--ice); border-color: rgba(122,162,247,0.25); }
+.chip.more { color: var(--ink-3); }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 4px; }
 .btn {
   border: 1px solid var(--line-2); background: rgba(255,255,255,0.04); padding: 6px 11px; border-radius: 8px;
@@ -182,7 +191,8 @@ textarea#code {
 .btn.render { padding: 9px 16px; font-size: 13px; }
 
 .output { display: flex; flex-direction: column; min-width: 0; }
-.out-stage { min-height: 300px; flex: 1; border-bottom: 1px solid var(--line); border-radius: var(--radius) var(--radius) 0 0; }
+.out-stage { height: auto; min-height: 300px; overflow: visible; flex: 1; border-bottom: 1px solid var(--line); border-radius: var(--radius) var(--radius) 0 0; }
+.out-stage img { max-height: 360px; }
 .out-stage .placeholder { text-align: center; color: var(--ink-3); font-size: 13px; max-width: 34ch; }
 .out-stage .placeholder svg { display: block; margin: 0 auto 12px; opacity: 0.6; }
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -239,7 +249,9 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
   .diag .readout:nth-child(even) { border-left: 1px solid var(--line); }
   .grid { grid-template-columns: 1fr; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stage { min-height: 180px; padding: 14px; }
+  .stage { height: 210px; padding: 14px; }
+  .stage img { max-height: 174px; }
+  .out-stage { height: auto; min-height: 220px; }
   .mode { white-space: normal; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
@@ -259,8 +271,11 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
           <circle cx="22" cy="22" r="3.4" fill="#f6f5f1"/>
         </svg>
         <div>
-          <h1>LightItUp Widget Showcase</h1>
-          <p>Native Windows 2D Direct2D + lazy 3D <span class="mono">wgpu</span> DX12 + WGSL shaders. Zero browser overhead.</p>
+          <div class="title-row">
+            <h1>LightItUp Widget Showcase</h1>
+            <span class="ver mono">v0.2.0</span>
+          </div>
+          <p>Native Windows 2D Direct2D + zero-copy 3D <span class="mono">wgpu</span> DX12 PBR &amp; WGSL shaders. Zero browser overhead.</p>
         </div>
       </div>
       <div id="mode" class="mode offline" role="status"><span class="dot"></span><span id="mode-text">Detecting daemon…</span></div>
@@ -290,6 +305,7 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
         <button class="swatch" style="--c:#7ee787" data-accent="#7ee787" aria-pressed="false"><i></i>Emerald</button>
         <button class="swatch" style="--c:#c084fc" data-accent="#c084fc" aria-pressed="false"><i></i>Ultraviolet</button>
         <button class="swatch" style="--c:#f59e0b" data-accent="#f59e0b" aria-pressed="false"><i></i>Amber</button>
+        <button class="swatch" id="swatch-wp" style="--c:#ff5a36;display:none" data-accent="" aria-pressed="false"><i></i>Wallpaper</button>
       </div>
     </div>
   </header>
@@ -300,12 +316,12 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
       <div>
         <span class="eyebrow">Gallery</span>
         <h2>2D + 3D Widget Examples</h2>
-        <p>Every card is a real bundle from <code class="mono">examples/</code>, rendered headlessly by the same Direct2D + <span class="mono">wgpu</span> pipeline that draws it on your desktop.</p>
+        <p>Every card is a real bundle from <code class="mono">examples/</code>, rendered headlessly by the same Direct2D + <span class="mono">wgpu</span> DX12 pipeline that draws it on your desktop.</p>
       </div>
       <div class="tabs" role="tablist" aria-label="Filter widgets">
-        <button class="tab" role="tab" data-filter="all" aria-selected="true">All <span class="n" data-count="all">(6)</span></button>
-        <button class="tab" role="tab" data-filter="3d" aria-selected="false">3D &amp; WGSL <span class="n" data-count="3d">(2)</span></button>
-        <button class="tab" role="tab" data-filter="2d" aria-selected="false">2D Frosted &amp; Media <span class="n" data-count="2d">(3)</span></button>
+        <button class="tab" role="tab" data-filter="all" aria-selected="true">All <span class="n" data-count="all">(8)</span></button>
+        <button class="tab" role="tab" data-filter="3d" aria-selected="false">3D &amp; WGSL <span class="n" data-count="3d">(3)</span></button>
+        <button class="tab" role="tab" data-filter="2d" aria-selected="false">2D Desktop <span class="n" data-count="2d">(4)</span></button>
         <button class="tab" role="tab" data-filter="process" aria-selected="false">Polyglot Process <span class="n" data-count="process">(1)</span></button>
       </div>
     </div>
@@ -318,14 +334,15 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
       <div>
         <span class="eyebrow">Playground</span>
         <h2>Live 2D + 3D Canvas Playground</h2>
-        <p>Edit TSX and render it through the native headless pipeline: QuickJS → layout → Direct2D, with <code class="mono">&lt;canvas3d&gt;</code> and <code class="mono">&lt;shader&gt;</code> nodes rasterised on DX12.</p>
+        <p>Edit TSX and render it through the native headless pipeline: QuickJS → layout → Direct2D, with <code class="mono">&lt;canvas3d&gt;</code>, <code class="mono">&lt;scene3d&gt;</code>, and <code class="mono">&lt;shader&gt;</code> nodes rasterised on DX12.</p>
       </div>
     </div>
 
     <div class="play">
       <div class="editor pane">
         <div class="ptabs" role="tablist" aria-label="Presets">
-          <button class="ptab" role="tab" data-preset="gyro" aria-selected="true">2D + 3D Orbital Gyro<small>&lt;canvas3d&gt;</small></button>
+          <button class="ptab" role="tab" data-preset="gyro" aria-selected="true">3D PBR Orbital Gyro<small>&lt;canvas3d orbit&gt;</small></button>
+          <button class="ptab" role="tab" data-preset="sculpt" aria-selected="false">3D Sculpt &amp; Surface<small>lathe + wgsl hook</small></button>
           <button class="ptab" role="tab" data-preset="shader" aria-selected="false">WGSL Fragment Shader<small>&lt;shader&gt;</small></button>
           <button class="ptab" role="tab" data-preset="frost" aria-selected="false">2D Frosted Glass + Canvas<small>&lt;canvas&gt;</small></button>
         </div>
@@ -343,7 +360,7 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
         <div class="stage out-stage" id="out-stage">
           <div class="placeholder">
             <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true"><rect x="4" y="8" width="32" height="24" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4 26l9-8 7 6 5-4 11 9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-            Press <b>Render Native Preview</b> to rasterise the draft headlessly.
+            Press <b>Render Native Preview</b> (or <span class="mono">Ctrl+Enter</span>) to rasterise the draft headlessly.
           </div>
         </div>
         <div class="metrics">
@@ -359,7 +376,7 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
 
     <details class="caps pane" id="caps">
       <summary>
-        <span><span class="eyebrow">3D Capabilities</span><br /><b>Supported 2D + 3D primitives</b> <span id="caps-src" style="color:var(--ink-3);font-size:12px"></span></span>
+        <span><span class="eyebrow">3D Capabilities</span><br /><b>Supported 2D + 3D primitives &amp; v0.2.0 API</b> <span id="caps-src" style="color:var(--ink-3);font-size:12px"></span></span>
         <svg class="chev" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
       </summary>
       <div class="caps-body">
@@ -370,24 +387,32 @@ footer code { font-family: var(--mono); color: var(--ink-2); }
         </div>
         <div class="caps-col c3d">
           <h3><code>CanvasContext3D</code></h3>
-          <p><code class="mono">&lt;canvas3d&gt;</code> / <code class="mono">&lt;scene3d&gt;</code> on <span class="mono">wgpu</span> DX12 · <span id="caps-features" class="mono">msaa-4x · depth32float</span></p>
+          <p><code class="mono">&lt;canvas3d&gt;</code> / <code class="mono">&lt;scene3d&gt;</code> on DX12 · <span id="caps-features" class="mono">msaa-4x · hdr-linear · pbr · ibl · shadows · bloom · gltf · 60fps · zero-copy-dx12</span></p>
           <ul id="caps-3d"></ul>
-          <pre>ctx.clear · ctx.ambient · ctx.camera · ctx.light · ctx.mesh
-opts: position · rotationDeg · scale · color · emissive
-      metallic · roughness · opacity · wireframe · segments</pre>
+          <pre>ctx.clear · ctx.environment · ctx.ambient · ctx.camera
+ctx.light("directional"|"point"|"spot"|"hemisphere", opts)
+ctx.bloom({ threshold, strength, radius }) · ctx.fog
+ctx.lathe · ctx.loft · ctx.tube · ctx.extrude · ctx.model · ctx.instances
+opts: position · rotationDeg · scale · color · emissive · emissiveIntensity
+      metalness · roughness · opacity · wireframe · castShadow · receiveShadow
+canvas3d props: animate · fps · orbit · onMeshClick · onMeshHover</pre>
         </div>
         <div class="caps-col c3d">
-          <h3><code>shader</code> WGSL uniforms</h3>
-          <p><code class="mono">&lt;shader wgsl time uniforms audioBands&gt;</code> or <code class="mono">ctx.shader(wgsl, opts)</code></p>
-          <pre id="caps-wgsl">u.resolution_time  vec4(w, h, time, aspect)
-u.params0          uniforms[0..3]
-u.params1          uniforms[4..7]
-u.fft              array&lt;vec4&lt;f32&gt;, 4&gt;
-fft_band(i: u32)   audioBands[i], 0..15
-in.uv · in.ndc     fullscreen-triangle varyings
+          <h3><code>WGSL</code> shaders &amp; surface hooks</h3>
+          <p>Fullscreen <code class="mono">&lt;shader wgsl&gt;</code> &amp; per-mesh <code class="mono">material.wgsl</code> hooks</p>
+          <pre id="caps-wgsl">&lt;shader&gt; / ctx.shader(wgsl, opts):
+  u.resolution_time  vec4(w, h, time, aspect)
+  u.params0 / params1  uniforms[0..7]
+  u.fft · fft_band(i: u32) · in.uv · in.ndc
 
-Body only → wrapped in fs_main(in: VsOut)
-Or provide your own fn fs_main / fn vs_main.</pre>
+3D material.wgsl surface hook:
+  fn surface(s: SurfaceIn) -&gt; Surface {
+    var o = default_surface(s);
+    // o.albedo, o.roughness, o.metalness, o.emissive, o.normal
+    return o;
+  }
+IBL sky hook: fn sky(dir: vec3f) -&gt; vec3f
+Math lib: fbm2/3 · simplex2/3 · voronoi2/3 · srgb_to_linear · rotate2</pre>
         </div>
       </div>
     </details>
@@ -414,26 +439,30 @@ Or provide your own fn fs_main / fn vs_main.</pre>
       <canvas3d
         width={172}
         height={172}
+        orbit
         style={{ borderRadius: 14, background: "rgba(255,255,255,0.03)" }}
         draw={(ctx) => {
-          ctx.clear("rgba(0,0,0,0)");
-          ctx.ambient("#89b4fa", 0.42);
-          ctx.camera([0, 1.35, 3.65], [0, 0, 0], { fovDeg: 40 });
-          ctx.light([4.5, 5.5, 4.0], { color: "#ffffff", intensity: 1.35, kind: "directional" });
-          ctx.light([-3.5, -2.0, 2.5], { color: accent, intensity: 1.6, kind: "point" });
+          ctx.clear(null);
+          ctx.environment({
+            wgsl: "fn sky(d: vec3f) -> vec3f { return mix(vec3f(0.02, 0.025, 0.04), vec3f(0.55, 0.60, 0.72), smoothstep(-0.3, 0.9, d.y)); }",
+            intensity: 1.2,
+          });
+          ctx.ambient("#89b4fa", 0.55);
+          ctx.camera([0, 1.35, 3.65], [0, 0, 0], { fov: 40 });
+          ctx.light("directional", { position: [4.5, 5.5, 4.0], color: "#ffffff", intensity: 3.0 });
+          ctx.light("point", { position: [-3.5, -2.0, 2.5], color: accent, intensity: 18.0 });
+          ctx.bloom({ threshold: 0.9, strength: 0.35, radius: 0.6 });
 
-          // Metallic gyro rings
-          ctx.torus({ color: accent, rotationDeg: [60, spin, 14], scale: 1.08, metallic: 0.85, roughness: 0.22, segments: 40 });
-          ctx.torus({ color: "#7aa2f7", rotationDeg: [-45, -spin * 0.7, 52], scale: 0.84, metallic: 0.78, roughness: 0.26, wireframe: true, segments: 28 });
-
-          // Wireframe sphere cage + solid octahedron core
-          ctx.sphere({ color: "#7aa2f7", wireframe: true, rotationDeg: [0, spin * 0.4, 0], scale: 0.52, segments: 16 });
-          ctx.octahedron({ color: "#f6f5f1", emissive: accent, rotationDeg: [spin * 0.5, 32, 20], scale: 0.3, metallic: 0.45, roughness: 0.2 });
+          // Metallic PBR gyro rings + emissive octahedron core
+          ctx.torus({ color: accent, rotationDeg: [60, spin, 14], scale: 1.75, metalness: 0.85, roughness: 0.22, segments: 64 });
+          ctx.torus({ color: "#7aa2f7", rotationDeg: [-45, -spin * 0.7, 52], scale: 1.38, metalness: 0.78, roughness: 0.26, wireframe: true, segments: 32 });
+          ctx.sphere({ color: "#7aa2f7", wireframe: true, rotationDeg: [0, spin * 0.4, 0], scale: 0.95, segments: 18 });
+          ctx.octahedron({ color: "#f6f5f1", emissive: accent, emissiveIntensity: 0.6, rotationDeg: [spin * 0.5, 32, 20], scale: 0.56, metalness: 0.45, roughness: 0.2 });
         }}
       />
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6, flexGrow: 1 }}>
-        <span style={{ fontSize: 10, fontWeight: "semibold", letterSpacing: 1.4, color: accent }}>WGPU DX12 · GYRO</span>
+        <span style={{ fontSize: 10, fontWeight: "semibold", letterSpacing: 1.4, color: accent }}>WGPU DX12 · PBR GYRO</span>
         <span style={{ fontSize: 22, fontWeight: "semibold", color: "#f6f5f1", fontVariant: "tabular-nums" }}>
           {time.timeHms || "00:00:00"}
         </span>
@@ -445,6 +474,73 @@ Or provide your own fn fs_main / fn vs_main.</pre>
         </span>
         <span style={{ fontSize: 12, color: "#7aa2f7", fontVariant: "tabular-nums" }}>
           {`VRAM ${Math.round(gpu.vramUsedMb || 0)} / ${Math.round(gpu.vramBudgetMb || 0)} MB`}
+        </span>
+      </div>
+    </div>
+  );
+}
+</script>
+
+<script type="text/plain" id="preset-sculpt" data-w="360" data-h="200">const VEINED_STONE = `
+fn surface(s: SurfaceIn) -> Surface {
+  var o = default_surface(s);
+  let p = s.local_pos * 2.6;
+  let vein = smoothstep(0.32, 0.72, abs(fbm3(p + vec3f(s.time * 0.08, 0.0, 0.0), 4)));
+  let stone = srgb_to_linear(vec3f(0.14, 0.16, 0.21));
+  let gold = srgb_to_linear(vec3f(0.96, 0.68, 0.34));
+  o.albedo = mix(stone, gold, vein * 0.55);
+  o.roughness = mix(0.46, 0.18, vein);
+  o.metalness = mix(0.12, 0.88, vein);
+  o.emissive = gold * pow(vein, 2.0) * 0.35;
+  return o;
+}
+`;
+
+export default function SculptArtifact() {
+  const mem = useSource("system.memory") || {};
+  const accent = useTheme().accent || "#ff5a36";
+
+  return (
+    <div style={{ width: 360, height: 200, display: "flex", flexDirection: "row", alignItems: "center", gap: 14, padding: 14, borderRadius: 18, background: "rgba(20,20,19,0.82)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" }}>
+      <canvas3d
+        width={172}
+        height={172}
+        orbit
+        style={{ borderRadius: 14, background: "rgba(255,255,255,0.03)" }}
+        draw={(ctx) => {
+          ctx.clear(null);
+          ctx.environment({
+            wgsl: "fn sky(d: vec3f) -> vec3f { return mix(vec3f(0.03, 0.03, 0.05), vec3f(0.45, 0.52, 0.68), smoothstep(-0.2, 0.85, d.y)); }",
+            intensity: 1.15,
+          });
+          ctx.ambient("#9bb4e8", 0.38);
+          ctx.camera([0, 1.05, 3.3], [0, 0.1, 0], { fov: 38 });
+          ctx.light("directional", { position: [3.2, 4.5, 3.4], color: "#fff5e8", intensity: 3.4, castShadow: true });
+          ctx.light("point", { position: [-2.6, 0.8, 2.0], color: accent, intensity: 10.0 });
+          ctx.bloom({ threshold: 0.92, strength: 0.25, radius: 0.5 });
+
+          // Revolved lathe pedestal + WGSL procedural sculpted orb
+          ctx.lathe(
+            [[0.92, -0.78], [0.96, -0.62], [0.64, -0.52], [0.58, -0.34], [0.76, -0.26], [0.76, -0.18]],
+            { segments: 48, color: "#32353d", metalness: 0.72, roughness: 0.3, receiveShadow: true }
+          );
+          ctx.sphere({
+            position: [0, 0.42, 0],
+            radius: 0.56,
+            segments: 64,
+            castShadow: true,
+            receiveShadow: true,
+            material: { wgsl: VEINED_STONE },
+          });
+        }}
+      />
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, flexGrow: 1 }}>
+        <span style={{ fontSize: 10, fontWeight: "semibold", letterSpacing: 1.4, color: "#7aa2f7" }}>LATHE · SURFACE HOOK</span>
+        <span style={{ fontSize: 18, fontWeight: "semibold", color: "#f6f5f1" }}>Veined Stone</span>
+        <span style={{ fontSize: 11, color: "rgba(246,245,241,0.6)" }}>PCF Shadow + fbm3 WGSL</span>
+        <span style={{ fontSize: 14, fontWeight: "semibold", color: accent, fontVariant: "tabular-nums" }}>
+          {`RAM ${Number(mem.usedGb || 0).toFixed(1)} GB`}
         </span>
       </div>
     </div>
@@ -550,30 +646,35 @@ export default function ShaderPulse() {
 
   // ---------- static catalogue (offline fallback + human copy) ----------
   const STATIC_EXAMPLES = [
+    { id: "lunar-observatory", name: "Lunar Observatory", runtime: "js", width: 440, height: 232, groups: ["desktop", "3d"], sources: ["system.time"], has3d: true },
     { id: "orbital-3d", name: "Orbital 3D Gyroscope", runtime: "js", width: 380, height: 220, groups: ["desktop", "3d"], sources: ["system.time", "system.cpu", "system.gpu"], has3d: true },
     { id: "shader-aurora", name: "Aurora WGSL Shader", runtime: "js", width: 360, height: 148, groups: ["desktop", "3d"], sources: ["system.time", "system.cpu", "audio.fft"], has3d: true },
     { id: "atelier-desk", name: "Atelier Desk", runtime: "js", width: 780, height: 324, groups: ["desktop", "showcase"], sources: ["system.time", "system.cpu", "system.memory", "system.network", "todos"], has3d: false },
+    { id: "mist-suite", name: "Mist Desktop Suite", runtime: "js", width: 480, height: 840, groups: ["desktop", "minimal"], sources: ["system.time", "system.cpu", "system.memory", "system.gpu", "system.network", "os.recycle_bin", "os.wifi", "os.bluetooth", "display.brightness", "audio.volume", "weather.forecast"], has3d: false },
     { id: "media-pill", name: "Media & Audio Pill", runtime: "js", width: 360, height: 136, groups: ["desktop", "audio"], sources: ["media.now_playing", "audio.volume", "audio.fft"], has3d: false },
     { id: "minimal-clock", name: "Minimal Clock", runtime: "js", width: 360, height: 176, groups: ["desktop", "essentials"], sources: ["system.time", "system.cpu", "system.memory"], has3d: false },
     { id: "python-monitor", name: "Python GPU Monitor", runtime: "process", width: 280, height: 104, groups: ["desktop", "dev-hud"], sources: ["system.cpu", "system.gpu"], has3d: false },
   ];
   const BLURBS = {
-    "orbital-3d": "Metallic torus gyro rings, wireframe ring and emissive octahedron core on wgpu DX12, with a DirectWrite CPU / VRAM HUD. Drag to orbit.",
+    "lunar-observatory": "Real-time lunar phase lit by physical sunlight and sculpted with procedural Voronoi craters + fbm3 maria in a WGSL surface hook over a starfield sky.",
+    "orbital-3d": "Metallic PBR torus gyro rings, wireframe sphere and emissive octahedron core on wgpu DX12, with a DirectWrite CPU / VRAM HUD.",
     "shader-aurora": "Full-bleed WGSL fragment aurora driven by u.resolution_time, CPU load in u.params0 and fft_band() from WASAPI audio.",
     "atelier-desk": "Frosted desk console: thin clock, per-core histogram, CPU/memory sparklines and clickable Markdown tasks from notes.md.",
+    "mist-suite": "Rainmeter-inspired frameless desktop overlay: 5-day weather forecast, calendar, Recycle Bin counter, quick Wi-Fi/BT/brightness/volume toggles, and network graph.",
     "media-pill": "SMTC now-playing pill with album art, play/next/volume actions and a live WASAPI FFT bar meter.",
     "minimal-clock": "Transparent typographic clock with a compact CPU bar strip. Auto-sizes to content.",
     "python-monitor": "Tier-2 polyglot widget: Python reads source NDJSON on stdin and prints a render tree back. No JS involved.",
   };
   const CAPS_2D = ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"];
-  const CAPS_3D = ["cube", "box", "sphere", "icosphere", "torus", "cylinder", "cone", "octahedron", "plane", "ring", "shader"];
+  const CAPS_3D = ["box", "sphere", "icosphere", "torus", "cylinder", "cone", "octahedron", "plane", "ring", "lathe", "loft", "tube", "extrude", "model (glTF)", "instances", "shader"];
 
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const kindOf = (ex) => (ex.runtime === "process" ? "process" : ex.has3d ? "3d" : "2d");
+  const examplesKey = (list) => list.map((e) => `${e.id}|${e.isLive ? 1 : 0}|${e.liveStatus || ""}|${e.width}x${e.height}|${e.dir || ""}`).join(";");
 
-  const state = { live: false, examples: STATIC_EXAMPLES, filter: "all", liveCapture: new Set(), busy: new Set() };
+  const state = { live: false, accent: "#ff5a36", examples: STATIC_EXAMPLES, examplesKey: "", filter: "all", liveCapture: new Set(), busy: new Set() };
   const OFFLINE_TIP = 'Offline static preview: run "lightitup showcase --open" to control the live daemon';
 
   // ---------- API ----------
@@ -627,13 +728,30 @@ export default function ShaderPulse() {
     $("#d-gpu").textContent = gpuText;
     $("#d-gpu").title = g.error || gpuText;
     if (g.available) {
-      if (Array.isArray(g.primitives) && g.primitives.length) renderCaps3d([...g.primitives, "shader"]);
+      if (Array.isArray(g.primitives) && g.primitives.length) {
+        renderCaps3d([...g.primitives, "lathe", "loft", "tube", "extrude", "model (glTF)", "instances", "shader"]);
+      }
       if (Array.isArray(g.features) && g.features.length) $("#caps-features").textContent = g.features.join(" · ");
       $("#caps-src").textContent = "· probed live from gpu3d";
     }
+    const wpHex = ov.desktopContext && ov.desktopContext.wallpaperPalette && ov.desktopContext.wallpaperPalette.accent;
+    if (typeof wpHex === "string" && /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(wpHex)) {
+      const wpBtn = $("#swatch-wp");
+      wpBtn.style.setProperty("--c", wpHex);
+      wpBtn.dataset.accent = wpHex;
+      wpBtn.title = `Match desktop wallpaper accent (${wpHex})`;
+      wpBtn.style.display = "inline-flex";
+      wpBtn.setAttribute("aria-pressed", String(state.accent.toLowerCase() === wpHex.toLowerCase()));
+    }
     if (Array.isArray(ov.examples) && ov.examples.length) {
-      state.examples = ov.examples;
-      renderCards();
+      const nextKey = examplesKey(ov.examples);
+      if (nextKey !== state.examplesKey) {
+        state.examples = ov.examples;
+        state.examplesKey = nextKey;
+        renderCards();
+      } else {
+        refreshLiveImages();
+      }
     }
   }
 
@@ -656,8 +774,19 @@ export default function ShaderPulse() {
   }
 
   async function pollOverview() {
-    try { const ov = await api("/api/overview"); if (!state.live) setMode(true); applyOverview(ov); }
-    catch { if (state.live) { setMode(false); renderCards(); } }
+    const wasLive = state.live;
+    try {
+      const ov = await api("/api/overview");
+      if (!wasLive) setMode(true);
+      applyOverview(ov);
+      if (!wasLive && !state.examplesKey) renderCards();
+    } catch {
+      if (wasLive) {
+        setMode(false);
+        state.examplesKey = "";
+        renderCards();
+      }
+    }
   }
   async function pollSensors() {
     if (!state.live) return;
@@ -666,11 +795,13 @@ export default function ShaderPulse() {
 
   // ---------- theme ----------
   function setAccent(hex) {
+    state.accent = hex;
     document.documentElement.style.setProperty("--accent", hex);
-    $$(".swatch").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.accent === hex)));
+    $$(".swatch").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.accent || "").toLowerCase() === hex.toLowerCase())));
   }
   $$(".swatch").forEach((b) => b.addEventListener("click", async () => {
     const accent = b.dataset.accent;
+    if (!accent) return;
     setAccent(accent);
     if (!state.live) { toast(`Accent ${accent} previewed locally. ${OFFLINE_TIP}.`); return; }
     try { await api("/api/theme", { accent }); toast(`Theme accent ${accent} pushed to all live widgets`); refreshLiveImages(); }
@@ -690,22 +821,39 @@ export default function ShaderPulse() {
     return ex.previewUrl || `/api/examples/${encodeURIComponent(ex.id)}/preview.png`;
   }
 
-  const BADGE = { "3d": ['b3d', '3D wgpu'], "2d": ['b2d', '2D Direct2D'], process: ['bproc', 'Process NDJSON'] };
+  function badgeInfo(ex) {
+    const k = kindOf(ex);
+    if (k === "process") return ["bproc", "Process NDJSON"];
+    if (k === "2d") return ["b2d", "2D Direct2D"];
+    if (ex.id === "lunar-observatory") return ["b3d", "3D PBR · WGSL"];
+    if (ex.id === "shader-aurora") return ["b3d", "WGSL Shader"];
+    if (ex.id === "orbital-3d") return ["b3d", "3D wgpu PBR"];
+    return ["b3d", "3D wgpu"];
+  }
+
+  function renderSourceChips(sources) {
+    const arr = Array.isArray(sources) ? sources : [];
+    const visible = arr.slice(0, 6).map((s) => `<span class="chip">${esc(s)}</span>`);
+    if (arr.length > 6) {
+      const rest = arr.slice(6).join(", ");
+      visible.push(`<span class="chip more" title="${esc(rest)}">+${arr.length - 6} more</span>`);
+    }
+    return visible.join("");
+  }
 
   function cardHtml(ex) {
     const k = kindOf(ex);
-    const [bc, bl] = BADGE[k];
+    const [bc, bl] = badgeInfo(ex);
     const dis = state.live ? "" : `disabled title="${esc(OFFLINE_TIP)}"`;
     const busy = state.busy.has(ex.id) ? "disabled" : "";
     const liveOn = state.liveCapture.has(ex.id);
     const status = ex.isLive ? `live · ${ex.liveStatus || "running"}` : state.live ? "not deployed" : "static preview";
-    const shader = ex.id === "shader-aurora" ? " · WGSL" : "";
     return `
       <article class="card pane" data-kind="${k}" data-id="${esc(ex.id)}">
         <div class="stage">
-          <div class="corner"><span class="badge ${bc}">${bl}${shader}</span>${ex.isLive ? '<span class="badge blive">Live</span>' : ""}</div>
+          <div class="corner"><span class="badge ${bc}">${bl}</span>${ex.isLive ? '<span class="badge blive">Live</span>' : ""}</div>
           ${ex.isLive ? `<button class="btn ghost live-toggle" data-act="capture" aria-pressed="${liveOn}" title="Toggle live desktop capture vs. bundled preview.png">${liveOn ? "● Live capture" : "○ Preview"}</button>` : ""}
-          <img src="${esc(imgSrc(ex))}" alt="${esc(ex.name)} widget preview" width="${Math.round(ex.width)}" height="${Math.round(ex.height)}" loading="lazy" />
+          <img src="${esc(imgSrc(ex))}" alt="${esc(ex.name)} widget preview" loading="lazy" />
         </div>
         <div class="meta">
           <div class="meta-top">
@@ -713,7 +861,7 @@ export default function ShaderPulse() {
             <span class="dim num">${Math.round(ex.width)} × ${Math.round(ex.height)}</span>
           </div>
           <p>${esc(BLURBS[ex.id] || "")}</p>
-          <div class="chips">${(ex.groups || []).map((g) => `<span class="chip g">#${esc(g)}</span>`).join("")}${(ex.sources || []).map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>
+          <div class="chips">${(ex.groups || []).map((g) => `<span class="chip g">#${esc(g)}</span>`).join("")}${renderSourceChips(ex.sources)}</div>
           <div class="actions">
             <button class="btn primary" data-act="upsert" ${dis} ${busy}>Deploy Live</button>
             <button class="btn" data-act="stage" ${dis} ${busy}>Stage Hidden</button>
@@ -794,6 +942,7 @@ export default function ShaderPulse() {
   // ---------- playground ----------
   function loadPreset(name) {
     const el = document.getElementById(`preset-${name}`);
+    if (!el) return;
     $("#code").value = el.textContent.replace(/^\n/, "");
     $("#w").value = el.dataset.w;
     $("#h").value = el.dataset.h;
@@ -816,6 +965,14 @@ export default function ShaderPulse() {
     b.textContent = msg || "";
   }
 
+  function formatStats3d(s) {
+    if (!s || typeof s !== "object") return "";
+    const tris = Number(s.triangles || 0);
+    const draws = Number(s.drawCalls ?? s.draw_calls ?? 0);
+    const ms = Number(s.render3dMs ?? s.render3d_ms ?? 0);
+    return ` · 3D: ${tris} tris, ${draws} draws, ${ms.toFixed(1)} ms`;
+  }
+
   async function renderDraft() {
     const width = Number($("#w").value), height = Number($("#h").value);
     if (!state.live) {
@@ -827,10 +984,9 @@ export default function ShaderPulse() {
     btn.disabled = true; btn.textContent = "Rendering…";
     banner("", "");
     try {
-      const r = await api("/api/preview/draft", { code: $("#code").value, width, height });
+      const r = await api("/api/preview/draft", { code: $("#code").value, width, height, theme: { accent: state.accent } });
       const img = new Image();
       img.alt = "Native headless render of the draft widget";
-      img.width = r.width; img.height = r.height;
       img.src = `data:image/png;base64,${r.pngBase64}`;
       $("#out-stage").replaceChildren(img);
       $("#m-js").textContent = `${Number(r.jsEvalMs || 0).toFixed(1)} ms`;
@@ -839,10 +995,22 @@ export default function ShaderPulse() {
       const clipped = (r.clippedNodes || []).length, zero = (r.zeroSizedNodes || []).length;
       $("#m-clip").textContent = clipped;
       $("#m-clip").style.color = clipped ? "var(--warn)" : "var(--ok)";
-      const warns = [...(r.warnings || [])];
-      if (clipped) warns.unshift(`${clipped} clipped node(s): ${r.clippedNodes.join(", ")}`);
-      if (zero) warns.unshift(`${zero} zero-sized node(s)`);
-      banner(warns.length ? "warn" : "ok", warns.length ? warns.join("\n") : `Rendered ${r.width} × ${r.height} · ${r.widgetId} · 0 clipped nodes`);
+
+      const diags = Array.isArray(r.diagnostics) ? r.diagnostics : [];
+      const hasDiagErr = diags.some((d) => String(d.severity || "").toLowerCase() === "error");
+      const issues = [];
+      if (clipped) issues.push(`${clipped} clipped node(s): ${r.clippedNodes.join(", ")}`);
+      if (zero) issues.push(`${zero} zero-sized node(s)`);
+      for (const w of (r.warnings || [])) issues.push(String(w));
+      for (const d of diags) {
+        const prefix = d.code ? `[${d.code}] ` : "";
+        const hint = d.hint ? ` — ${d.hint}` : "";
+        issues.push(`${prefix}${d.message || ""}${hint}`);
+      }
+      const summary = `Rendered ${r.width} × ${r.height} · ${r.widgetId} · 0 clipped nodes${formatStats3d(r.stats3d)}`;
+      if (hasDiagErr) banner("err", issues.join("\n"));
+      else if (issues.length) banner("warn", issues.join("\n"));
+      else banner("ok", summary);
       $("#logs").textContent = (r.consoleLogs || []).join("\n");
     } catch (e) {
       banner("err", `Render failed: ${e.message}`);

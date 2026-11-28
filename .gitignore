@@ -9,3 +9,5 @@
 *.pvk
 *.key
 *.cer
+/docs/superpowers/
+/superpowers/

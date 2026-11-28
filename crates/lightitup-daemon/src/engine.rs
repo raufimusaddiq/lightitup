@@ -1919,14 +1919,21 @@ impl EngineCore {
                         });
                     }
                     "display.set_brightness" | "display.adjust_brightness" => {
-                        let env = self.read_builtin_topic("system.brightness");
+                        self.bus.publish(TopicEnvelope {
+                            topic: "display.brightness".to_string(),
+                            status: SourceStatus::Ok,
+                            updated_at_ms: now_ms,
+                            latency_ms: 0,
+                            data: action_result.clone(),
+                            error: None,
+                        });
+                    }
+                    "os.wifi_toggle" | "os.wifi_set" => {
+                        let env = self.read_builtin_topic("os.wifi");
                         self.bus.publish(env);
                     }
-                    "os.wifi_toggle"
-                    | "os.wifi_set"
-                    | "os.bluetooth_toggle"
-                    | "os.bluetooth_set" => {
-                        let env = self.read_builtin_topic("system.network");
+                    "os.bluetooth_toggle" | "os.bluetooth_set" => {
+                        let env = self.read_builtin_topic("os.bluetooth");
                         self.bus.publish(env);
                     }
                     "media.play_pause" | "media.next" | "media.prev" => {
@@ -1934,7 +1941,7 @@ impl EngineCore {
                         self.bus.publish(env);
                     }
                     "os.empty_recycle_bin" => {
-                        let env = self.read_builtin_topic("system.recycle_bin");
+                        let env = self.read_builtin_topic("os.recycle_bin");
                         self.bus.publish(env);
                     }
                     _ => {}

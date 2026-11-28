@@ -581,9 +581,10 @@ pub fn read_display_brightness() -> TopicEnvelope {
     }
 }
 
-/// Sets primary physical monitor brightness (`0..=100` percent) via DDC/CI `SetMonitorBrightness`.
-pub fn set_display_brightness(percent: u32) -> Result<Value, String> {
-    let pct = percent.min(100);
+fn set_or_adjust_display_brightness(
+    absolute_pct: Option<u32>,
+    delta: Option<i32>,
+) -> Result<Value, String> {
     let guard = primary_physical_monitors()?;
     let handle = guard.0[0].hPhysicalMonitor;
     let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
@@ -592,12 +593,32 @@ pub fn set_display_brightness(percent: u32) -> Result<Value, String> {
         if GetMonitorBrightness(handle, &mut min, &mut cur, &mut max) == 0 {
             return Err("monitor does not support DDC/CI brightness control".into());
         }
-        let target = min + ((max.saturating_sub(min) * pct) + 50) / 100;
+        let cur_pct = if max > min {
+            (((cur.saturating_sub(min)) as f64 / (max - min) as f64) * 100.0).round() as i32
+        } else {
+            cur.min(100) as i32
+        };
+        let next_pct = match (absolute_pct, delta) {
+            (Some(p), _) => p.min(100),
+            (None, Some(d)) => (cur_pct + d).clamp(0, 100) as u32,
+            (None, None) => cur_pct.clamp(0, 100) as u32,
+        };
+        let target = min + ((max.saturating_sub(min) * next_pct) + 50) / 100;
         if SetMonitorBrightness(handle, target) == 0 {
             return Err("SetMonitorBrightness failed".into());
         }
+        Ok(json!({
+            "percent": next_pct,
+            "current": target,
+            "min": min,
+            "max": max,
+        }))
     }
-    Ok(json!({ "percent": pct }))
+}
+
+/// Sets primary physical monitor brightness (`0..=100` percent) via DDC/CI `SetMonitorBrightness`.
+pub fn set_display_brightness(percent: u32) -> Result<Value, String> {
+    set_or_adjust_display_brightness(Some(percent), None)
 }
 
 struct WlanHandleGuard(HANDLE);
@@ -913,13 +934,7 @@ pub fn lock_workstation() -> Result<Value, String> {
 
 /// Adjusts primary display brightness by a signed delta (`-100..=100`).
 pub fn adjust_display_brightness(delta: i32) -> Result<Value, String> {
-    let cur = read_display_brightness()
-        .data
-        .get("percent")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(50) as i32;
-    let next = (cur + delta).clamp(0, 100) as u32;
-    set_display_brightness(next)
+    set_or_adjust_display_brightness(None, Some(delta))
 }
 
 /// Silently toggles or sets Windows Wi-Fi or Bluetooth radios via WinRT `Windows.Devices.Radios`.

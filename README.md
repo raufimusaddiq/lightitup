@@ -1,11 +1,11 @@
-<p align="left">
-  <img src="assets/icon.svg" alt="LightItUp app icon" width="48" height="48" align="left" />
-  <h1>&nbsp;LightItUp</h1>
-</p>
+<h1 align="center">
+  <img src="assets/icon.svg" alt="LightItUp app icon" width="96" height="96" /><br />
+  LightItUp
+</h1>
 
 **A native Windows desktop widget engine built in Rust** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets on your wallpaper — with zero Electron or Chromium overhead. 🖥️
 
-> **🎉 Release `v0.2.0`:** Adds the native **`wgpu` DirectX 12 3D engine** with zero-copy DX12↔D3D11 texture interop, GPU buffer pooling, 60fps 3D animation loop, physical PBR lighting, shadows, IBL reflections, bloom, glTF 2.0 (static, animations, skinning, morph targets), procedural 3D sculpting, 3D raycast picking & camera orbit, direct desktop drag & corner resize, right-click widget controls, the upgraded **Widget Showcase**, and `proptest` math verification (`197` tests passing, **`20.96 MB`** single binary).
+> **🎉 Release `v0.2.1`** adds the app/tray icon. **`v0.2.0`:** Adds the native **`wgpu` DirectX 12 3D engine** with zero-copy DX12↔D3D11 texture interop, GPU buffer pooling, 60fps 3D animation loop, physical PBR lighting, shadows, IBL reflections, bloom, glTF 2.0 (static, animations, skinning, morph targets), procedural 3D sculpting, 3D raycast picking & camera orbit, direct desktop drag & corner resize, right-click widget controls, the upgraded **Widget Showcase**, and `proptest` math verification (`197` tests passing, **`20.96 MB`** single binary).
 
 <p align="center">
   <img src="examples/lunar-observatory/preview.png" alt="Lunar Observatory 3D Moon widget rendered natively by LightItUp Direct2D and wgpu DX12" width="480" />

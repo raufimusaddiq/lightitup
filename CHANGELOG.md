@@ -2,6 +2,17 @@
 
 All notable changes to LightItUp are documented in this file.
 
+## [0.2.1] - 2026-11-28
+
+### Added
+
+- Custom LightItUp app icon embedded in `lightitup.exe` and used for the system tray (DPI-matched), the showcase favicon, and the README.
+- `assets/social-preview.png` (1280×640) repository social card.
+
+### Changed
+
+- README header: centered icon above the title (it previously floated misaligned next to the heading on GitHub).
+
 ## [0.2.0] - 2026-11-28
 
 Native Windows **`wgpu` DirectX 12 3D Engine**, zero-copy DX12↔D3D11/D2D interop, 60fps animation & glTF 2.0 support, interactive desktop UX, and upgraded Showcase console.

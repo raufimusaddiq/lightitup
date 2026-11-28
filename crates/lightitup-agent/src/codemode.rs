@@ -274,6 +274,7 @@ fn dispatch_host_call(
             "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
             "text": { "textShadow": true, "privateFonts": true },
             "compositing": "backdropBlur blurs the desktop wallpaper behind the window (not sibling <canvas3d> nodes); for 2D readouts over full-bleed 3D or transparent wallpapers, prefer frameless typography with textShadow in open negative space or a side-by-side split card.",
+            "widgetHierarchy": "Widget-First Hierarchy: the primary glanceable readout (clock, track, weather, or key metrics) must be bold and readable in 0.2s in calm negative space — never crushed into edges or competing with bright bloom/grid highlights.",
             "builtinActions": [
                 "audio.set_volume", "audio.adjust_volume", "audio.toggle_mute",
                 "display.set_brightness", "display.adjust_brightness",
@@ -281,6 +282,7 @@ fn dispatch_host_call(
                 "os.wifi_toggle", "os.wifi_set", "os.bluetooth_toggle", "os.bluetooth_set",
                 "os.clipboard_set", "os.launch", "os.empty_recycle_bin", "os.lock"
             ],
+            "builtinActionSchemas": builtin_action_schemas(),
             "canvas3d": canvas3d_capabilities(),
         })),
         ("sources", "list") => {
@@ -461,6 +463,77 @@ fn dispatch_host_call(
 }
 
 
+/// Exact argument schemas for all 16 built-in `[[actions]]` ops (`kind = "builtin"`).
+/// Shared across CLI (`lightitup sdk actions`), MCP (`render_capabilities`), and Codemode (`engine.render.capabilities()`).
+pub fn builtin_action_schemas() -> Value {
+    json!({
+        "audio.set_volume": {
+            "args": { "volume": "number (0..100, required; alias: value)" },
+            "description": "Set Windows master output volume percentage (0-100)."
+        },
+        "audio.adjust_volume": {
+            "args": { "delta": "number (optional, default 5; e.g. 5 or -5)" },
+            "description": "Adjust master output volume by delta percentage points."
+        },
+        "audio.toggle_mute": {
+            "args": {},
+            "description": "Toggle Windows master output mute."
+        },
+        "display.set_brightness": {
+            "args": { "percent": "integer (0..100, required; alias: value)" },
+            "description": "Set internal/DDC display brightness percentage (0-100)."
+        },
+        "display.adjust_brightness": {
+            "args": { "delta": "integer (optional, default 10; e.g. 10 or -10)" },
+            "description": "Adjust display brightness by delta percentage points."
+        },
+        "media.play_pause": {
+            "args": {},
+            "description": "Toggle play/pause on the active Windows SMTC media session."
+        },
+        "media.next": {
+            "args": {},
+            "description": "Skip to next track on the active media session."
+        },
+        "media.prev": {
+            "args": {},
+            "description": "Return to previous track on the active media session."
+        },
+        "os.wifi_toggle": {
+            "args": {},
+            "description": "Toggle Windows Wi-Fi radio state via WinRT Radios API."
+        },
+        "os.wifi_set": {
+            "args": { "enabled": "boolean (required; alias: on)" },
+            "description": "Explicitly enable or disable the Windows Wi-Fi radio."
+        },
+        "os.bluetooth_toggle": {
+            "args": {},
+            "description": "Toggle Windows Bluetooth radio state via WinRT Radios API."
+        },
+        "os.bluetooth_set": {
+            "args": { "enabled": "boolean (required; alias: on)" },
+            "description": "Explicitly enable or disable the Windows Bluetooth radio."
+        },
+        "os.clipboard_set": {
+            "args": { "text": "string (required)" },
+            "description": "Copy UTF-8 text to the Windows clipboard."
+        },
+        "os.launch": {
+            "args": { "target": "string (required; alias: url — URL, app path, ms-settings:*, shell:RecycleBinFolder)" },
+            "description": "Open a URL, executable, Settings URI, or shell folder."
+        },
+        "os.empty_recycle_bin": {
+            "args": {},
+            "description": "Empty the Windows Recycle Bin without confirmation UI."
+        },
+        "os.lock": {
+            "args": {},
+            "description": "Lock the Windows workstation."
+        }
+    })
+}
+
 /// 3D capabilities shared by Codemode `render.capabilities` and the MCP `render_capabilities` tool.
 pub(crate) fn canvas3d_capabilities() -> Value {
     json!({
@@ -468,16 +541,30 @@ pub(crate) fn canvas3d_capabilities() -> Value {
         "tags": ["canvas3d", "scene3d", "shader", "camera", "light", "mesh"],
         "primitives": SUPPORTED_3D_PRIMITIVES,
         "ctx": ["camera", "light", "ambient", "clear", "mesh", "box", "sphere", "icosphere", "torus", "cylinder", "cone",
-                "octahedron", "plane", "ring", "geometry", "model", "instances", "group", "environment", "fog", "bloom",
-                "toneMapping", "exposure", "shader", "pixelToWorld", "worldPerPixel"],
+                "octahedron", "plane", "ring", "geometry", "lathe", "loft", "tube", "extrude", "model", "instances", "group",
+                "environment", "fog", "bloom", "toneMapping", "exposure", "shader", "pixelToWorld", "worldPerPixel"],
+        "meshBuilders": {
+            "lathe": "ctx.lathe([[r, y], ...], { segments?: 32, phiStart?: 0, phiLength?: 2*PI, capBottom?: true, capTop?: true, ...Mesh3dSpec }) — smooth revolved columns, pedestals, chalices, vases",
+            "loft": "ctx.loft([[[x,y,z], ...], ...], { closed?: true, capBottom?: true, capTop?: true, ...Mesh3dSpec }) — asymmetric organic sculpting (heads, busts, chins, brows, hulls) from stacked 3D contours; auto-orients outward winding",
+            "tube": "ctx.tube([[x,y,z], ...], radiusOrArrayOrFn, { radialSegments?: 12, radiusY?: number|fn, closed?: false, caps?: true, ...Mesh3dSpec }) — parallel-transport swept hair curls, ribbons, visors, cables",
+            "extrude": "ctx.extrude([[x,y], ...], depth, Mesh3dSpec) — concave-safe ear-clipped 2D-to-3D solid extrusion for laurel leaves, crowns, Greek keys, emblems",
+            "normalsTip": "All builders leave normals empty so native Rust computes smooth vertex normals with zero QuickJS CPU slice overhead."
+        },
         "material": "three.js MeshStandardMaterial names: color, metalness, roughness, emissive, emissiveIntensity, opacity, side, map, normalMap, roughnessMap, metalnessMap, emissiveMap, aoMap, wgsl, uniforms",
-        "segments": "cylinder/cone/torus/ring 3..=256, sphere 4..=256 (low-poly faceted shapes supported), icosphere subdivisions 0..=5",
+        "segments": "cylinder/cone/torus/ring 3..=256, sphere 4..=256 (low-poly faceted shapes supported), icosphere subdivisions 0..=5; ring accepts radius or outerRadius",
         "lights": "directional | point | spot | hemisphere | ambient (physical units, three.js r155+); castShadow on <=2 directional/spot",
-        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; } (fbm2/fbm3/simplex2/3 are in [-1,1]; remap n*0.5+0.5 for [0,1])",
+        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; } (Surface has albedo, alpha, normal, roughness, metalness, emissive: vec3f, ao — NO emissiveIntensity field; fbm2/fbm3/simplex2/3 are in [-1,1])",
         "skyHook": "fn sky(dir: vec3f) -> vec3f",
         "assets": "asset://... (under assets/) or data: URIs; textures PNG/JPG, environments .hdr/PNG/JPG, models .glb/.gltf (static)",
         "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) } (fullscreen <shader> only)",
-        "guide": "lightitup://sdk/guide.md (3D section: hook contracts, math library, diagnostics)",
+        "fullscreenShaderContract": {
+            "uniforms": "@group(0) @binding(0) var<uniform> u: LightItUpUniforms { resolution_time: vec4<f32>(w, h, time, aspect), params0: vec4<f32>, params1: vec4<f32>, fft: array<vec4<f32>, 4> }",
+            "helpers": "fn fft_band(idx: u32) -> f32",
+            "vertexOutput": "struct VsOut { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) ndc: vec2<f32> }",
+            "entry": "Pass either a fragment body returning vec4<f32>(r,g,b,a) (engine wraps @fragment fn fs_main(in: VsOut)) or a full module defining @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>"
+        },
+        "drawCadence": "canvas3d draw() re-runs whenever a subscribed [[sources]] topic polls (interval_ms) or widget state changes; WGSL surface hooks also receive live `s.time` (seconds).",
+        "guide": "lightitup://sdk/guide.md (3D section: hook contracts, mesh builders, math library, diagnostics)",
     })
 }
 
@@ -533,5 +620,47 @@ mod tests {
             err.to_lowercase().contains("interrupted") || err.to_lowercase().contains("budget"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn render_capabilities_and_procedural_builders_render_cleanly() {
+        let script = r##"
+          const caps = engine.render.capabilities();
+          const draft = engine.widgets.previewDraft({
+            width: 180,
+            height: 180,
+            code: `export default function BustTest() {
+              return <canvas3d width={180} height={180} draw={(ctx) => {
+                ctx.camera([0, 0.3, 3.2], [0, 0, 0], { fov: 42 });
+                ctx.light("directional", { position: [3, 4, 4], intensity: 3 });
+                ctx.ambient("#ffffff", 0.35);
+                ctx.lathe([[0.35, -0.8], [0.25, -0.3]], { segments: 24, color: "#e8e4dc" });
+                ctx.loft([
+                  [[0.25, -0.3, 0], [0, -0.3, -0.22], [-0.25, -0.3, 0], [0, -0.3, 0.28]],
+                  [[0.32,  0.35, 0], [0,  0.35, -0.28], [-0.32,  0.35, 0], [0,  0.35, 0.36]],
+                ], { color: "#f2eee6", roughness: 0.45 });
+                ctx.tube([[0.28, 0.35, 0.1], [0.15, 0.55, 0.25], [-0.15, 0.55, 0.25]], 0.05, { color: "#00f0ff", emissive: "#00f0ff", emissiveIntensity: 1.5 });
+                ctx.extrude([[-0.2, 0.55], [0.2, 0.55], [0, 0.85]], 0.06, { color: "#ffd166", metalness: 0.9, roughness: 0.2 });
+                ctx.ring({ innerRadius: 0.85, outerRadius: 0.95, position: [0, 0.1, -0.4], emissive: "#ff2a85", emissiveIntensity: 1.5 });
+              }} />;
+            }`
+          });
+          return {
+            builders: Object.keys(caps.canvas3d.meshBuilders),
+            actionSchemaCount: Object.keys(caps.builtinActionSchemas).length,
+            hasShaderContract: Boolean(caps.canvas3d.fullscreenShaderContract),
+            hasWidgetHierarchy: Boolean(caps.widgetHierarchy),
+            diagCount: draft.diagnostics.length,
+            triangles: draft.stats3d ? draft.stats3d.triangles : 0,
+            drawCalls: draft.stats3d ? draft.stats3d.drawCalls : 0,
+          };
+        "##;
+        let out = execute_codemode(script, &CodemodeConfig::default()).expect("codemode should pass");
+        assert_eq!(out.result["actionSchemaCount"], 16);
+        assert_eq!(out.result["hasShaderContract"], true);
+        assert_eq!(out.result["hasWidgetHierarchy"], true);
+        assert_eq!(out.result["diagCount"], 0, "unexpected diagnostics: {:?}", out.result);
+        assert!(out.result["triangles"].as_u64().unwrap_or(0) > 200);
+        assert_eq!(out.result["drawCalls"], 5);
     }
 }

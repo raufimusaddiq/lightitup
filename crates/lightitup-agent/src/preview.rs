@@ -310,8 +310,13 @@ pub fn render_draft_preview(req: &DraftPreviewRequest) -> Result<(DraftPreviewRe
         hovered_key: req.hover_key.clone(),
         active_key: req.active_key.clone(),
     };
-    let layout = compute_layout_with_interaction(&tree, viewport_w, viewport_h, &renderer, &interaction)
+    let mut layout = compute_layout_with_interaction(&tree, viewport_w, viewport_h, &renderer, &interaction)
         .map_err(|e| e.to_string())?;
+    if js_eval_ms > 40.0 {
+        layout.report.warnings.push(format!(
+            "jsEvalMs ({js_eval_ms:.1} ms) is high — omit Geometry3D.normals so native Rust computes smooth normals, or use ctx.lathe/loft/tube/extrude"
+        ));
+    }
     let width = layout.width.ceil().max(1.0) as u32;
     let height = layout.height.ceil().max(1.0) as u32;
     let png_bytes = if req.composite_wallpaper

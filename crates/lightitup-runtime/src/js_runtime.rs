@@ -565,4 +565,33 @@ export default function ThreeD() {
         assert_eq!((s.width, s.height), (Some(200.0), Some(100.0)));
         assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
     }
+
+    #[test]
+    fn procedural_mesh_builders_and_ring_outer_radius_emit_clean_geometry() {
+        let s = scene_of(
+            "ctx.lathe([[0.3, -0.5], [0.5, 0], [0.25, 0.5]], { segments: 16, key: 'vase', roughness: 0.4 });
+             ctx.loft([
+               [[0.4, -0.4, 0], [0, -0.4, -0.4], [-0.4, -0.4, 0], [0, -0.4, 0.4]],
+               [[0.2,  0.4, 0], [0,  0.4, -0.3], [-0.2,  0.4, 0], [0,  0.4, 0.3]],
+             ], { key: 'bust', color: '#f0ece6' });
+             ctx.tube([[0, 0, 0], [0.2, 0.3, 0.1], [0.4, 0.4, -0.1]], (t) => 0.08 * (1 - 0.5 * t), { radialSegments: 8, radiusY: 0.04, key: 'curl' });
+             ctx.extrude([[-0.4, 0], [0.4, 0], [0.2, 0.25], [0.4, 0.5], [-0.4, 0.5], [-0.2, 0.25]], 0.12, { key: 'crown', metalness: 0.9 });
+             ctx.ring({ innerRadius: 0.3, outerRadius: 0.7, key: 'halo' });",
+        );
+        assert!(s.diagnostics.is_empty(), "expected 0 diagnostics, got {:?}", s.diagnostics);
+        assert_eq!(s.meshes.len(), 5);
+        for (i, name) in ["vase", "bust", "curl", "crown"].iter().enumerate() {
+            let m = &s.meshes[i];
+            assert_eq!(m.key.as_deref(), Some(*name));
+            assert_eq!(m.primitive, "custom");
+            let g = m.geometry.as_ref().expect("geometry present");
+            assert!(g.positions.len() >= 12, "{name} positions too short");
+            assert!(g.normals.is_empty(), "{name} should leave normals empty for native Rust smooth normals");
+            assert!(g.indices.len() >= 12 && g.indices.len() % 3 == 0, "{name} indices invalid");
+        }
+        let ring = &s.meshes[4];
+        assert_eq!(ring.key.as_deref(), Some("halo"));
+        assert_eq!(ring.inner_radius, Some(0.3));
+        assert_eq!(ring.radius, Some(0.7));
+    }
 }

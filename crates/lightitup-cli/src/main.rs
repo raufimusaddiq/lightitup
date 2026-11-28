@@ -639,9 +639,11 @@ enum SdkCmd {
     Widget,
     /// Print `codemode.d.ts` (`engine.*` sandbox API)
     Codemode,
-    /// Print guide.md + widget.d.ts + codemode.d.ts in one output
+    /// Print exact JSON argument schemas for all 16 built-in `[[actions]]` ops
+    Actions,
+    /// Print guide.md + widget.d.ts + codemode.d.ts + builtin action schemas in one output
     All,
-    /// Legacy alias: print SDK docs by --kind (widget | codemode | guide | all)
+    /// Legacy alias: print SDK docs by --kind (widget | codemode | guide | actions | all)
     Types {
         #[arg(long, value_enum, default_value_t = SdkKind::Widget)]
         kind: SdkKind,
@@ -653,6 +655,7 @@ enum SdkKind {
     Widget,
     Codemode,
     Guide,
+    Actions,
     All,
 }
 
@@ -1128,11 +1131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 for raw_mock in mocks {
-                    let (topic, val_str) = raw_mock
-                        .split_once('=')
-                        .ok_or("invalid --mock format, expected topic=json")?;
-                    let val: Value = serde_json::from_str(val_str)?;
-                    bus.set_mock(topic.trim(), val);
+                    apply_cli_mock(&mut bus, &raw_mock)?;
                 }
 
                 let eval_start = Instant::now();
@@ -1277,6 +1276,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
 
+                let mut warnings = layout.report.warnings;
+                if js_eval_ms > 40.0 {
+                    warnings.push(format!(
+                        "jsEvalMs ({js_eval_ms:.1} ms) is high — omit Geometry3D.normals so native Rust computes smooth normals, or use ctx.lathe/loft/tube/extrude"
+                    ));
+                }
+
                 let report = PreviewReport {
                     widget_id: manifest.id,
                     png_path: out.display().to_string(),
@@ -1288,7 +1294,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     js_memory_bytes,
                     clipped_nodes: layout.report.clipped_nodes,
                     zero_sized_nodes: layout.report.zero_sized_nodes,
-                    warnings: layout.report.warnings,
+                    warnings,
                     diagnostics,
                     stats3d: renderer.take_stats3d(),
                     console_logs,
@@ -1433,25 +1439,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             None => {
                 print!("{}", lightitup_agent::agent_guide_md());
                 println!(
-                    "\n---\nMore SDK docs: `lightitup sdk widget` (widget.d.ts) | `lightitup sdk codemode` (codemode.d.ts) | `lightitup sdk all`"
+                    "\n---\nMore SDK docs: `lightitup sdk widget` (widget.d.ts) | `lightitup sdk actions` (builtin action arg schemas) | `lightitup sdk codemode` (codemode.d.ts) | `lightitup sdk all`"
                 );
             }
             Some(SdkCmd::Guide) => print!("{}", lightitup_agent::agent_guide_md()),
             Some(SdkCmd::Widget) => print!("{}", lightitup_agent::widget_sdk_dts()),
             Some(SdkCmd::Codemode) => print!("{}", lightitup_agent::codemode_sdk_dts()),
+            Some(SdkCmd::Actions) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&lightitup_agent::builtin_action_schemas())?
+                );
+            }
             Some(SdkCmd::All) => {
                 println!("{}", lightitup_agent::agent_guide_md());
                 println!("\n// ===== widget.d.ts =====\n{}", lightitup_agent::widget_sdk_dts());
                 println!("\n// ===== codemode.d.ts =====\n{}", lightitup_agent::codemode_sdk_dts());
+                println!(
+                    "\n// ===== builtin actions =====\n{}",
+                    serde_json::to_string_pretty(&lightitup_agent::builtin_action_schemas())?
+                );
             }
             Some(SdkCmd::Types { kind }) => match kind {
                 SdkKind::Widget => print!("{}", lightitup_agent::widget_sdk_dts()),
                 SdkKind::Codemode => print!("{}", lightitup_agent::codemode_sdk_dts()),
                 SdkKind::Guide => print!("{}", lightitup_agent::agent_guide_md()),
+                SdkKind::Actions => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&lightitup_agent::builtin_action_schemas())?
+                    );
+                }
                 SdkKind::All => {
                     println!("{}", lightitup_agent::agent_guide_md());
                     println!("\n// ===== widget.d.ts =====\n{}", lightitup_agent::widget_sdk_dts());
                     println!("\n// ===== codemode.d.ts =====\n{}", lightitup_agent::codemode_sdk_dts());
+                    println!(
+                        "\n// ===== builtin actions =====\n{}",
+                        serde_json::to_string_pretty(&lightitup_agent::builtin_action_schemas())?
+                    );
                 }
             },
         },
@@ -1635,6 +1661,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn apply_cli_mock(bus: &mut TopicBus, raw_mock: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let trimmed = raw_mock.trim();
+    if let Some(file_path) = trimmed.strip_prefix('@') {
+        let content = fs::read_to_string(file_path)
+            .map_err(|e| format!("failed to read --mock file '{file_path}': {e}"))?;
+        let val: Value = serde_json::from_str(&content)
+            .map_err(|e| format!("invalid JSON in --mock file '{file_path}': {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("--mock @{file_path} must contain a JSON object mapping topic -> payload"))?;
+        for (topic, payload) in obj {
+            bus.set_mock(topic.trim(), payload.clone());
+        }
+        return Ok(());
+    }
+    let (topic, val_str) = trimmed
+        .split_once('=')
+        .ok_or("invalid --mock format: expected `topic={...}`, `topic=@payload.json`, or `@mocks.json`")?;
+    let val_str = val_str.trim();
+    let val: Value = if let Some(file_path) = val_str.strip_prefix('@') {
+        let content = fs::read_to_string(file_path)
+            .map_err(|e| format!("failed to read --mock payload file '{file_path}': {e}"))?;
+        serde_json::from_str(&content)
+            .map_err(|e| format!("invalid JSON in --mock payload file '{file_path}': {e}"))?
+    } else {
+        serde_json::from_str(val_str).map_err(|e| {
+            format!(
+                "invalid JSON in --mock for topic '{}': {e} (tip: on PowerShell use `--mock @mocks.json` or `--mock {}=@payload.json` to avoid shell quoting issues)",
+                topic.trim(),
+                topic.trim()
+            )
+        })?
+    };
+    bus.set_mock(topic.trim(), val);
+    Ok(())
+}
+
 fn print_value(val: &Value, json_flag: bool) -> Result<(), Box<dyn std::error::Error>> {
     if json_flag {
         println!("{}", serde_json::to_string_pretty(val)?);
@@ -1642,4 +1705,36 @@ fn print_value(val: &Value, json_flag: bool) -> Result<(), Box<dyn std::error::E
         println!("{}", serde_json::to_string_pretty(val)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_cli_mock_supports_inline_file_and_topic_file() {
+        let dir = std::env::temp_dir().join(format!("lightitup_mock_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let all_path = dir.join("mocks.json");
+        let cpu_path = dir.join("cpu.json");
+        fs::write(
+            &all_path,
+            r#"{"system.time":{"timeHm":"08:30"},"system.memory":{"usagePercent":42}}"#,
+        )
+        .unwrap();
+        fs::write(&cpu_path, r#"{"usage":77}"#).unwrap();
+
+        let mut bus = TopicBus::new();
+        apply_cli_mock(&mut bus, &format!("@{}", all_path.display())).unwrap();
+        apply_cli_mock(&mut bus, &format!("system.cpu=@{}", cpu_path.display())).unwrap();
+        apply_cli_mock(&mut bus, r#"audio.volume={"volume":65,"muted":false}"#).unwrap();
+
+        let snap = bus.snapshot_data_map();
+        assert_eq!(snap["system.time"]["timeHm"], "08:30");
+        assert_eq!(snap["system.memory"]["usagePercent"], 42);
+        assert_eq!(snap["system.cpu"]["usage"], 77);
+        assert_eq!(snap["audio.volume"]["volume"], 65);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

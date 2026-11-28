@@ -236,10 +236,12 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
                                 "type": "text",
                                 "text": format!(
                                     "Co-design a native Windows 2D + 3D LightItUp widget for: {goal}.\n\
-                                     1. Call `desktop_context` and `render_capabilities` to inspect monitors, DPI, DX12 3D GPU support, compositing rules, builtin OS actions, and active widgets.\n\
-                                     2. Read `lightitup://sdk/widget.d.ts` for exact 2D (`<canvas>`) and 3D (`CanvasContext3D`) signatures, and `lightitup://sdk/guide.md` for compositing cohesion (`textShadow` over 3D/wallpapers vs. split cards) and WGSL hook contracts.\n\
-                                     3. Use `widget_preview_draft` to render a headless PNG + layout tree; fix every `error` in `diagnostics` (they name the prop/line/file), inspect the PNG critically for visual cohesion (no slapped-on dark boxes obscuring a 3D subject), and verify 0 clipped/zero-sized nodes.\n\
-                                     4. Deploy with `widget_upsert` only after verifying the rendered PNG."
+                                     1. Call `desktop_context` and `render_capabilities` to inspect monitors, DPI, DX12 3D GPU support, compositing rules, procedural mesh builders (`ctx.lathe`, `ctx.loft`, `ctx.tube`, `ctx.extrude`), exact `builtinActionSchemas`, and active widgets.\n\
+                                     2. Read `lightitup://sdk/widget.d.ts` for exact 2D (`<canvas>`) and 3D (`CanvasContext3D`) signatures, and `lightitup://sdk/guide.md` for Widget-First Hierarchy, compositing cohesion (`textShadow` over 3D/wallpapers vs. split cards), and WGSL hook contracts.\n\
+                                     3. For sculpted or organic 3D subjects (busts, creatures, columns, emblems, curls), use `ctx.loft` / `ctx.lathe` / `ctx.tube` / `ctx.extrude` (or `ctx.model(\"asset://...\")`) instead of stacking bare spheres and boxes, and add an IBL `ctx.environment` + material WGSL hooks for realistic contrast.\n\
+                                     4. Enforce Widget-First Hierarchy: the primary glanceable readout (clock, track, weather, or key metrics) must be bold and readable in 0.2s in calm negative space, never buried under bright bloom or grid highlights.\n\
+                                     5. Use `widget_preview_draft` to render a headless PNG + layout tree; fix every `error` in `diagnostics`, then perform genuine visual self-critique across 2-4 rounds even after `diagnostics` is empty (check silhouette, proportions, material contrast, and HUD legibility), and verify 0 clipped/zero-sized nodes.\n\
+                                     6. Deploy with `widget_upsert` only after verifying the rendered PNG."
                                 )
                             }
                         }]
@@ -544,6 +546,7 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                 "canvas2d": ["rect", "roundRect", "line", "circle", "arc", "bars", "text", "sparkline", "radialGlow"],
                 "text": { "textShadow": true, "privateFonts": true },
                 "compositing": "backdropBlur blurs the desktop wallpaper behind the window (not sibling <canvas3d> nodes); for 2D readouts over full-bleed 3D or transparent wallpapers, prefer frameless typography with textShadow in open negative space or a side-by-side split card.",
+                "widgetHierarchy": "Widget-First Hierarchy: the primary glanceable readout (clock, track, weather, or key metrics) must be bold and readable in 0.2s in calm negative space — never crushed into edges or competing with bright bloom/grid highlights.",
                 "builtinActions": [
                     "audio.set_volume", "audio.adjust_volume", "audio.toggle_mute",
                     "display.set_brightness", "display.adjust_brightness",
@@ -551,6 +554,7 @@ fn call_mcp_tool(name: &str, args: Value, cfg: &McpServerConfig) -> Result<Value
                     "os.wifi_toggle", "os.wifi_set", "os.bluetooth_toggle", "os.bluetooth_set",
                     "os.clipboard_set", "os.launch", "os.empty_recycle_bin", "os.lock"
                 ],
+                "builtinActionSchemas": crate::codemode::builtin_action_schemas(),
                 "canvas3d": crate::codemode::canvas3d_capabilities(),
             });
             Ok(text_tool_result(&caps))

@@ -48,7 +48,7 @@ sources = ["system.time"]         # declare subscribed topics; add network/fs_re
 actions = ["toggle_mute"]         # optional: restrict to listed [[actions]] ids (omit to allow declared actions)
 ```
 
-3. **Authoring (`src/widget.tsx`):** Export a default function component in `.tsx`/`.jsx`/`.js`. **All hooks (`useSource`, `useState`, `usePersistedState`, `useAction`, `useTheme`, `useConfig`) are ambient globals — do NOT write `import` statements for them.**
+3. **Authoring (`src/widget.tsx`):** Export a default function component in `.tsx`/`.jsx`/`.js`. Keep widget helpers in the single entry file (no runtime module loader for relative `import`s). **All hooks (`useSource`, `useState`, `usePersistedState`, `useAction`, `useTheme`, `useConfig`) are ambient globals — do NOT write `import` statements for them.**
    - Minimal file skeleton:
      ```tsx
      export default function MyWidget() {
@@ -59,18 +59,32 @@ actions = ["toggle_mute"]         # optional: restrict to listed [[actions]] ids
    - 2D Elements: `<div>`, `<span>`, `<p>`, `<canvas>`, `<svg>`, `<img />`, `<slider />`, `<input />`.
    - 3D (`wgpu` DX12): `<canvas3d width={W} height={H} draw={(ctx) => ...} />` (see **3D** below), plus `<shader wgsl="..." time={...} uniforms={[...]} audioBands={[...]} />` for fullscreen WGSL backgrounds.
    - 2D Layout & CSS Notes: Always set explicit `display: "flex"` + `flexDirection: "column" | "row"` on containers, and give empty bar tracks explicit `width` and `height` so Taffy does not collapse them to `0px`. `background` supports solid colors and `linear-gradient(...)` — CSS `radial-gradient(...)` is **not** supported (use `<canvas>` `ctx.radialGlow` or a `<shader>` instead).
-   - Time & Animation: `Date.now()` works in QuickJS; prefer `Number(useSource("system.time").unixMs || Date.now())` so `--mock system.time=...` produces deterministic preview frames.
-4. **Closed-Loop Verification:** Always run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (add `--wallpaper` when designing transparent wallpaper overlays; use `--mock` for edge cases) and inspect the PNG + `clippedNodes` + `diagnostics` before finishing.
-5. **Compositing & 2D-over-3D Cohesion:**
+   - Time & Animation Cadence: `Date.now()` works in QuickJS; prefer `Number(useSource("system.time").unixMs || Date.now())` so `--mock system.time=...` produces deterministic preview frames. The component (and `canvas3d` `draw`) re-runs whenever a subscribed `[[sources]]` topic polls (`interval_ms`) or state changes; WGSL surface hooks also receive live `s.time` in seconds.
+4. **Closed-Loop Verification & Visual Self-Critique:**
+   - Run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (add `--wallpaper` for transparent overlays). For complex mock JSON on Windows PowerShell, pass `--mock @mocks.json` (JSON object `{ "topic": { ... } }`) or `--mock system.time=@time.json` to avoid shell quoting issues.
+   - **`diagnostics: []` is only the floor, NOT the finish line.** Always inspect the rendered PNG critically across 2–4 iterations: check silhouette, organic proportions, material contrast/reflections, lighting readability, and HUD legibility — never stop on Round 1 just because there are zero compiler errors.
+5. **Widget-First Hierarchy & 2D-over-3D Cohesion:**
+   - **Widget-First Hierarchy:** A great desktop widget is readable in **0.2 seconds**. Give the primary glanceable readout (clock, track, weather, or core telemetry) real typographic authority in calm negative space — never crush the time/metrics into tiny margins or let bright bloom/grid lines wash over the text.
    - `backdropBlur: "frosted"` blurs the **Windows desktop wallpaper behind the window** (`HostBackdropBrush`), *not* sibling `<canvas3d>` or `<shader>` layers inside the same widget.
    - When overlaying 2D readouts on a full-bleed `<canvas3d>`/`<shader>` scene or directly on a transparent wallpaper (`backdrop = "none"`), avoid slapping a hard-bordered dark box on top of the 3D subject. Prefer **frameless borderless typography with `textShadow`** (e.g. `textShadow: "0 1px 3px rgba(0,0,0,0.8)"`, rendered natively in Direct2D) placed in open negative space or over a subtle edge scrim — or use a clean side-by-side split layout (`flexDirection: "row"`) when framing inside a frosted card.
-6. **Built-in OS Actions (`[[actions]]` `kind = "builtin"`):** Prefer native ops over shelling out: `audio.set_volume`, `audio.adjust_volume`, `audio.toggle_mute`, `display.set_brightness`, `display.adjust_brightness`, `media.play_pause`, `media.next`, `media.prev`, `os.wifi_toggle`, `os.wifi_set`, `os.bluetooth_toggle`, `os.bluetooth_set`, `os.clipboard_set`, `os.launch`, `os.empty_recycle_bin`, `os.lock`.
+6. **Built-in OS Actions (`[[actions]]` `kind = "builtin"`):** Prefer native ops over shelling out. Run `lightitup sdk actions` (or inspect `BuiltinActionArgs` in `widget.d.ts` / `render_capabilities`) for exact `args` schemas:
+   - Volume: `audio.set_volume` (`{ volume: 0..100 }`), `audio.adjust_volume` (`{ delta?: 5 }`), `audio.toggle_mute` (`{}`)
+   - Display: `display.set_brightness` (`{ percent: 0..100 }`), `display.adjust_brightness` (`{ delta?: 10 }`)
+   - Media: `media.play_pause`, `media.next`, `media.prev` (`{}`)
+   - Radios & OS: `os.wifi_toggle` (`{}`), `os.wifi_set` (`{ enabled: bool }`), `os.bluetooth_toggle` (`{}`), `os.bluetooth_set` (`{ enabled: bool }`), `os.clipboard_set` (`{ text }`), `os.launch` (`{ target }`), `os.empty_recycle_bin` (`{}`), `os.lock` (`{}`)
 
 ## 3D (`<canvas3d>`, native wgpu)
 
-Real-time physically based rendering: GGX metal/rough materials, shadows, image-based lighting, bloom, fog, glTF models, and WGSL hooks. Everything is opt-in and nothing is lit by default, so the look is entirely yours. Names and units follow three.js r155+ (`MeshStandardMaterial`, physical lights). Full types are in `widget.d.ts` (`CanvasContext3D`).
+Real-time physically based rendering: GGX metal/rough materials, shadows, image-based lighting, bloom, fog, glTF models, procedural mesh builders, and WGSL hooks. Everything is opt-in and nothing is lit by default, so the look is entirely yours. Names and units follow three.js r155+ (`MeshStandardMaterial`, physical lights). Full types are in `widget.d.ts` (`CanvasContext3D`).
 
-**Space & Primitive Axes.** +Y is up, right-handed, units are world units. Every primitive fits a 1×1×1 box centered on its position: `torus`, `ring`, and `plane` lie in the XY plane facing `+Z`; `cylinder` and `cone` stand vertically along `+Y`. The camera looks from `position` toward `target` (default `[0,0,5]` → origin, `fov` 50°). `Instance3D.color` tints albedo per instance while `emissive` is uniform across an `instances()` batch (split batches for multi-color emissive instances).
+**Space & Primitive Axes.** +Y is up, right-handed, units are world units. Every primitive fits a 1×1×1 box centered on its position: `torus`, `ring` (`innerRadius`, `radius`/`outerRadius`), and `plane` lie in the XY plane facing `+Z`; `cylinder` and `cone` stand vertically along `+Y`. The camera looks from `position` toward `target` (default `[0,0,5]` → origin, `fov` 50°). `Instance3D.color` tints albedo per instance while `emissive` is uniform across an `instances()` batch (split batches for multi-color emissive instances).
+
+**Procedural Sculpting Builders (prefer over stacked spheres/boxes for organic or architectural forms!).**
+- `ctx.lathe([[r, y], ...], opts)` — revolved columns, pedestals, chalices, necks (`segments`, `phiStart`, `phiLength`, `capBottom`, `capTop`).
+- `ctx.loft([[[x,y,z], ...], ...], opts)` — asymmetric organic sculpting from stacked 3D contour rings (heads, busts, brows, jaws, curved hulls); auto-orients outward winding (`closed`, `capBottom`, `capTop`).
+- `ctx.tube([[x,y,z], ...], radiusOrArrayOrFn, opts)` — parallel-transport swept tubes with optional tapering & elliptical cross-sections (`radialSegments`, `radiusY`, `closed`, `caps`) for hair curls, visors, ribbons, cables.
+- `ctx.extrude([[x,y], ...], depth, opts)` — concave-safe ear-clipped 2D-to-3D solid extrusion with sharp creased side walls for laurel leaves, crowns, Greek keys, emblems.
+- **QuickJS CPU Slice Tip:** All four builders (and `ctx.geometry` when you **omit `normals`**) let native Rust compute smooth vertex normals in microseconds instead of burning QuickJS CPU time on per-vertex normal loops. Keep `jsEvalMs < 40 ms`.
 
 **Minimal scene:**
 
@@ -106,7 +120,21 @@ fn default_surface(s: SurfaceIn) -> Surface;   // the mesh's standard material a
 fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* change o */ return o; }
 ```
 
-`params` holds the mesh's `uniforms` (16 floats). `time` is seconds. Colors are linear: use `srgb_to_linear()` for hex-picked colors.
+`params` holds the mesh's `uniforms` (16 floats). `time` is seconds. Colors are linear: use `srgb_to_linear()` for hex-picked colors. **Important:** `Surface` has `emissive: vec3f` only (there is **no** `emissiveIntensity` field inside WGSL `Surface` — multiply `o.emissive` directly for HDR bloom > `1.0`).
+
+**Fullscreen `<shader>` / `ctx.shader(wgsl, opts)` Contract.** Separate from 3D `surface()` hooks, fullscreen shaders run over the viewport with:
+```wgsl
+struct LightItUpUniforms {
+  resolution_time: vec4<f32>, // (width, height, time_sec, aspect)
+  params0: vec4<f32>,         // uniforms[0..3]
+  params1: vec4<f32>,         // uniforms[4..7]
+  fft: array<vec4<f32>, 4>,   // 16 audio bands; read via fft_band(idx: u32) -> f32
+};
+@group(0) @binding(0) var<uniform> u: LightItUpUniforms;
+struct VsOut { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) ndc: vec2<f32> };
+// Pass EITHER a fragment body (e.g. `return vec4<f32>(in.uv, 0.5, 1.0);`)
+// OR a full `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> { ... }`
+```
 
 **Built-in WGSL math (hooks and sky).** None of these impose a look:
 - Hashes: `hash11(f32)`, `hash21(vec2f)`, `hash22(vec2f)`, `hash31(vec3f)`, `hash33(vec3f)`, all in [0,1].

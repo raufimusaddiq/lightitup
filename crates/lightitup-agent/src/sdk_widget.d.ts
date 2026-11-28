@@ -202,6 +202,26 @@ export type BuiltinActionOp =
   | "os.empty_recycle_bin"
   | "os.lock";
 
+/** Exact `args` object expected when invoking `useAction(id)(args)` for each built-in `[[actions]]` op. */
+export interface BuiltinActionArgs {
+  "audio.set_volume": { volume: number }; // 0..100
+  "audio.adjust_volume": { delta?: number }; // default 5 (e.g. 5 or -5)
+  "audio.toggle_mute": Record<string, never>;
+  "display.set_brightness": { percent: number }; // 0..100 integer
+  "display.adjust_brightness": { delta?: number }; // default 10 (e.g. 10 or -10)
+  "media.play_pause": Record<string, never>;
+  "media.next": Record<string, never>;
+  "media.prev": Record<string, never>;
+  "os.wifi_toggle": Record<string, never>;
+  "os.wifi_set": { enabled: boolean };
+  "os.bluetooth_toggle": Record<string, never>;
+  "os.bluetooth_set": { enabled: boolean };
+  "os.clipboard_set": { text: string };
+  "os.launch": { target: string }; // URL, executable, ms-settings:*, shell:RecycleBinFolder
+  "os.empty_recycle_bin": Record<string, never>;
+  "os.lock": Record<string, never>;
+}
+
 export interface CanvasContext2D {
   rect(x: number, y: number, w: number, h: number, opts?: { fill?: string; stroke?: string; strokeWidth?: number }): void;
   roundRect(x: number, y: number, w: number, h: number, radius: number, opts?: { fill?: string; stroke?: string; strokeWidth?: number }): void;
@@ -268,8 +288,10 @@ export interface Material3D {
   emissiveMap?: string;
   /** Ambient occlusion from the R channel. */
   aoMap?: string;
-  /** WGSL surface hook: `fn surface(s: SurfaceIn) -> Surface { ... }` (see guide). Compile errors come
-   *  back as diagnostics with YOUR line numbers; the mesh renders magenta until fixed. */
+  /** WGSL surface hook: `fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); ... return o; }`.
+   *  `Surface` fields: `{ albedo: vec3f, alpha: f32, normal: vec3f, roughness: f32, metalness: f32, emissive: vec3f, ao: f32 }`.
+   *  Note: there is NO `emissiveIntensity` field inside WGSL `Surface` — multiply `o.emissive` directly for HDR bloom (> 1.0).
+   *  Compile errors return as diagnostics with YOUR line numbers; the mesh renders magenta until fixed. */
   wgsl?: string;
   /** Up to 16 floats readable in the hook as s.params[0].x … s.params[3].w. */
   uniforms?: number[];
@@ -283,7 +305,10 @@ export interface Mesh3dSpec extends Transform3D, Material3D {
   material?: Material3D;
   /** Curve segments (cylinder/cone/torus/ring 3..=256, sphere 4..=256; defaults: sphere/cylinder/cone 48, torus/ring 64; icosphere subdivisions 0..=5, default 3). */
   segments?: number;
+  /** Outer radius (sphere/cylinder/cone/torus/ring). */
   radius?: number;
+  /** Alias for `radius` (handy on `ring`). */
+  outerRadius?: number;
   height?: number;
   width?: number;
   depth?: number;
@@ -411,8 +436,37 @@ export interface CanvasContext3D {
   octahedron(opts?: Omit<Mesh3dSpec, "primitive">): void;
   plane(opts?: Omit<Mesh3dSpec, "primitive">): void;
   ring(opts?: Omit<Mesh3dSpec, "primitive">): void;
-  /** Custom triangle mesh. */
+  /** Custom triangle mesh. Omit `normals` so native Rust computes smooth vertex normals without JS CPU cost. */
   geometry(geo: Geometry3D, opts?: Omit<Mesh3dSpec, "primitive">): void;
+  /** Revolved surface from `[radius, y]` profile pairs (pedestals, columns, chalices, necks). Leaves normals to native Rust. */
+  lathe(
+    profile: Array<[number, number]>,
+    opts?: Omit<Mesh3dSpec, "primitive"> & {
+      segments?: number;
+      phiStart?: number;
+      phiLength?: number;
+      capBottom?: boolean;
+      capTop?: boolean;
+    },
+  ): void;
+  /** Sculpted surface lofted through stacked 3D contour rings (organic busts, faces, hulls). Auto-orients outward winding and computes smooth normals natively in Rust. */
+  loft(
+    rings: Array<Array<Vec3>>,
+    opts?: Omit<Mesh3dSpec, "primitive"> & { closed?: boolean; capBottom?: boolean; capTop?: boolean },
+  ): void;
+  /** Parallel-transport swept tube along a 3D path (hair curls, visors, ribbons, cables). `radius` and optional `radiusY` accept a number, per-point array, or `(t, i) => number`. */
+  tube(
+    path: Array<Vec3>,
+    radius?: number | number[] | ((t: number, index: number) => number),
+    opts?: Omit<Mesh3dSpec, "primitive"> & {
+      radialSegments?: number;
+      radiusY?: number | number[] | ((t: number, index: number) => number);
+      closed?: boolean;
+      caps?: boolean;
+    },
+  ): void;
+  /** Concave-safe 2D polygon extrusion centered along Z (`-depth/2 .. +depth/2`) with crisp creased side walls (laurel leaves, crowns, Greek keys, emblems). */
+  extrude(polygon2d: Array<[number, number]>, depth?: number, opts?: Omit<Mesh3dSpec, "primitive">): void;
   /** Static glTF 2.0 model ("asset://ship.glb"). Its own materials are used; transform/castShadow/opacity/wgsl apply. */
   model(uri: string, opts?: Omit<Mesh3dSpec, "primitive" | keyof Material3D> & Pick<Material3D, "opacity" | "wgsl" | "uniforms">): void;
   /** Many copies of one mesh in one draw (stars, particles, grids). Up to 16384. */
@@ -424,7 +478,7 @@ export interface CanvasContext3D {
   bloom(opts?: NonNullable<Scene3dSpec["bloom"]>): void;
   toneMapping(mode: NonNullable<Scene3dSpec["toneMapping"]>): void;
   exposure(value: number): void;
-  /** Fullscreen WGSL background layer (same contract as <shader>). */
+  /** Fullscreen WGSL background layer (same contract as `<shader>`: uniform `u: LightItUpUniforms { resolution_time: vec4<f32>(w,h,time,aspect), params0, params1, fft: array<vec4<f32>,4> }`, helper `fft_band(idx)`, input `in: VsOut { uv, ndc }`; pass a fragment body returning `vec4<f32>` or a full `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>`). */
   shader(wgsl: string, opts?: { time?: number; uniforms?: number[]; audioBands?: number[] }): void;
   /** Widget pixel (x right, y down, needs width/height props) → world point on the plane through
    *  camera.target facing the camera, moved `depth` units toward the camera. */

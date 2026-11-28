@@ -1,4 +1,4 @@
-// LightItUp Confined Codemode SDK (v0.1.0)
+// LightItUp Confined Codemode SDK (v0.2.0)
 
 export interface WallpaperPalette {
   dominantHex: string;
@@ -84,7 +84,33 @@ export interface EngineApi {
   render: {
     capabilities(): {
       canvas2d: string[];
-      canvas3d: Gpu3dCapabilities & { tags: string[]; wgslUniforms: string };
+      text: { textShadow: boolean; privateFonts: boolean };
+      compositing: string;
+      widgetHierarchy: string;
+      builtinActions: string[];
+      builtinActionSchemas: Record<string, { args: Record<string, string>; description: string }>;
+      canvas3d: {
+        gpu: Gpu3dCapabilities;
+        tags: string[];
+        primitives: string[];
+        ctx: string[];
+        meshBuilders: Record<string, string>;
+        material: string;
+        segments: string;
+        lights: string;
+        surfaceHook: string;
+        skyHook: string;
+        assets: string;
+        wgslUniforms: string;
+        fullscreenShaderContract: {
+          uniforms: string;
+          helpers: string;
+          vertexOutput: string;
+          entry: string;
+        };
+        drawCadence: string;
+        guide: string;
+      };
     };
   };
   daemon: {

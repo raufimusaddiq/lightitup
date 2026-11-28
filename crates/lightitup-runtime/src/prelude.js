@@ -156,7 +156,7 @@ const __MATERIAL_KEYS = [
   "normalScale", "wgsl", "uniforms",
 ];
 const __MESH_KEYS = [
-  "key", "primitive", ...__TRANSFORM_KEYS, ...__MATERIAL_KEYS, "material", "segments", "radius", "height",
+  "key", "primitive", ...__TRANSFORM_KEYS, ...__MATERIAL_KEYS, "material", "segments", "radius", "outerRadius", "height",
   "width", "depth", "tube", "innerRadius", "castShadow", "receiveShadow",
 ];
 const __LIGHT_KEYS = [
@@ -326,9 +326,10 @@ function __createCanvas3dRecorder(p) {
       for (const k of ["color", "emissive", "map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "wgsl"]) {
         set(m, k, str(`${primitive}.${k}`, o[k]));
       }
-      for (const k of ["emissiveIntensity", "roughness", "opacity", "normalScale", "radius", "height", "width", "depth", "tube", "innerRadius"]) {
+      for (const k of ["emissiveIntensity", "roughness", "opacity", "normalScale", "height", "width", "depth", "tube", "innerRadius"]) {
         set(m, k, num(`${primitive}.${k}`, o[k]));
       }
+      set(m, "radius", num(`${primitive}.radius`, o.radius ?? o.outerRadius));
       set(m, "metalness", num(`${primitive}.metalness`, o.metalness ?? o.metallic));
       const segs = num(`${primitive}.segments`, o.segments);
       if (segs !== undefined) m.segments = Math.max(0, Math.round(segs));
@@ -352,6 +353,373 @@ function __createCanvas3dRecorder(p) {
       const m = ctx.mesh("custom", opts);
       m.geometry = { positions: arr("positions"), normals: arr("normals"), uvs: arr("uvs"), indices: arr("indices") };
       return m;
+    },
+    lathe(profile, opts = {}) {
+      opts = opts || {};
+      const pts = Array.isArray(profile)
+        ? profile
+            .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+            .map((p) => [Math.max(0, Number(p[0])), Number(p[1])])
+        : [];
+      if (pts.length < 2) {
+        diag("invalid_value", "lathe profile requires at least 2 [radius, y] pairs", "pass e.g. [[0.4, -0.5], [0.5, 0], [0.2, 0.5]]");
+        return ctx.geometry({ positions: [], indices: [] }, {});
+      }
+      const segs = Math.max(3, Math.min(128, Math.round(num("lathe.segments", opts.segments) ?? 32)));
+      const phiStart = num("lathe.phiStart", opts.phiStart) ?? 0;
+      const phiLength = num("lathe.phiLength", opts.phiLength) ?? Math.PI * 2;
+      const fullTurn = Math.abs(phiLength) >= Math.PI * 2 - 1e-4;
+      const flip = pts[pts.length - 1][1] < pts[0][1];
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+      const rows = pts.length;
+      const stride = segs + 1;
+      for (let i = 0; i < rows; i++) {
+        const r = pts[i][0];
+        const y = pts[i][1];
+        const v = 1 - i / (rows - 1);
+        for (let j = 0; j <= segs; j++) {
+          const u = j / segs;
+          const th = phiStart + u * phiLength;
+          positions.push(r * Math.cos(th), y, -r * Math.sin(th));
+          uvs.push(u, v);
+        }
+      }
+      for (let i = 0; i < rows - 1; i++) {
+        for (let j = 0; j < segs; j++) {
+          const a = i * stride + j;
+          const b = (i + 1) * stride + j;
+          if (!flip) {
+            indices.push(a, a + 1, b, a + 1, b + 1, b);
+          } else {
+            indices.push(a, b, a + 1, a + 1, b, b + 1);
+          }
+        }
+      }
+      const capBottom = opts.capBottom !== undefined ? Boolean(opts.capBottom) : fullTurn;
+      const capTop = opts.capTop !== undefined ? Boolean(opts.capTop) : fullTurn;
+      if (capBottom && pts[0][0] > 1e-4) {
+        const y0 = pts[0][1];
+        const cIdx = positions.length / 3;
+        positions.push(0, y0, 0);
+        uvs.push(0.5, 0.5);
+        for (let j = 0; j < segs; j++) {
+          if (!flip) indices.push(cIdx, j + 1, j);
+          else indices.push(cIdx, j, j + 1);
+        }
+      }
+      if (capTop && pts[rows - 1][0] > 1e-4) {
+        const y1 = pts[rows - 1][1];
+        const cIdx = positions.length / 3;
+        positions.push(0, y1, 0);
+        uvs.push(0.5, 0.5);
+        const base = (rows - 1) * stride;
+        for (let j = 0; j < segs; j++) {
+          if (!flip) indices.push(cIdx, base + j, base + j + 1);
+          else indices.push(cIdx, base + j + 1, base + j);
+        }
+      }
+      const meshOpts = {};
+      for (const k of Object.keys(opts)) {
+        if (k !== "segments" && k !== "phiStart" && k !== "phiLength" && k !== "capBottom" && k !== "capTop") {
+          meshOpts[k] = opts[k];
+        }
+      }
+      return ctx.geometry({ positions, uvs, indices }, meshOpts);
+    },
+    loft(rings, opts = {}) {
+      opts = opts || {};
+      const rawRings = Array.isArray(rings)
+        ? rings
+            .filter((r) => Array.isArray(r) && r.length >= 3)
+            .map((r) =>
+              r
+                .filter((p) => Array.isArray(p) && p.length >= 3 && p.slice(0, 3).every((x) => Number.isFinite(x)))
+                .map((p) => [Number(p[0]), Number(p[1]), Number(p[2])])
+            )
+            .filter((r) => r.length >= 3)
+        : [];
+      if (rawRings.length < 2) {
+        diag("invalid_value", "loft requires at least 2 rings of >= 3 [x, y, z] points", "pass an array of closed 3D contour rings");
+        return ctx.geometry({ positions: [], indices: [] }, {});
+      }
+      const closed = opts.closed !== undefined ? Boolean(opts.closed) : true;
+      const capBottom = opts.capBottom !== undefined ? Boolean(opts.capBottom) : closed;
+      const capTop = opts.capTop !== undefined ? Boolean(opts.capTop) : closed;
+      const targetLen = rawRings.reduce((acc, r) => Math.max(acc, r.length), 0);
+      const normRings = rawRings.map((r) => {
+        if (r.length === targetLen) return r;
+        const out = [];
+        for (let j = 0; j < targetLen; j++) {
+          const t = (j / targetLen) * r.length;
+          const i0 = Math.floor(t) % r.length;
+          const i1 = (i0 + 1) % r.length;
+          const f = t - Math.floor(t);
+          out.push([
+            r[i0][0] + (r[i1][0] - r[i0][0]) * f,
+            r[i0][1] + (r[i1][1] - r[i0][1]) * f,
+            r[i0][2] + (r[i1][2] - r[i0][2]) * f,
+          ]);
+        }
+        return out;
+      });
+      const centroid = (ring) => {
+        let sx = 0, sy = 0, sz = 0;
+        for (const p of ring) { sx += p[0]; sy += p[1]; sz += p[2]; }
+        return [sx / ring.length, sy / ring.length, sz / ring.length];
+      };
+      const c0 = centroid(normRings[0]);
+      const c1 = centroid(normRings[normRings.length - 1]);
+      let ax = c1[0] - c0[0], ay = c1[1] - c0[1], az = c1[2] - c0[2];
+      const al = Math.hypot(ax, ay, az);
+      if (al > 1e-6) { ax /= al; ay /= al; az /= al; } else { ax = 0; ay = 1; az = 0; }
+      const midRing = normRings[Math.floor(normRings.length / 2)];
+      const cm = centroid(midRing);
+      let signed = 0;
+      for (let j = 0; j < targetLen; j++) {
+        const a = midRing[j], b = midRing[(j + 1) % targetLen];
+        const ux = a[0] - cm[0], uy = a[1] - cm[1], uz = a[2] - cm[2];
+        const vx = b[0] - cm[0], vy = b[1] - cm[1], vz = b[2] - cm[2];
+        signed += (uy * vz - uz * vy) * ax + (uz * vx - ux * vz) * ay + (ux * vy - uy * vx) * az;
+      }
+      const flip = signed < 0;
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+      const rows = normRings.length;
+      const cols = closed ? targetLen + 1 : targetLen;
+      const segs = closed ? targetLen : targetLen - 1;
+      for (let i = 0; i < rows; i++) {
+        const ring = normRings[i];
+        const v = 1 - i / (rows - 1);
+        for (let j = 0; j < cols; j++) {
+          const p = ring[j % targetLen];
+          positions.push(p[0], p[1], p[2]);
+          uvs.push(j / Math.max(1, segs), v);
+        }
+      }
+      for (let i = 0; i < rows - 1; i++) {
+        for (let j = 0; j < segs; j++) {
+          const a = i * cols + j;
+          const b = (i + 1) * cols + j;
+          if (!flip) indices.push(a, a + 1, b, a + 1, b + 1, b);
+          else indices.push(a, b, a + 1, a + 1, b, b + 1);
+        }
+      }
+      if (closed && capBottom) {
+        const cIdx = positions.length / 3;
+        positions.push(c0[0], c0[1], c0[2]);
+        uvs.push(0.5, 0.5);
+        for (let j = 0; j < targetLen; j++) {
+          if (!flip) indices.push(cIdx, j + 1, j);
+          else indices.push(cIdx, j, j + 1);
+        }
+      }
+      if (closed && capTop) {
+        const cIdx = positions.length / 3;
+        positions.push(c1[0], c1[1], c1[2]);
+        uvs.push(0.5, 0.5);
+        const base = (rows - 1) * cols;
+        for (let j = 0; j < targetLen; j++) {
+          if (!flip) indices.push(cIdx, base + j, base + j + 1);
+          else indices.push(cIdx, base + j + 1, base + j);
+        }
+      }
+      const meshOpts = {};
+      for (const k of Object.keys(opts)) {
+        if (k !== "closed" && k !== "capBottom" && k !== "capTop") meshOpts[k] = opts[k];
+      }
+      return ctx.geometry({ positions, uvs, indices }, meshOpts);
+    },
+    tube(path, radius = 0.08, opts = {}) {
+      opts = opts || {};
+      const pts = Array.isArray(path)
+        ? path
+            .filter((p) => Array.isArray(p) && p.length >= 3 && p.slice(0, 3).every((x) => Number.isFinite(x)))
+            .map((p) => [Number(p[0]), Number(p[1]), Number(p[2])])
+        : [];
+      if (pts.length < 2) {
+        diag("invalid_value", "tube path requires at least 2 [x, y, z] points", "pass an array of 3D points along the curve");
+        return ctx.geometry({ positions: [], indices: [] }, {});
+      }
+      const radial = Math.max(3, Math.min(64, Math.round(num("tube.radialSegments", opts.radialSegments) ?? 12)));
+      const closed = Boolean(opts.closed);
+      const caps = opts.caps !== undefined ? Boolean(opts.caps) : !closed;
+      const evalRadius = (spec, fallback, t, i) => {
+        if (typeof spec === "function") {
+          const v = Number(spec(t, i));
+          return Number.isFinite(v) ? Math.max(1e-4, v) : fallback;
+        }
+        if (Array.isArray(spec) && spec.length > 0) {
+          const v = Number(spec[Math.min(i, spec.length - 1)]);
+          return Number.isFinite(v) ? Math.max(1e-4, v) : fallback;
+        }
+        const v = Number(spec);
+        return Number.isFinite(v) ? Math.max(1e-4, v) : fallback;
+      };
+      const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+      const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const norm3 = (v, fb = [0, 1, 0]) => {
+        const l = Math.hypot(v[0], v[1], v[2]);
+        return l > 1e-6 ? [v[0] / l, v[1] / l, v[2] / l] : fb;
+      };
+      const nPts = pts.length;
+      const tangents = [];
+      for (let i = 0; i < nPts; i++) {
+        const prev = i === 0 ? (closed ? pts[nPts - 1] : pts[0]) : pts[i - 1];
+        const next = i === nPts - 1 ? (closed ? pts[0] : pts[nPts - 1]) : pts[i + 1];
+        tangents.push(norm3(sub3(next, prev), [0, 1, 0]));
+      }
+      const refUp = Math.abs(dot3(tangents[0], [0, 1, 0])) > 0.92 ? [1, 0, 0] : [0, 1, 0];
+      let N = norm3(cross3(refUp, tangents[0]), [1, 0, 0]);
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+      const stride = radial + 1;
+      const rows = closed ? nPts + 1 : nPts;
+      for (let ri = 0; ri < rows; ri++) {
+        const i = ri % nPts;
+        const T = tangents[i];
+        if (ri > 0) {
+          const d = dot3(N, T);
+          N = norm3([N[0] - T[0] * d, N[1] - T[1] * d, N[2] - T[2] * d], N);
+        }
+        const B = norm3(cross3(T, N), [0, 0, -1]);
+        const t = rows > 1 ? ri / (rows - 1) : 0;
+        const rx = evalRadius(radius, 0.08, t, i);
+        const ry = opts.radiusY !== undefined ? evalRadius(opts.radiusY, rx, t, i) : rx;
+        const p = pts[i];
+        for (let j = 0; j <= radial; j++) {
+          const u = j / radial;
+          const a = u * Math.PI * 2;
+          const ca = Math.cos(a) * rx;
+          const sa = Math.sin(a) * ry;
+          positions.push(p[0] + N[0] * ca + B[0] * sa, p[1] + N[1] * ca + B[1] * sa, p[2] + N[2] * ca + B[2] * sa);
+          uvs.push(u, t);
+        }
+      }
+      for (let i = 0; i < rows - 1; i++) {
+        for (let j = 0; j < radial; j++) {
+          const a = i * stride + j;
+          const b = (i + 1) * stride + j;
+          indices.push(a, a + 1, b, a + 1, b + 1, b);
+        }
+      }
+      if (!closed && caps) {
+        const c0 = positions.length / 3;
+        positions.push(pts[0][0], pts[0][1], pts[0][2]);
+        uvs.push(0.5, 0.5);
+        for (let j = 0; j < radial; j++) indices.push(c0, j + 1, j);
+        const c1 = positions.length / 3;
+        const pLast = pts[nPts - 1];
+        positions.push(pLast[0], pLast[1], pLast[2]);
+        uvs.push(0.5, 0.5);
+        const base = (rows - 1) * stride;
+        for (let j = 0; j < radial; j++) indices.push(c1, base + j, base + j + 1);
+      }
+      const meshOpts = {};
+      for (const k of Object.keys(opts)) {
+        if (k !== "radialSegments" && k !== "radiusY" && k !== "closed" && k !== "caps") meshOpts[k] = opts[k];
+      }
+      return ctx.geometry({ positions, uvs, indices }, meshOpts);
+    },
+    extrude(polygon2d, depth = 0.2, opts = {}) {
+      opts = opts || {};
+      let pts = Array.isArray(polygon2d)
+        ? polygon2d
+            .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+            .map((p) => [Number(p[0]), Number(p[1])])
+        : [];
+      if (pts.length > 2) {
+        const a = pts[0], b = pts[pts.length - 1];
+        if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-6) pts = pts.slice(0, -1);
+      }
+      if (pts.length < 3) {
+        diag("invalid_value", "extrude requires a 2D polygon of at least 3 [x, y] points", "pass e.g. [[-0.5,0],[0.5,0],[0,0.8]]");
+        return ctx.geometry({ positions: [], indices: [] }, {});
+      }
+      let area2 = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i], q = pts[(i + 1) % pts.length];
+        area2 += p[0] * q[1] - q[0] * p[1];
+      }
+      if (area2 < 0) pts = pts.slice().reverse();
+      const d = Math.max(1e-4, num("extrude.depth", depth) ?? 0.2);
+      const hz = d * 0.5;
+      // Ear-clipping triangulation (handles convex and concave 2D polygons).
+      const cross2 = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      const inTri = (p, a, b, c) => cross2(a, b, p) >= -1e-7 && cross2(b, c, p) >= -1e-7 && cross2(c, a, p) >= -1e-7;
+      const polyIdx = pts.map((_, i) => i);
+      const tris = [];
+      let guard = pts.length * pts.length + 16;
+      while (polyIdx.length > 3 && guard-- > 0) {
+        let clipped = false;
+        const m = polyIdx.length;
+        for (let i = 0; i < m; i++) {
+          const iPrev = polyIdx[(i + m - 1) % m];
+          const iCurr = polyIdx[i];
+          const iNext = polyIdx[(i + 1) % m];
+          const a = pts[iPrev], b = pts[iCurr], c = pts[iNext];
+          if (cross2(a, b, c) <= 1e-7) continue;
+          let contains = false;
+          for (let k = 0; k < m; k++) {
+            const idx = polyIdx[k];
+            if (idx === iPrev || idx === iCurr || idx === iNext) continue;
+            if (inTri(pts[idx], a, b, c)) { contains = true; break; }
+          }
+          if (!contains) {
+            tris.push([iPrev, iCurr, iNext]);
+            polyIdx.splice(i, 1);
+            clipped = true;
+            break;
+          }
+        }
+        if (!clipped) break;
+      }
+      if (polyIdx.length === 3) {
+        tris.push([polyIdx[0], polyIdx[1], polyIdx[2]]);
+      } else if (polyIdx.length > 3) {
+        for (let i = 1; i < polyIdx.length - 1; i++) tris.push([polyIdx[0], polyIdx[i], polyIdx[i + 1]]);
+      }
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of pts) {
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+      }
+      const spanX = Math.max(1e-6, maxX - minX);
+      const spanY = Math.max(1e-6, maxY - minY);
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+      // Front cap (+hz, normal +Z)
+      const frontBase = 0;
+      for (const p of pts) {
+        positions.push(p[0], p[1], hz);
+        uvs.push((p[0] - minX) / spanX, 1 - (p[1] - minY) / spanY);
+      }
+      for (const t of tris) indices.push(frontBase + t[0], frontBase + t[1], frontBase + t[2]);
+      // Back cap (-hz, normal -Z)
+      const backBase = positions.length / 3;
+      for (const p of pts) {
+        positions.push(p[0], p[1], -hz);
+        uvs.push(1 - (p[0] - minX) / spanX, 1 - (p[1] - minY) / spanY);
+      }
+      for (const t of tris) indices.push(backBase + t[0], backBase + t[2], backBase + t[1]);
+      // Side walls (separate vertices per face for crisp creases)
+      const n = pts.length;
+      for (let i = 0; i < n; i++) {
+        const p0 = pts[i], p1 = pts[(i + 1) % n];
+        const b = positions.length / 3;
+        positions.push(p0[0], p0[1], -hz, p1[0], p1[1], -hz, p1[0], p1[1], hz, p0[0], p0[1], hz);
+        const u0 = i / n, u1 = (i + 1) / n;
+        uvs.push(u0, 1, u1, 1, u1, 0, u0, 0);
+        indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+      }
+      return ctx.geometry({ positions, uvs, indices }, opts);
     },
     model(uri, opts = {}) {
       const m = ctx.mesh("model", opts);

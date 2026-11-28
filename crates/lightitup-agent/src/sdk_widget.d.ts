@@ -139,12 +139,12 @@ export interface StyleProps {
   gap?: number;
   rowGap?: number;
   columnGap?: number;
-  padding?: number | [number, number] | [number, number, number, number];
+  padding?: number | string | [number, number] | [number, number, number, number];
   paddingTop?: number;
   paddingRight?: number;
   paddingBottom?: number;
   paddingLeft?: number;
-  margin?: number | [number, number] | [number, number, number, number];
+  margin?: number | string | [number, number] | [number, number, number, number];
   width?: number | string;
   height?: number | string;
   minWidth?: number | string;
@@ -289,7 +289,9 @@ export interface Material3D {
   /** Ambient occlusion from the R channel. */
   aoMap?: string;
   /** WGSL surface hook: `fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); ... return o; }`.
+   *  `SurfaceIn` provides `{ world_pos, local_pos, normal, tangent, uv, view_dir, time, params }`.
    *  `Surface` fields: `{ albedo: vec3f, alpha: f32, normal: vec3f, roughness: f32, metalness: f32, emissive: vec3f, ao: f32 }`.
+   *  Set `transparent: true` on the mesh if your hook outputs `o.alpha < 1.0`.
    *  Note: there is NO `emissiveIntensity` field inside WGSL `Surface` — multiply `o.emissive` directly for HDR bloom (> 1.0).
    *  Compile errors return as diagnostics with YOUR line numbers; the mesh renders magenta until fixed. */
   wgsl?: string;

@@ -553,13 +553,13 @@ pub(crate) fn canvas3d_capabilities() -> Value {
         "material": "three.js MeshStandardMaterial names: color, metalness, roughness, emissive, emissiveIntensity, opacity, side, map, normalMap, roughnessMap, metalnessMap, emissiveMap, aoMap, wgsl, uniforms",
         "segments": "cylinder/cone/torus/ring 3..=256, sphere 4..=256 (low-poly faceted shapes supported), icosphere subdivisions 0..=5; ring accepts radius or outerRadius",
         "lights": "directional | point | spot | hemisphere | ambient (physical units, three.js r155+); castShadow on <=2 directional/spot",
-        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; } (Surface has albedo, alpha, normal, roughness, metalness, emissive: vec3f, ao — NO emissiveIntensity field; fbm2/fbm3/simplex2/3 are in [-1,1])",
+        "surfaceHook": "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* edit */ return o; } (SurfaceIn includes world_pos & object-space local_pos; Surface has albedo, alpha, normal, roughness, metalness, emissive: vec3f, ao — NO emissiveIntensity field; set transparent:true for o.alpha<1; fbm2/fbm3/simplex2/3 are in [-1,1])",
         "skyHook": "fn sky(dir: vec3f) -> vec3f",
         "assets": "asset://... (under assets/) or data: URIs; textures PNG/JPG, environments .hdr/PNG/JPG, models .glb/.gltf (static)",
-        "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) } (fullscreen <shader> only)",
+        "wgslUniforms": "LightItUpUniforms { resolution_time: vec4(w, h, time, aspect), params0, params1, fft: array<vec4<f32>, 4>, fft_band(idx) } + full WGSL math lib (hash21/fbm2/voronoi2/srgb_to_linear/rotate2) (fullscreen <shader> only)",
         "fullscreenShaderContract": {
             "uniforms": "@group(0) @binding(0) var<uniform> u: LightItUpUniforms { resolution_time: vec4<f32>(w, h, time, aspect), params0: vec4<f32>, params1: vec4<f32>, fft: array<vec4<f32>, 4> }",
-            "helpers": "fn fft_band(idx: u32) -> f32",
+            "helpers": "fn fft_band(idx: u32) -> f32 + shared WGSL math lib (hash11/21/22/31/33, value_noise2/3, gradient_noise2/3, simplex2/3, fbm2/3, voronoi2/3, srgb_to_linear, linear_to_srgb, remap, rotate2)",
             "vertexOutput": "struct VsOut { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) ndc: vec2<f32> }",
             "entry": "Pass either a fragment body returning vec4<f32>(r,g,b,a) (engine wraps @fragment fn fs_main(in: VsOut)) or a full module defining @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>"
         },

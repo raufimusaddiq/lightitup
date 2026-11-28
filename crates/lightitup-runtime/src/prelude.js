@@ -140,7 +140,7 @@ function __createCanvasRecorder() {
           rx,
           ry,
           inner: opts.inner ?? "rgba(56,189,248,0.35)",
-          outer: opts.outer ?? "rgba(56,189,248,0.0)",
+          outer: opts.outer ?? "",
         });
       },
     },

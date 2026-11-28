@@ -1661,11 +1661,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn read_text_strip_bom(file_path: &str) -> Result<String, String> {
+    let bytes = fs::read(file_path)
+        .map_err(|e| format!("failed to read --mock file '{file_path}': {e}"))?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|e| format!("invalid UTF-16LE in --mock file '{file_path}': {e}"));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|e| format!("invalid UTF-16BE in --mock file '{file_path}': {e}"));
+    }
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let text = std::str::from_utf8(slice)
+        .map_err(|e| format!("invalid UTF-8 in --mock file '{file_path}': {e}"))?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
 fn apply_cli_mock(bus: &mut TopicBus, raw_mock: &str) -> Result<(), Box<dyn std::error::Error>> {
     let trimmed = raw_mock.trim();
     if let Some(file_path) = trimmed.strip_prefix('@') {
-        let content = fs::read_to_string(file_path)
-            .map_err(|e| format!("failed to read --mock file '{file_path}': {e}"))?;
+        let content = read_text_strip_bom(file_path)?;
         let val: Value = serde_json::from_str(&content)
             .map_err(|e| format!("invalid JSON in --mock file '{file_path}': {e}"))?;
         let obj = val
@@ -1681,8 +1705,7 @@ fn apply_cli_mock(bus: &mut TopicBus, raw_mock: &str) -> Result<(), Box<dyn std:
         .ok_or("invalid --mock format: expected `topic={...}`, `topic=@payload.json`, or `@mocks.json`")?;
     let val_str = val_str.trim();
     let val: Value = if let Some(file_path) = val_str.strip_prefix('@') {
-        let content = fs::read_to_string(file_path)
-            .map_err(|e| format!("failed to read --mock payload file '{file_path}': {e}"))?;
+        let content = read_text_strip_bom(file_path)?;
         serde_json::from_str(&content)
             .map_err(|e| format!("invalid JSON in --mock payload file '{file_path}': {e}"))?
     } else {
@@ -1719,10 +1742,15 @@ mod tests {
         let cpu_path = dir.join("cpu.json");
         fs::write(
             &all_path,
-            r#"{"system.time":{"timeHm":"08:30"},"system.memory":{"usagePercent":42}}"#,
+            "\u{feff}{\"system.time\":{\"timeHm\":\"08:30\"},\"system.memory\":{\"usagePercent\":42}}",
         )
         .unwrap();
-        fs::write(&cpu_path, r#"{"usage":77}"#).unwrap();
+        let utf16_json = r#"{"usage":77}"#;
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in utf16_json.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&cpu_path, utf16_bytes).unwrap();
 
         let mut bus = TopicBus::new();
         apply_cli_mock(&mut bus, &format!("@{}", all_path.display())).unwrap();

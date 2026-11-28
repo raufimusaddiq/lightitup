@@ -150,7 +150,7 @@ pub fn compute_layout_with_interaction(
     interaction: &InteractionState,
 ) -> Result<ComputedLayout, RenderError> {
     let mut arena: Vec<ArenaNode> = Vec::new();
-    let root_idx = collect_arena(root, &mut arena, interaction);
+    let root_idx = collect_arena(root, None, &mut arena, interaction);
 
     let mut taffy: TaffyTree<MeasureCtx> = TaffyTree::new();
     let mut taffy_ids: Vec<NodeId> = Vec::with_capacity(arena.len());
@@ -320,8 +320,42 @@ pub fn compute_layout_with_interaction(
     })
 }
 
+fn inherit_typography(parent: &StyleProps, child: &mut StyleProps) {
+    if child.color.is_none() {
+        child.color = parent.color.clone();
+    }
+    if child.font_family.is_none() {
+        child.font_family = parent.font_family.clone();
+    }
+    if child.font_size.is_none() {
+        child.font_size = parent.font_size;
+    }
+    if child.font_weight.is_none() {
+        child.font_weight = parent.font_weight.clone();
+    }
+    if child.letter_spacing.is_none() {
+        child.letter_spacing = parent.letter_spacing;
+    }
+    if child.line_height.is_none() {
+        child.line_height = parent.line_height;
+    }
+    if child.text_align.is_none() {
+        child.text_align = parent.text_align.clone();
+    }
+    if child.max_lines.is_none() {
+        child.max_lines = parent.max_lines;
+    }
+    if child.font_variant.is_none() {
+        child.font_variant = parent.font_variant.clone();
+    }
+    if child.text_shadow.is_none() {
+        child.text_shadow = parent.text_shadow.clone();
+    }
+}
+
 fn collect_arena(
     node: &WidgetNode,
+    parent_style: Option<&StyleProps>,
     arena: &mut Vec<ArenaNode>,
     interaction: &InteractionState,
 ) -> usize {
@@ -334,7 +368,11 @@ fn collect_arena(
         .active_key
         .as_deref()
         .is_some_and(|k| node.key.as_deref() == Some(k));
-    let style = resolve_node_style(node, hovered, active);
+    let mut style = resolve_node_style(node, hovered, active);
+    if let Some(ps) = parent_style {
+        inherit_typography(ps, &mut style);
+    }
+    let inherited = style.clone();
     arena.push(ArenaNode {
         node: node.clone(),
         style,
@@ -342,7 +380,7 @@ fn collect_arena(
     });
     let mut child_indices = Vec::with_capacity(node.children.len());
     for ch in &node.children {
-        child_indices.push(collect_arena(ch, arena, interaction));
+        child_indices.push(collect_arena(ch, Some(&inherited), arena, interaction));
     }
     arena[idx].children = child_indices;
     idx
@@ -603,6 +641,20 @@ fn to_lpa(v: &ScalarOrPx) -> LengthPercentageAuto {
     }
 }
 
+fn parse_css_quad(s: &str) -> [f32; 4] {
+    let vals: Vec<f32> = s
+        .split_whitespace()
+        .filter_map(|tok| tok.strip_suffix("px").unwrap_or(tok).trim().parse::<f32>().ok())
+        .collect();
+    match vals.as_slice() {
+        [a] => [*a, *a, *a, *a],
+        [v, h] => [*v, *h, *v, *h],
+        [t, h, b] => [*t, *h, *b, *h],
+        [t, r, b, l, ..] => [*t, *r, *b, *l],
+        _ => [0.0; 4],
+    }
+}
+
 fn to_rect_lp(sp: &SpacingSpec) -> Rect<LengthPercentage> {
     match sp {
         SpacingSpec::Uniform(v) => Rect::length(*v),
@@ -619,8 +671,13 @@ fn to_rect_lp(sp: &SpacingSpec) -> Rect<LengthPercentage> {
             left: LengthPercentage::length(*l),
         },
         SpacingSpec::Text(s) => {
-            let v = s.strip_suffix("px").unwrap_or(s).trim().parse::<f32>().unwrap_or(0.0);
-            Rect::length(v)
+            let [t, r, b, l] = parse_css_quad(s);
+            Rect {
+                top: LengthPercentage::length(t),
+                right: LengthPercentage::length(r),
+                bottom: LengthPercentage::length(b),
+                left: LengthPercentage::length(l),
+            }
         }
     }
 }
@@ -641,8 +698,13 @@ fn to_rect_lpa(sp: &SpacingSpec) -> Rect<LengthPercentageAuto> {
             left: LengthPercentageAuto::length(*l),
         },
         SpacingSpec::Text(s) => {
-            let v = s.strip_suffix("px").unwrap_or(s).trim().parse::<f32>().unwrap_or(0.0);
-            Rect::length(v)
+            let [t, r, b, l] = parse_css_quad(s);
+            Rect {
+                top: LengthPercentageAuto::length(t),
+                right: LengthPercentageAuto::length(r),
+                bottom: LengthPercentageAuto::length(b),
+                left: LengthPercentageAuto::length(l),
+            }
         }
     }
 }
@@ -684,5 +746,36 @@ mod tests {
         assert_eq!(computed.nodes.len(), 2);
         assert_eq!(computed.nodes[1].x, 16.0);
         assert_eq!(computed.nodes[1].y, 16.0);
+    }
+
+    #[test]
+    fn inherits_div_typography_and_parses_css_string_padding() {
+        let root = WidgetNode {
+            key: Some("pill".into()),
+            kind: NodeKind::Box,
+            style: StyleProps {
+                padding: Some(SpacingSpec::Text("6px 12px".into())),
+                font_size: Some(42.0),
+                color: Some("#7cf3ff".into()),
+                text_shadow: Some("0 2px 4px rgba(0,0,0,0.8)".into()),
+                ..Default::default()
+            },
+            children: vec![WidgetNode {
+                key: Some("clock".into()),
+                kind: NodeKind::Text,
+                text: Some("12:34".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let computed = compute_layout(&root, 300.0, 120.0, &StubMeasurer).expect("layout");
+        assert_eq!(computed.nodes[1].x, 12.0);
+        assert_eq!(computed.nodes[1].y, 6.0);
+        assert_eq!(computed.nodes[1].style.font_size, Some(42.0));
+        assert_eq!(computed.nodes[1].style.color.as_deref(), Some("#7cf3ff"));
+        assert_eq!(
+            computed.nodes[1].style.text_shadow.as_deref(),
+            Some("0 2px 4px rgba(0,0,0,0.8)")
+        );
     }
 }

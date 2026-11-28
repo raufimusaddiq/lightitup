@@ -1626,12 +1626,13 @@ impl Wgpu3dRenderer {
 
 fn assemble_custom_wgsl(raw: &str) -> String {
     let trimmed = raw.trim();
+    let math_lib = hooks::LIB_WGSL;
     if trimmed.contains("fn vs_main") && trimmed.contains("fn fs_main") {
         trimmed.to_string()
     } else if trimmed.contains("fn fs_main") {
-        format!("{FULLSCREEN_WGSL_HEADER}\n{trimmed}")
+        format!("{FULLSCREEN_WGSL_HEADER}\n{math_lib}\n{trimmed}")
     } else {
-        format!("{FULLSCREEN_WGSL_HEADER}\n@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {{\n{trimmed}\n}}\n")
+        format!("{FULLSCREEN_WGSL_HEADER}\n{math_lib}\n@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {{\n{trimmed}\n}}\n")
     }
 }
 

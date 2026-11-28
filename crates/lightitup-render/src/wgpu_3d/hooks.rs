@@ -96,11 +96,20 @@ mod tests {
 
     #[test]
     fn valid_hook_assembles_and_validates() {
-        let hook = "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); o.albedo = vec3f(s.uv, 0.0); return o; }";
+        let hook = "fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); o.albedo = vec3f(s.uv, s.local_pos.y * 0.5 + 0.5); return o; }";
         let (src, prefix) = assemble_surface_wgsl(hook);
         assert!(src.contains(hook) && prefix > 10);
         assert_eq!(src.lines().nth(prefix as usize).unwrap(), hook, "agent code starts right after the prefix");
         validate_wgsl(&src, prefix, hook, "mesh:0").unwrap();
+    }
+
+    #[test]
+    fn fullscreen_shader_includes_shared_math_lib() {
+        let wgsl = "let h = hash21(in.uv * 10.0) + fbm2(in.uv * 4.0, 3) * 0.5 + 0.5; return vec4<f32>(srgb_to_linear(vec3f(h)), 1.0);";
+        let assembled = super::super::assemble_custom_wgsl(wgsl);
+        let module = naga::front::wgsl::parse_str(&assembled).expect("fullscreen shader with math lib should parse");
+        let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+        v.validate(&module).expect("fullscreen shader with math lib should validate");
     }
 
     #[test]

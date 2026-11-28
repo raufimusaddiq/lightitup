@@ -1586,26 +1586,40 @@ impl D2dHeadlessRenderer {
                         b: c_in.b,
                         a: 0.0,
                     });
-                    let stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: D2D1_COLOR_F {
-                                r: c_in.r,
-                                g: c_in.g,
-                                b: c_in.b,
-                                a: (c_in.a * opacity).clamp(0.0, 1.0),
+                    let a_in = (c_in.a * opacity).clamp(0.0, 1.0);
+                    let a_out = (c_out.a * opacity).clamp(0.0, 1.0);
+                    let stops: Vec<D2D1_GRADIENT_STOP> = if a_out <= 0.001 {
+                        // Smooth Gaussian-like volumetric falloff when fading to transparent (avoids hard outer rim).
+                        vec![
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: D2D1_COLOR_F { r: c_in.r, g: c_in.g, b: c_in.b, a: a_in },
                             },
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: D2D1_COLOR_F {
-                                r: c_out.r,
-                                g: c_out.g,
-                                b: c_out.b,
-                                a: (c_out.a * opacity).clamp(0.0, 1.0),
+                            D2D1_GRADIENT_STOP {
+                                position: 0.35,
+                                color: D2D1_COLOR_F { r: c_in.r, g: c_in.g, b: c_in.b, a: a_in * 0.52 },
                             },
-                        },
-                    ];
+                            D2D1_GRADIENT_STOP {
+                                position: 0.72,
+                                color: D2D1_COLOR_F { r: c_in.r, g: c_in.g, b: c_in.b, a: a_in * 0.14 },
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: D2D1_COLOR_F { r: c_in.r, g: c_in.g, b: c_in.b, a: 0.0 },
+                            },
+                        ]
+                    } else {
+                        vec![
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: D2D1_COLOR_F { r: c_in.r, g: c_in.g, b: c_in.b, a: a_in },
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: D2D1_COLOR_F { r: c_out.r, g: c_out.g, b: c_out.b, a: a_out },
+                            },
+                        ]
+                    };
                     let rt: ID2D1RenderTarget = self.d2d_ctx.cast()?;
                     let stop_col = unsafe {
                         rt.CreateGradientStopCollection(
@@ -2274,6 +2288,37 @@ mod tests {
         reader.next_frame(&mut buf).unwrap();
         let lit = buf.chunks_exact(4).filter(|p| p[3] > 200).count();
         assert!(lit > 1000, "expected SVG + Image pixels, got {lit}");
+    }
+
+    #[test]
+    fn radial_glow_respects_rgba_alpha_and_fades_smoothly() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer");
+        let root = WidgetNode {
+            kind: NodeKind::Canvas,
+            width: Some(100.0),
+            height: Some(100.0),
+            canvas_ops: vec![CanvasOp::RadialGlow {
+                cx: 50.0,
+                cy: 50.0,
+                rx: 40.0,
+                ry: 40.0,
+                inner: "rgba(255, 0, 128, 0.40)".into(),
+                outer: "".into(),
+            }],
+            ..Default::default()
+        };
+        let computed = crate::compute_layout(&root, 100.0, 100.0, &renderer).expect("layout");
+        let png_bytes = renderer.render_to_png(&computed).expect("render glow");
+        let decoder = png::Decoder::new(Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let center_a = buf[(50 * 100 + 50) * 4 + 3];
+        let edge_a = buf[(50 * 100 + 86) * 4 + 3];
+        let outside_a = buf[(5 * 100 + 5) * 4 + 3];
+        assert!(center_a >= 75 && center_a <= 130, "center alpha should be ~102, got {center_a}");
+        assert!(edge_a < 25, "outer rim alpha should fade near 0, got {edge_a}");
+        assert_eq!(outside_a, 0, "outside ellipse should be fully transparent");
     }
 
     #[test]

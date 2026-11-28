@@ -58,11 +58,11 @@ actions = ["toggle_mute"]         # optional: restrict to listed [[actions]] ids
      ```
    - 2D Elements: `<div>`, `<span>`, `<p>`, `<canvas>`, `<svg>`, `<img />`, `<slider />`, `<input />`.
    - 3D (`wgpu` DX12): `<canvas3d width={W} height={H} draw={(ctx) => ...} />` (see **3D** below), plus `<shader wgsl="..." time={...} uniforms={[...]} audioBands={[...]} />` for fullscreen WGSL backgrounds.
-   - 2D Layout & CSS Notes: Always set explicit `display: "flex"` + `flexDirection: "column" | "row"` on containers, and give empty bar tracks explicit `width` and `height` so Taffy does not collapse them to `0px`. `background` supports solid colors and `linear-gradient(...)` — CSS `radial-gradient(...)` is **not** supported (use `<canvas>` `ctx.radialGlow` or a `<shader>` instead).
+   - 2D Layout & CSS Notes: Always set explicit `display: "flex"` + `flexDirection: "column" | "row"` on containers, and give empty bar tracks explicit `width` and `height` so Taffy does not collapse them to `0px`. `padding`/`margin` accept numbers, `[v, h]`, `[t, r, b, l]`, or CSS strings like `"6px 12px"`. Typography props (`color`, `fontSize`, `fontFamily`, `fontWeight`, `letterSpacing`, `lineHeight`, `textShadow`) set on a parent `<div>` inherit onto child text nodes. `background` supports solid colors and `linear-gradient(...)` — CSS `radial-gradient(...)` is **not** supported (use `<canvas>` `ctx.radialGlow` or a `<shader>` instead).
    - Time & Animation Cadence: `Date.now()` works in QuickJS; prefer `Number(useSource("system.time").unixMs || Date.now())` so `--mock system.time=...` produces deterministic preview frames. The component (and `canvas3d` `draw`) re-runs whenever a subscribed `[[sources]]` topic polls (`interval_ms`) or state changes; WGSL surface hooks also receive live `s.time` in seconds.
 4. **Closed-Loop Verification & Visual Self-Critique:**
-   - Run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json` (add `--wallpaper` for transparent overlays). For complex mock JSON on Windows PowerShell, pass `--mock @mocks.json` (JSON object `{ "topic": { ... } }`) or `--mock system.time=@time.json` to avoid shell quoting issues.
-   - **`diagnostics: []` is only the floor, NOT the finish line.** Always inspect the rendered PNG critically across 2–4 iterations: check silhouette, organic proportions, material contrast/reflections, lighting readability, and HUD legibility — never stop on Round 1 just because there are zero compiler errors.
+   - Run `lightitup widget preview <dir> --out <png> --tree <tree.json> --json`. **For frameless/transparent widgets (`backdrop = "none"`, `ctx.clear(null)`), add `--wallpaper`** so you evaluate contrast and glow against the real desktop wallpaper instead of an empty white canvas. For complex mock JSON on Windows PowerShell, pass `--mock @mocks.json` (JSON object `{ "topic": { ... } }`, UTF-8 or UTF-16 with/without BOM) or `--mock system.time=@time.json` to avoid shell quoting issues.
+   - **Always inspect `preview.png` directly using your image/file-read tool** (no browser needed!). **`diagnostics: []` is only the floor, NOT the finish line.** Inspect the rendered PNG critically across 2–4+ iterations: check framing, proportions, contrast, alignment, and HUD legibility — never stop on Round 1 just because there are zero compiler errors.
 5. **Widget-First Hierarchy & 2D-over-3D Cohesion:**
    - **Widget-First Hierarchy:** A great desktop widget is readable in **0.2 seconds**. Give the primary glanceable readout (clock, track, weather, or core telemetry) real typographic authority in calm negative space — never crush the time/metrics into tiny margins or let bright bloom/grid lines wash over the text.
    - `backdropBlur: "frosted"` blurs the **Windows desktop wallpaper behind the window** (`HostBackdropBrush`), *not* sibling `<canvas3d>` or `<shader>` layers inside the same widget.
@@ -111,7 +111,7 @@ fn sky(dir: vec3f) -> vec3f { /* linear HDR radiance for world direction `dir` (
 **Surface hook.** Per-mesh `wgsl` (or `material: { wgsl }`) computes the surface per pixel, and the engine does all the lighting. These structs are provided:
 
 ```wgsl
-struct SurfaceIn { world_pos: vec3f, normal: vec3f, tangent: vec4f, uv: vec2f,
+struct SurfaceIn { world_pos: vec3f, local_pos: vec3f, normal: vec3f, tangent: vec4f, uv: vec2f,
                    view_dir: vec3f, time: f32, params: array<vec4f, 4> };
 struct Surface   { albedo: vec3f, alpha: f32, normal: vec3f, roughness: f32,
                    metalness: f32, emissive: vec3f, ao: f32 };
@@ -120,9 +120,9 @@ fn default_surface(s: SurfaceIn) -> Surface;   // the mesh's standard material a
 fn surface(s: SurfaceIn) -> Surface { var o = default_surface(s); /* change o */ return o; }
 ```
 
-`params` holds the mesh's `uniforms` (16 floats). `time` is seconds. Colors are linear: use `srgb_to_linear()` for hex-picked colors. **Important:** `Surface` has `emissive: vec3f` only (there is **no** `emissiveIntensity` field inside WGSL `Surface` — multiply `o.emissive` directly for HDR bloom > `1.0`).
+`params` holds the mesh's `uniforms` (16 floats). `time` is seconds. Use `s.local_pos` (object space) when you want procedural marble/wood textures to stick to a rotating/swaying mesh, and `s.world_pos` for world-aligned grids/patterns. Colors are linear: use `srgb_to_linear()` for hex-picked colors; `default_surface(s)` already puts the mesh's `color` into `o.albedo` (multiply `o.albedo` to preserve `color`, or overwrite it directly). For alpha-masked/translucent surface hooks (`o.alpha < 1.0`), set `transparent: true` on the mesh. **Important:** `Surface` has `emissive: vec3f` only (there is **no** `emissiveIntensity` field inside WGSL `Surface` — multiply `o.emissive` directly for HDR bloom > `1.0`).
 
-**Fullscreen `<shader>` / `ctx.shader(wgsl, opts)` Contract.** Separate from 3D `surface()` hooks, fullscreen shaders run over the viewport with:
+**Fullscreen `<shader>` / `ctx.shader(wgsl, opts)` Contract.** Separate from 3D `surface()` hooks, fullscreen shaders run over the viewport with the **same built-in WGSL math library (`hash21`, `fbm2`, `voronoi2`, `srgb_to_linear`, `rotate2`, etc.)** plus:
 ```wgsl
 struct LightItUpUniforms {
   resolution_time: vec4<f32>, // (width, height, time_sec, aspect)
@@ -136,7 +136,7 @@ struct VsOut { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32
 // OR a full `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> { ... }`
 ```
 
-**Built-in WGSL math (hooks and sky).** None of these impose a look:
+**Built-in WGSL math (surface hooks, sky, and fullscreen `<shader>`/`ctx.shader`).** None of these impose a look:
 - Hashes: `hash11(f32)`, `hash21(vec2f)`, `hash22(vec2f)`, `hash31(vec3f)`, `hash33(vec3f)`, all in [0,1].
 - Noise: `value_noise2/3` in [0,1]; `gradient_noise2/3` and `simplex2/3` in ≈[-1,1].
 - `fbm2(p, octaves)` and `fbm3(p, octaves)` in ≈[-1,1] (simplex based; remap with `n * 0.5 + 0.5` for [0,1]).

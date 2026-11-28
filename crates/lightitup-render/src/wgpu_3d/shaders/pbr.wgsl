@@ -121,6 +121,7 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
     @location(4) inst_color: vec4<f32>,
+    @location(5) local_pos: vec3<f32>,
 };
 
 @vertex
@@ -138,11 +139,13 @@ fn vs_main(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.tangent = vec4<f32>(normalize(mmat * in.tangent.xyz), in.tangent.w);
     out.inst_color = in.i_color;
+    out.local_pos = in.pos;
     return out;
 }
 
 struct SurfaceIn {
     world_pos: vec3<f32>,
+    local_pos: vec3<f32>,
     normal: vec3<f32>,
     tangent: vec4<f32>,
     uv: vec2<f32>,
@@ -237,6 +240,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
 
     var si: SurfaceIn;
     si.world_pos = in.world_pos;
+    si.local_pos = in.local_pos;
     si.normal = geo_n;
     si.tangent = in.tangent;
     si.uv = in.uv;

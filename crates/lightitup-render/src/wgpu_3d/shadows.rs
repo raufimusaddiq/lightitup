@@ -208,4 +208,71 @@ mod tests {
         let lit = px(&out.bgra, 128, 80, 64)[2] as f32;
         assert!(shadowed < lit * 0.6, "shadowed {shadowed} lit {lit}");
     }
+
+    mod prop_tests {
+        use super::*;
+        use crate::wgpu_3d::camera::is_finite_m4;
+        use proptest::prelude::*;
+
+        fn cfg() -> ProptestConfig {
+            ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn vec3(lo: f32, hi: f32) -> impl Strategy<Value = [f32; 3]> {
+            [lo..=hi, lo..=hi, lo..=hi]
+        }
+
+        proptest! {
+            #![proptest_config(cfg())]
+
+            #[test]
+            fn directional_light_vp_contains_all_bounds_corners(
+                min in vec3(-10.0, 0.0),
+                span in vec3(0.05, 12.0),
+                pos in vec3(-20.0, 20.0),
+                target in vec3(-10.0, 10.0),
+            ) {
+                let bounds = Aabb { min, max: [min[0] + span[0], min[1] + span[1], min[2] + span[2]] };
+                let light = Light3dSpec { position: pos, target, ..Default::default() };
+                let vp = light_view_proj(&light, bounds);
+                prop_assert!(is_finite_m4(&vp));
+                for i in 0..8 {
+                    let p = [
+                        if i & 1 == 0 { bounds.min[0] } else { bounds.max[0] },
+                        if i & 2 == 0 { bounds.min[1] } else { bounds.max[1] },
+                        if i & 4 == 0 { bounds.min[2] } else { bounds.max[2] },
+                    ];
+                    let n = ndc(&vp, p);
+                    prop_assert!(
+                        n[0].abs() <= 1.02 && n[1].abs() <= 1.02 && (-0.01..=1.01).contains(&n[2]),
+                        "corner {p:?} -> ndc {n:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn spot_light_vp_always_finite(
+                min in vec3(-5.0, 0.0),
+                span in vec3(0.1, 6.0),
+                pos in vec3(-15.0, 15.0),
+                target in vec3(-5.0, 5.0),
+                angle_deg in 0.0f32..=180.0,
+            ) {
+                let bounds = Aabb { min, max: [min[0] + span[0], min[1] + span[1], min[2] + span[2]] };
+                let light = Light3dSpec {
+                    kind: LightKind::Spot,
+                    position: pos,
+                    target,
+                    angle_deg,
+                    ..Default::default()
+                };
+                let vp = light_view_proj(&light, bounds);
+                prop_assert!(is_finite_m4(&vp));
+            }
+        }
+    }
 }

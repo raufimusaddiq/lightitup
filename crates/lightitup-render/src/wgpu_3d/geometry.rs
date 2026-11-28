@@ -596,4 +596,89 @@ mod tests {
             assert!((v.tangent[0] - 1.0).abs() < 1e-4, "plane tangent should be +X, got {:?}", v.tangent);
         }
     }
+
+    mod prop_tests {
+        use super::*;
+        use crate::wgpu_3d::SUPPORTED_3D_PRIMITIVES;
+        use proptest::prelude::*;
+
+        fn cfg() -> ProptestConfig {
+            ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn param_edge() -> impl Strategy<Value = Option<f32>> {
+            prop_oneof![
+                Just(None),
+                Just(Some(0.0)),
+                Just(Some(-2.0)),
+                Just(Some(f32::NAN)),
+                (0.01f32..=10.0).prop_map(Some),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(cfg())]
+
+            #[test]
+            fn all_primitives_valid_indices_and_unit_normals(
+                prim_idx in 0..SUPPORTED_3D_PRIMITIVES.len(),
+                segs in prop::option::of(0u32..=24),
+                radius in param_edge(),
+                height in param_edge(),
+                width in param_edge(),
+                depth in param_edge(),
+                tube in param_edge(),
+                inner_radius in param_edge(),
+            ) {
+                let m = Mesh3dSpec {
+                    primitive: SUPPORTED_3D_PRIMITIVES[prim_idx].into(),
+                    segments: segs,
+                    radius,
+                    height,
+                    width,
+                    depth,
+                    tube,
+                    inner_radius,
+                    ..Default::default()
+                };
+                let mut diags = Vec::new();
+                let geo = build_primitive(&m, &mut diags).expect("known primitive builds");
+                prop_assert!(!geo.vertices.is_empty());
+                prop_assert!(geo.indices.len() % 3 == 0);
+                let n = geo.vertices.len() as u32;
+                prop_assert!(geo.indices.iter().all(|&i| i < n));
+                for v in &geo.vertices {
+                    prop_assert!(v.position.iter().chain(&v.normal).chain(&v.uv).chain(&v.tangent).all(|x| x.is_finite()));
+                    let nlen = dot3(v.normal, v.normal).sqrt();
+                    prop_assert!((nlen - 1.0).abs() < 1e-3, "normal len {nlen}");
+                }
+                let lines = wireframe_indices(&geo, &m.primitive);
+                prop_assert!(lines.len() % 2 == 0);
+                prop_assert!(lines.iter().all(|&i| i < n));
+            }
+
+            #[test]
+            fn build_custom_never_panics_and_bounds_indices(
+                positions in prop::collection::vec(-50.0f32..=50.0, 0..=30),
+                normals in prop::collection::vec(-5.0f32..=5.0, 0..=30),
+                uvs in prop::collection::vec(-2.0f32..=2.0, 0..=20),
+                indices in prop::collection::vec(0u32..=20, 0..=30),
+            ) {
+                let spec = Geometry3dSpec { positions, normals, uvs, indices };
+                let mut diags = Vec::new();
+                if let Some(geo) = build_custom(&spec, &mut diags) {
+                    prop_assert!(geo.indices.len() % 3 == 0);
+                    let n = geo.vertices.len() as u32;
+                    prop_assert!(geo.indices.iter().all(|&i| i < n));
+                    for v in &geo.vertices {
+                        prop_assert!(v.position.iter().chain(&v.normal).chain(&v.uv).chain(&v.tangent).all(|x| x.is_finite()));
+                    }
+                }
+            }
+        }
+    }
 }

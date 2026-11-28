@@ -715,14 +715,17 @@ fn slerp_quat(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 }
 
 fn keyframe_interval(inputs: &[f32], t: f32) -> (usize, usize, f32, f32) {
-    if inputs.len() <= 1 || t <= inputs[0] {
+    if inputs.len() <= 1 || !t.is_finite() || !inputs[0].is_finite() || t <= inputs[0] {
         return (0, 0, 0.0, 0.0);
     }
     let last = inputs.len() - 1;
-    if t >= inputs[last] {
+    if !inputs[last].is_finite() || t >= inputs[last] {
         return (last, last, 0.0, 0.0);
     }
     let idx = inputs.partition_point(|&v| v <= t).saturating_sub(1).min(last - 1);
+    if !inputs[idx].is_finite() || !inputs[idx + 1].is_finite() {
+        return (idx, idx, 0.0, 0.0);
+    }
     let dt = (inputs[idx + 1] - inputs[idx]).max(1e-6);
     let u = ((t - inputs[idx]) / dt).clamp(0.0, 1.0);
     (idx, idx + 1, u, dt)
@@ -1414,5 +1417,140 @@ pub(crate) mod tests {
         s.meshes[0].morph_weights = vec![1.0];
         let out1 = r.render_scene(&s, 64, 64).unwrap();
         assert!(!is_red(px(&out1.bgra, 64, 32, 36)), "morph weight=1.0 must displace triangle");
+    }
+
+    mod prop_tests {
+        use super::super::*;
+        use proptest::prelude::*;
+
+        fn cfg() -> ProptestConfig {
+            ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn time_edge() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                Just(0.0f32),
+                Just(-5.0f32),
+                Just(1e6f32),
+                Just(f32::NAN),
+                -2.0f32..=5.0,
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(cfg())]
+
+            #[test]
+            fn keyframe_interval_in_bounds_and_normalized(
+                mut inputs in prop::collection::vec(-10.0f32..=10.0, 0..=16),
+                t in time_edge(),
+            ) {
+                inputs.sort_by(f32::total_cmp);
+                let (i0, i1, u, dt) = keyframe_interval(&inputs, t);
+                if !inputs.is_empty() {
+                    prop_assert!(i0 < inputs.len() && i1 < inputs.len());
+                } else {
+                    prop_assert_eq!((i0, i1), (0, 0));
+                }
+                prop_assert!(u.is_finite() && (0.0..=1.0).contains(&u), "u={u}");
+                prop_assert!(dt.is_finite() && dt >= 0.0, "dt={dt}");
+            }
+
+            #[test]
+            fn slerp_quat_unit_length_and_endpoints(
+                qa in [-10.0f32..=10.0, -10.0f32..=10.0, -10.0f32..=10.0, -10.0f32..=10.0],
+                qb in [-10.0f32..=10.0, -10.0f32..=10.0, -10.0f32..=10.0, -10.0f32..=10.0],
+                t in 0.0f32..=1.0,
+            ) {
+                let la = (qa[0]*qa[0] + qa[1]*qa[1] + qa[2]*qa[2] + qa[3]*qa[3]).sqrt();
+                let lb = (qb[0]*qb[0] + qb[1]*qb[1] + qb[2]*qb[2] + qb[3]*qb[3]).sqrt();
+                prop_assume!(la > 1e-3 && lb > 1e-3);
+                let a = [qa[0] / la, qa[1] / la, qa[2] / la, qa[3] / la];
+                let b = [qb[0] / lb, qb[1] / lb, qb[2] / lb, qb[3] / lb];
+                let q = slerp_quat(a, b, t);
+                let l = (q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]).sqrt();
+                prop_assert!(l.is_finite() && (l - 1.0).abs() < 1e-3, "len={l}");
+                let q0 = slerp_quat(a, b, 0.0);
+                let dot0 = (q0[0]*a[0] + q0[1]*a[1] + q0[2]*a[2] + q0[3]*a[3]).abs();
+                prop_assert!(dot0 > 0.999, "t=0 endpoint mismatch: {dot0}");
+                let q1 = slerp_quat(a, b, 1.0);
+                let dot1 = (q1[0]*b[0] + q1[1]*b[1] + q1[2]*b[2] + q1[3]*b[3]).abs();
+                prop_assert!(dot1 > 0.999, "t=1 endpoint mismatch: {dot1}");
+            }
+
+            #[test]
+            fn evaluate_rig_pose_and_deform_never_panic(
+                time_s in time_edge(),
+                speed in -5.0f32..=5.0,
+                looping in any::<bool>(),
+                interp_idx in 0usize..3,
+                morph_w in prop::collection::vec(-2.0f32..=2.0, 0..=3),
+                joint_idx in 0u16..5,
+                wsum in 0.0f32..=2.0,
+            ) {
+                let interp = match interp_idx {
+                    0 => AnimInterp::Step,
+                    1 => AnimInterp::Linear,
+                    _ => AnimInterp::CubicSpline,
+                };
+                let model = CpuModel {
+                    parts: vec![CpuModelPart {
+                        indices: vec![0, 1, 2],
+                        base_vertices: vec![
+                            Vertex3d { position: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], tangent: [1.0, 0.0, 0.0, 1.0] },
+                            Vertex3d { position: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], tangent: [1.0, 0.0, 0.0, 1.0] },
+                            Vertex3d { position: [0.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], tangent: [1.0, 0.0, 0.0, 1.0] },
+                        ],
+                        morph_targets: vec![MorphTargetData {
+                            positions: vec![[0.5, 0.0, 0.0], [0.0, 0.5, 0.0]],
+                            normals: Vec::new(),
+                            tangents: Vec::new(),
+                        }],
+                        joints: Some(vec![[joint_idx, 1, 9, 0], [0, 1, 0, 0], [joint_idx, 0, 0, 0]]),
+                        weights: Some(vec![[wsum, 0.5, 0.0, 0.0], [0.0; 4], [1.0, 0.0, 0.0, 0.0]]),
+                        default_weights: vec![0.25],
+                        node_index: 0,
+                        skin_index: Some(0),
+                        local: IDENTITY,
+                        local_aabb: None,
+                    }],
+                    nodes: vec![
+                        GltfNode { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], children: vec![1], mesh_weights: vec![] },
+                        GltfNode { translation: [0.2, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], children: vec![], mesh_weights: vec![] },
+                    ],
+                    root_nodes: vec![0],
+                    animations: vec![GltfAnimation {
+                        name: Some("anim".into()),
+                        duration: 1.0,
+                        channels: vec![
+                            AnimChannel {
+                                node_index: 1,
+                                interp,
+                                inputs: vec![0.0, 1.0],
+                                outputs: AnimOutputs::Translation(vec![[0.0; 3], [1.0, 0.0, 0.0]]),
+                            },
+                            AnimChannel {
+                                node_index: 0,
+                                interp,
+                                inputs: vec![0.0, 1.0],
+                                outputs: AnimOutputs::Weights(vec![0.0, 1.0]),
+                            },
+                        ],
+                    }],
+                    skins: vec![GltfSkin { joints: vec![1], inverse_bind_matrices: vec![IDENTITY] }],
+                };
+                let pose = evaluate_cpu_pose(&model, None, time_s, speed, looping);
+                let mut out = Vec::new();
+                deform_cpu_part_vertices(&model.parts[0], &pose, &morph_w, &mut out);
+                prop_assert_eq!(out.len(), 3);
+                for v in &out {
+                    prop_assert!(v.position.iter().chain(&v.normal).chain(&v.tangent).all(|x| x.is_finite()));
+                }
+            }
+        }
     }
 }

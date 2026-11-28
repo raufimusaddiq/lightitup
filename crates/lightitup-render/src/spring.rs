@@ -60,6 +60,15 @@ impl SpringState {
 
     /// Advances the spring by `dt` seconds. Returns `true` if still moving.
     pub fn step(&mut self, dt: f32) -> bool {
+        if !dt.is_finite()
+            || !self.value.is_finite()
+            || !self.velocity.is_finite()
+            || !self.target.is_finite()
+        {
+            self.value = if self.target.is_finite() { self.target } else { 0.0 };
+            self.velocity = 0.0;
+            return false;
+        }
         let dt = dt.clamp(0.0, 0.05);
         let disp = self.value - self.target;
         let force = -self.spec.stiffness * disp - self.spec.damping * self.velocity;
@@ -400,5 +409,68 @@ mod tests {
         }
         assert!(!anim.is_active());
         assert!((l2.nodes[0].width - 200.0).abs() < 0.5);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn cfg() -> ProptestConfig {
+            ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(cfg())]
+
+            #[test]
+            fn builtin_springs_converge_finitely(
+                spec_idx in 0usize..3,
+                initial in -5000.0f32..=5000.0,
+                target in -5000.0f32..=5000.0,
+                dt in 0.004f32..=0.033,
+            ) {
+                let spec = match spec_idx {
+                    0 => SpringSpec::snappy(),
+                    1 => SpringSpec::default_motion(),
+                    _ => SpringSpec::calm(),
+                };
+                let mut st = SpringState::new(initial, spec);
+                st.set_target(target);
+                let mut settled = false;
+                for _ in 0..600 {
+                    let moving = st.step(dt);
+                    prop_assert!(st.value.is_finite() && st.velocity.is_finite());
+                    if !moving {
+                        settled = true;
+                        break;
+                    }
+                }
+                prop_assert!(settled, "spring did not converge within 600 steps (val={}, vel={})", st.value, st.velocity);
+                prop_assert_eq!(st.value, target);
+                prop_assert_eq!(st.velocity, 0.0);
+            }
+
+            #[test]
+            fn spring_handles_non_finite_or_extreme_dt(
+                initial in -500.0f32..=500.0,
+                target in -500.0f32..=500.0,
+                dt in prop_oneof![
+                    Just(f32::NAN),
+                    Just(f32::INFINITY),
+                    Just(f32::NEG_INFINITY),
+                    Just(-10.0f32),
+                    Just(1000.0f32),
+                ],
+            ) {
+                let mut st = SpringState::new(initial, SpringSpec::default_motion());
+                st.set_target(target);
+                let _ = st.step(dt);
+                prop_assert!(st.value.is_finite() && st.velocity.is_finite(), "val={} vel={}", st.value, st.velocity);
+            }
+        }
     }
 }

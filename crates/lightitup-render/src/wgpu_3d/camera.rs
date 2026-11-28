@@ -20,7 +20,7 @@ pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 pub(crate) fn norm3(v: [f32; 3]) -> [f32; 3] {
     let len = dot3(v, v).sqrt();
-    if len > 1e-6 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 1.0, 0.0] }
+    if len.is_finite() && len > 1e-6 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 1.0, 0.0] }
 }
 
 pub(crate) fn mat4_mul(a: &M4, b: &M4) -> M4 {
@@ -126,14 +126,23 @@ pub(crate) struct ResolvedCamera {
     pub position: [f32; 3],
 }
 
+fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if v.iter().all(|x| x.is_finite()) { v } else { fallback }
+}
+
 fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> M4 {
     let f = {
         let d = sub3(target, eye);
-        if dot3(d, d) < 1e-12 { [0.0, 0.0, -1.0] } else { norm3(d) }
+        if dot3(d, d) < 1e-12 || !d.iter().all(|x| x.is_finite()) {
+            [0.0, 0.0, -1.0]
+        } else {
+            norm3(d)
+        }
     };
     let mut r = cross3(f, up);
-    if dot3(r, r) < 1e-6 {
-        r = cross3(f, [0.0, 0.0, 1.0]);
+    if dot3(r, r) < 1e-6 || !r.iter().all(|x| x.is_finite()) {
+        let fallback_up = if f[1].abs() < 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        r = cross3(f, fallback_up);
     }
     let r = norm3(r);
     let u = cross3(r, f);
@@ -148,12 +157,16 @@ fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> M4 {
 /// Right-handed look-at + WebGPU (0..1 depth) projection with three.js camera semantics.
 /// `fit` keeps the viewing direction and moves the camera so the selected meshes fill the view.
 pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32, bounds: &[(Option<&str>, Aabb)], diags: &mut Vec<Diagnostic>) -> ResolvedCamera {
-    let aspect = aspect.max(0.01);
-    let (mut position, mut target) = (cam.position, cam.target);
-    let near = cam.near.max(0.001);
-    let mut far = cam.far.max(near + 0.01);
-    let mut ortho_h = cam.ortho_height.max(1e-4);
-    let fov = cam.fov_deg.clamp(1.0, 170.0).to_radians();
+    let aspect = if aspect.is_finite() { aspect.clamp(0.01, 100.0) } else { 1.0 };
+    let (mut position, mut target) = (
+        sanitize_vec3(cam.position, [0.0, 0.0, 5.0]),
+        sanitize_vec3(cam.target, [0.0, 0.0, 0.0]),
+    );
+    let up = sanitize_vec3(cam.up, [0.0, 1.0, 0.0]);
+    let near = if cam.near.is_finite() { cam.near.clamp(0.001, 1e4) } else { 0.1 };
+    let mut far = if cam.far.is_finite() { cam.far.clamp(near * 1.01 + 0.01, 1e6) } else { (near + 100.0).max(near * 2.0) };
+    let mut ortho_h = if cam.ortho_height.is_finite() { cam.ortho_height.clamp(1e-4, 1e6) } else { 2.0 };
+    let fov = (if cam.fov_deg.is_finite() { cam.fov_deg } else { 50.0 }).clamp(1.0, 170.0).to_radians();
     if let Some(fit) = &cam.fit {
         let unknown: Vec<&str> = fit
             .targets
@@ -177,8 +190,12 @@ pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32, bounds: &[(Option<
             let center = [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, (b.min[2] + b.max[2]) * 0.5];
             let r = (dot3(sub3(b.max, b.min), sub3(b.max, b.min))).sqrt().max(2e-3) * 0.5;
             let f = {
-                let d = sub3(cam.target, cam.position);
-                if dot3(d, d) < 1e-12 { [0.0, 0.0, -1.0] } else { norm3(d) }
+                let d = sub3(target, position);
+                if dot3(d, d) < 1e-12 || !d.iter().all(|x| x.is_finite()) {
+                    [0.0, 0.0, -1.0]
+                } else {
+                    norm3(d)
+                }
             };
             let pad = 1.0 + fit.padding.max(0.0);
             let dist = match cam.kind {
@@ -196,7 +213,7 @@ pub(crate) fn resolve_camera(cam: &Camera3dSpec, aspect: f32, bounds: &[(Option<
             far = far.max(dist + r * 2.0 + 1.0);
         }
     }
-    let view = look_at(position, target, cam.up);
+    let view = look_at(position, target, up);
     let proj = match cam.kind {
         CameraKind::Perspective => {
             let y = 1.0 / (fov * 0.5).tan();
@@ -273,5 +290,153 @@ mod tests {
         let t = transform_point(&m, [1.0, -1.0, 0.0]);
         let nn = [n[0][0] + n[1][0], n[0][1] + n[1][1], n[0][2] + n[1][2]];
         assert!(dot3(t, nn).abs() < 1e-4);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn cfg() -> ProptestConfig {
+            ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn vec3_range(lo: f32, hi: f32) -> impl Strategy<Value = [f32; 3]> {
+            [lo..=hi, lo..=hi, lo..=hi]
+        }
+
+        fn nonzero_scale() -> impl Strategy<Value = [f32; 3]> {
+            let axis = prop_oneof![0.15f32..=12.0, -12.0f32..=-0.15];
+            [axis.clone(), axis.clone(), axis]
+        }
+
+        fn any_f32_edge() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                Just(0.0f32),
+                Just(-0.0f32),
+                Just(f32::NAN),
+                Just(f32::INFINITY),
+                Just(f32::NEG_INFINITY),
+                Just(1e-9f32),
+                -1000.0f32..=1000.0,
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(cfg())]
+
+            #[test]
+            fn trs_inverse_round_trips(
+                t in vec3_range(-50.0, 50.0),
+                r in vec3_range(-720.0, 720.0),
+                s in nonzero_scale(),
+                p in vec3_range(-20.0, 20.0),
+            ) {
+                let m = mat4_trs(t, r, s);
+                let inv = mat4_inverse(&m);
+                let prod = mat4_mul(&m, &inv);
+                for c in 0..4 {
+                    for row in 0..4 {
+                        let expect = if c == row { 1.0 } else { 0.0 };
+                        prop_assert!((prod[c][row] - expect).abs() < 5e-3, "prod[{c}][{row}] = {}", prod[c][row]);
+                    }
+                }
+                let round = transform_point(&inv, transform_point(&m, p));
+                for k in 0..3 {
+                    prop_assert!((round[k] - p[k]).abs() < 2e-2, "p={p:?} -> {round:?}");
+                }
+            }
+
+            #[test]
+            fn normal_matrix_preserves_orthogonality(
+                t in vec3_range(-20.0, 20.0),
+                rot in vec3_range(-360.0, 360.0),
+                s in nonzero_scale(),
+                dir in vec3_range(-5.0, 5.0),
+                aux in vec3_range(-5.0, 5.0),
+            ) {
+                prop_assume!(dot3(dir, dir) > 1e-3);
+                let n = norm3(dir);
+                let tan_raw = cross3(n, aux);
+                prop_assume!(dot3(tan_raw, tan_raw) > 1e-4);
+                let tangent = norm3(tan_raw);
+
+                let m = mat4_trs(t, rot, s);
+                let nm = normal_matrix(&m);
+                let tp = sub3(transform_point(&m, tangent), transform_point(&m, [0.0; 3]));
+                let np = [
+                    nm[0][0] * n[0] + nm[1][0] * n[1] + nm[2][0] * n[2],
+                    nm[0][1] * n[0] + nm[1][1] * n[1] + nm[2][1] * n[2],
+                    nm[0][2] * n[0] + nm[1][2] * n[1] + nm[2][2] * n[2],
+                ];
+                let scale_tol = 2e-3 * (dot3(tp, tp).sqrt() * dot3(np, np).sqrt()).max(1e-4);
+                prop_assert!(dot3(tp, np).abs() < scale_tol, "dot={} tol={scale_tol}", dot3(tp, np));
+            }
+
+            #[test]
+            fn resolve_camera_finite_even_on_degenerate_inputs(
+                pos in [any_f32_edge(), any_f32_edge(), any_f32_edge()],
+                tgt in [any_f32_edge(), any_f32_edge(), any_f32_edge()],
+                up in [any_f32_edge(), any_f32_edge(), any_f32_edge()],
+                fov_deg in any_f32_edge(),
+                near in any_f32_edge(),
+                far in any_f32_edge(),
+                aspect in any_f32_edge(),
+                ortho in any::<bool>(),
+                with_fit in any::<bool>(),
+            ) {
+                let spec = Camera3dSpec {
+                    position: pos,
+                    target: tgt,
+                    up,
+                    fov_deg,
+                    near,
+                    far,
+                    kind: if ortho { CameraKind::Orthographic } else { CameraKind::Perspective },
+                    ortho_height: near,
+                    fit: with_fit.then(lightitup_protocol::CameraFit::default),
+                };
+                let bounds = [(Some("a"), Aabb { min: [-1.0; 3], max: [1.0; 3] })];
+                let mut diags = Vec::new();
+                let res = resolve_camera(&spec, aspect, &bounds, &mut diags);
+                prop_assert!(is_finite_m4(&res.view_proj), "non-finite view_proj: {:?}", res.view_proj);
+                prop_assert!(res.position.iter().all(|v| v.is_finite()), "non-finite position: {:?}", res.position);
+            }
+
+            #[test]
+            fn aabb_union_and_transform_contain_all_corners(
+                min_a in vec3_range(-10.0, 0.0),
+                span_a in vec3_range(0.05, 10.0),
+                min_b in vec3_range(-10.0, 0.0),
+                span_b in vec3_range(0.05, 10.0),
+                t in vec3_range(-15.0, 15.0),
+                r in vec3_range(-180.0, 180.0),
+                s in vec3_range(0.1, 5.0),
+            ) {
+                let a = Aabb { min: min_a, max: [min_a[0] + span_a[0], min_a[1] + span_a[1], min_a[2] + span_a[2]] };
+                let b = Aabb { min: min_b, max: [min_b[0] + span_b[0], min_b[1] + span_b[1], min_b[2] + span_b[2]] };
+                prop_assert_eq!(a.union(b), b.union(a));
+                let u = a.union(b);
+                for k in 0..3 {
+                    prop_assert!(u.min[k] <= a.min[k] && u.min[k] <= b.min[k]);
+                    prop_assert!(u.max[k] >= a.max[k] && u.max[k] >= b.max[k]);
+                }
+                let m = mat4_trs(t, r, [s[0], s[1], s[2]]);
+                let tb = a.transform(&m);
+                for i in 0..8 {
+                    let c = transform_point(&m, [
+                        if i & 1 == 0 { a.min[0] } else { a.max[0] },
+                        if i & 2 == 0 { a.min[1] } else { a.max[1] },
+                        if i & 4 == 0 { a.min[2] } else { a.max[2] },
+                    ]);
+                    for k in 0..3 {
+                        prop_assert!(c[k] >= tb.min[k] - 1e-4 && c[k] <= tb.max[k] + 1e-4);
+                    }
+                }
+            }
+        }
     }
 }

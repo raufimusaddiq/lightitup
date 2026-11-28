@@ -452,4 +452,124 @@ mod tests {
         apply_orbit_to_camera(&mut out_cam, &orbit);
         assert!(out_cam.fit.is_none());
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn cfg() -> ProptestConfig {
+            ProptestConfig {
+                cases: 192,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn vec3(lo: f32, hi: f32) -> impl Strategy<Value = [f32; 3]> {
+            [lo..=hi, lo..=hi, lo..=hi]
+        }
+
+        proptest! {
+            #![proptest_config(cfg())]
+
+            #[test]
+            fn ray_triangle_hits_centroid_and_misses_opposite(
+                v0 in vec3(-10.0, 10.0),
+                v1 in vec3(-10.0, 10.0),
+                v2 in vec3(-10.0, 10.0),
+                dist in 0.25f32..=25.0,
+            ) {
+                let area2 = camera::cross3(camera::sub3(v1, v0), camera::sub3(v2, v0));
+                prop_assume!(camera::dot3(area2, area2) > 1e-2);
+                let n = camera::norm3(area2);
+                let centroid = [
+                    (v0[0] + v1[0] + v2[0]) / 3.0,
+                    (v0[1] + v1[1] + v2[1]) / 3.0,
+                    (v0[2] + v1[2] + v2[2]) / 3.0,
+                ];
+                let orig = [centroid[0] + n[0] * dist, centroid[1] + n[1] * dist, centroid[2] + n[2] * dist];
+                let toward = [-n[0], -n[1], -n[2]];
+                let (t, hit_n) = ray_triangle(orig, toward, v0, v1, v2).expect("centroid hit");
+                prop_assert!((t - dist).abs() < 2e-3, "t={t} dist={dist}");
+                prop_assert!((camera::dot3(hit_n, hit_n).sqrt() - 1.0).abs() < 1e-4);
+                prop_assert!(ray_triangle(orig, n, v0, v1, v2).is_none());
+            }
+
+            #[test]
+            fn ray_aabb_never_falsely_culls_triangle_hit(
+                v0 in vec3(-8.0, 8.0),
+                v1 in vec3(-8.0, 8.0),
+                v2 in vec3(-8.0, 8.0),
+                u in 0.1f32..=0.8,
+                v in 0.1f32..=0.8,
+                orig in vec3(-15.0, 15.0),
+            ) {
+                prop_assume!(u + v < 0.95);
+                let p = [
+                    v0[0] + (v1[0] - v0[0]) * u + (v2[0] - v0[0]) * v,
+                    v0[1] + (v1[1] - v0[1]) * u + (v2[1] - v0[1]) * v,
+                    v0[2] + (v1[2] - v0[2]) * u + (v2[2] - v0[2]) * v,
+                ];
+                let delta = camera::sub3(p, orig);
+                prop_assume!(camera::dot3(delta, delta) > 0.05);
+                let dir = camera::norm3(delta);
+                if let Some((t, _)) = ray_triangle(orig, dir, v0, v1, v2) {
+                    let aabb = Aabb::from_points([v0, v1, v2]).unwrap();
+                    prop_assert!(ray_aabb(orig, dir, &aabb, t + 1e-3), "aabb culled valid hit");
+                }
+            }
+
+            #[test]
+            fn orbit_round_trip_and_bounds(
+                target in vec3(-20.0, 20.0),
+                offset in vec3(-30.0, 30.0),
+                dx in -500.0f32..=500.0,
+                dy in -500.0f32..=500.0,
+                wheel in -1200i32..=1200,
+            ) {
+                prop_assume!(camera::dot3(offset, offset) > 0.25);
+                let cam = Camera3dSpec {
+                    position: [target[0] + offset[0], target[1] + offset[1], target[2] + offset[2]],
+                    target,
+                    ..Default::default()
+                };
+                let mut orbit = OrbitState::from_camera(&cam);
+                let p0 = orbit.position();
+                for k in 0..3 {
+                    prop_assert!((p0[k] - cam.position[k]).abs() < 1e-3);
+                }
+                orbit.drag(dx, dy);
+                orbit.zoom(wheel);
+                prop_assert!(orbit.pitch >= -1.54 && orbit.pitch <= 1.54);
+                prop_assert!(orbit.distance >= 0.15 && orbit.distance <= 200.0);
+                let rel = camera::sub3(orbit.position(), orbit.target);
+                let d = camera::dot3(rel, rel).sqrt();
+                prop_assert!((d - orbit.distance).abs() < 1e-3);
+            }
+
+            #[test]
+            fn pick_scene_never_panics_and_returns_valid_hits(
+                w in prop_oneof![Just(0.0f32), Just(f32::NAN), 1.0f32..=1000.0],
+                h in prop_oneof![Just(0.0f32), Just(f32::NAN), 1.0f32..=1000.0],
+                x in prop_oneof![Just(f32::NAN), Just(f32::INFINITY), -200.0f32..=1200.0],
+                y in prop_oneof![Just(f32::NAN), Just(f32::NEG_INFINITY), -200.0f32..=1200.0],
+                ortho in any::<bool>(),
+            ) {
+                let s = Scene3dSpec {
+                    camera: Camera3dSpec {
+                        kind: if ortho { CameraKind::Orthographic } else { CameraKind::Perspective },
+                        ..Default::default()
+                    },
+                    meshes: vec![Mesh3dSpec { key: Some("b".into()), primitive: "box".into(), ..Default::default() }],
+                    ..Default::default()
+                };
+                if let Some(hit) = pick_scene_3d(&s, w, h, x, y) {
+                    prop_assert!(hit.distance.is_finite() && hit.distance > 0.0);
+                    prop_assert!(hit.point.iter().all(|v| v.is_finite()));
+                    let nlen = camera::dot3(hit.normal, hit.normal).sqrt();
+                    prop_assert!((nlen - 1.0).abs() < 1e-3, "normal len {nlen}");
+                }
+            }
+        }
+    }
 }

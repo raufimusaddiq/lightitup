@@ -53,3 +53,6 @@ features = [
     "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Graphics_Direct2D",
 ]
+
+[dev-dependencies]
+proptest = "1"

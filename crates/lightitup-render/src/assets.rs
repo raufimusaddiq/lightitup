@@ -198,4 +198,50 @@ mod tests {
         assert_eq!(d[0].code, "unknown_prop");
         assert!(node.children[0].scene3d.as_ref().unwrap().diagnostics.is_empty());
     }
+
+    #[test]
+    fn arbitrary_uris_never_escape_assets_dir() {
+        use proptest::prelude::*;
+        let b = tmp_bundle("prop");
+        let assets_root = b.0.join("assets").canonicalize().unwrap();
+        let seg = prop_oneof![
+            Just("..".to_string()),
+            Just(".".to_string()),
+            Just("tex.png".to_string()),
+            Just("sub".to_string()),
+            Just("%2e%2e".to_string()),
+            Just(r"..\secret.txt".to_string()),
+            "[a-zA-Z0-9._/\\\\:%-]{0,12}",
+        ];
+        let scheme = prop_oneof![
+            Just("asset://"),
+            Just("file:///"),
+            Just("http://localhost/"),
+            Just(r"\\server\share\"),
+            Just(r"C:\"),
+            Just(""),
+        ];
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 192,
+            failure_persistence: None,
+            ..Default::default()
+        });
+        runner
+            .run(&(scheme, prop::collection::vec(seg, 0..=4)), |(prefix, parts)| {
+                let uri = format!("{prefix}{}", parts.join("/"));
+                let mut node = canvas3d_node_with_map(&uri);
+                let _diags = resolve_widget_assets(&mut node, Some(&b.0));
+                if let Some(resolved) = node.scene3d.as_ref().unwrap().meshes[0].map.as_deref() {
+                    prop_assert!(
+                        resolved.starts_with("data:")
+                            || Path::new(resolved)
+                                .canonicalize()
+                                .is_ok_and(|p| p.starts_with(&assets_root)),
+                        "uri `{uri}` escaped assets dir -> `{resolved}`"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }

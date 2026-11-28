@@ -1,0 +1,36 @@
+id = "synthwave-athena"
+name = "Synthwave Athena"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 400
+height = 540
+anchor = "center"
+backdrop = "none"
+click_through = "never"
+snap_edges = false
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 100
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 150
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[permissions]
+sources = ["system.time", "audio.fft"]
+actions = ["toggle_mute"]

@@ -1,0 +1,74 @@
+id = "eval-synthwave-v2-kimi"
+name = "HELLAS//84"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 440
+height = 540
+dynamic_size = false
+monitor = "primary"
+anchor = "right"
+self_anchor = ["100%", "50%"]
+offset = [-28, 0]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 2000
+
+[[sources]]
+id = "volume"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 500
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 100
+
+[[actions]]
+id = "play_pause"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "next"
+kind = "builtin"
+op = "media.next"
+
+[[actions]]
+id = "prev"
+kind = "builtin"
+op = "media.prev"
+
+[[actions]]
+id = "mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[[actions]]
+id = "volume_adjust"
+kind = "builtin"
+op = "audio.adjust_volume"
+
+[permissions]
+sources = ["system.time", "system.cpu", "audio.volume", "audio.fft"]
+actions = ["play_pause", "next", "prev", "mute", "volume_adjust"]

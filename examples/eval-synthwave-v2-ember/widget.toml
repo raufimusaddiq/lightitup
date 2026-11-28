@@ -1,0 +1,32 @@
+id = "eval-synthwave-v2-ember"
+name = "SYNTH_STATUE"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+
+[window]
+width = 380
+height = 460
+dynamic_size = false
+anchor = "center"
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 100
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 80
+
+[permissions]
+sources = ["system.time", "audio.fft"]

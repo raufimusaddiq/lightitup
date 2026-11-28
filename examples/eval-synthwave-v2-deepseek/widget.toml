@@ -1,0 +1,46 @@
+id = "synthwave-archaios"
+name = "Archaios // Synthwave"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 380
+height = 500
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+offset = [-32, 32]
+layer = "desktop"
+click_through = "never"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 110
+
+[[actions]]
+id = "play"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "volume"
+kind = "builtin"
+op = "audio.adjust_volume"
+
+[permissions]
+sources = ["system.time", "audio.fft"]
+actions = ["play", "volume"]

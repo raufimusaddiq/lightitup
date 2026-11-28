@@ -1,0 +1,26 @@
+id = "eval-synthwave-v2-luna"
+name = "NEON ORACLE"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+
+[window]
+width = 360
+height = 520
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+self_anchor = ["100%", "0%"]
+offset = [-28, 28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[permissions]
+sources = ["system.time"]

@@ -11,6 +11,11 @@ fn main() {
             .set("InternalName", "lightitup")
             .set("OriginalFilename", "lightitup.exe")
             .set("LegalCopyright", "Copyright (c) LightItUp Contributors (MIT)");
+        let ico_path = std::path::Path::new("../../assets/lightitup.ico");
+        if ico_path.is_file() {
+            println!("cargo:rerun-if-changed=../../assets/lightitup.ico");
+            res.set_icon("../../assets/lightitup.ico");
+        }
         if let Err(err) = res.compile() {
             println!("cargo:warning=winresource skipped: {err}");
         }

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="tileBg" cx="35%" cy="28%" r="75%">
+      <stop offset="0%" stop-color="#27272d"/>
+      <stop offset="55%" stop-color="#19191d"/>
+      <stop offset="100%" stop-color="#111114"/>
+    </radialGradient>
+    <radialGradient id="warmGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff6b3d" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#ff5a36" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#ff5a36" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="coolGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="iceRing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a8c7ff"/>
+      <stop offset="50%" stop-color="#7aa2f7"/>
+      <stop offset="100%" stop-color="#5882e8"/>
+    </linearGradient>
+    <linearGradient id="coralRing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffa05c"/>
+      <stop offset="50%" stop-color="#ff5a36"/>
+      <stop offset="100%" stop-color="#e53e24"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded glass tile -->
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#tileBg)" stroke="url(#rimGrad)" stroke-width="6"/>
+
+  <!-- Subtle atmospheric radial glows inside tile -->
+  <circle cx="290" cy="230" r="190" fill="url(#warmGlow)"/>
+  <circle cx="215" cy="280" r="175" fill="url(#coolGlow)"/>
+
+  <!-- Dual luminous orbital rings -->
+  <ellipse cx="256" cy="256" rx="160" ry="68" fill="none" stroke="url(#iceRing)" stroke-width="24" stroke-linecap="round" transform="rotate(-28 256 256)"/>
+  <ellipse cx="256" cy="256" rx="160" ry="68" fill="none" stroke="url(#coralRing)" stroke-width="28" stroke-linecap="round" transform="rotate(32 256 256)"/>
+
+  <!-- Core beacon spark -->
+  <circle cx="256" cy="256" r="56" fill="#ff9d5c" fill-opacity="0.22"/>
+  <path d="M256 196 C261 236 276 251 316 256 C276 261 261 276 256 316 C251 276 236 261 196 256 C236 251 251 236 256 196 Z" fill="#fffaf2"/>
+  <circle cx="256" cy="256" r="21" fill="#ffffff"/>
+</svg>

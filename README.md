@@ -1,4 +1,7 @@
-# ✨ LightItUp
+<p align="left">
+  <img src="assets/icon.svg" alt="LightItUp app icon" width="48" height="48" align="left" />
+  <h1>&nbsp;LightItUp</h1>
+</p>
 
 **A native Windows desktop widget engine built in Rust** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets on your wallpaper — with zero Electron or Chromium overhead. 🖥️
 
@@ -139,6 +142,13 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture details, [`docs/SHOWCASE
 | `lightitup-daemon` | Single-GPU STA engine, Named Pipe IPC + SDDL DACL, policy engine, 60fps 3D & spring loop, HMR watcher, group/stage management, HTTP Showcase console, webhook server |
 | `lightitup-agent` | Agent SDK guides & `.d.ts`, headless draft & multi-state matrix previews, native MCP server, confined QuickJS Codemode |
 | `lightitup-cli` | Unified `lightitup` binary (`showcase`, `widget`, `daemon`, `sdk`, `mcp`, `exec`, `doctor`, `desktop`, `hotkey`, `sensor`, `source`, `data`, `group`, `policy`, `secret`, `theme`, `monitor`) |
+
+---
+
+## 📣 Brand & Publicity Assets
+
+- App & System Tray Icon: [`assets/icon.svg`](assets/icon.svg) · [`assets/icon-512.png`](assets/icon-512.png) · [`assets/lightitup.ico`](assets/lightitup.ico)
+- GitHub Social Preview & Release Card (`1280×640`): [`assets/social-preview.png`](assets/social-preview.png) *(ready to upload under GitHub Repository **Settings → General → Social preview**)*
 
 ---
 

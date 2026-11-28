@@ -1,0 +1,74 @@
+id = "eval-2d-hifi-ember"
+name = "Hi-Fi Ember Clock"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 520
+height = 260
+dynamic_size = false
+anchor = "top-left"
+self_anchor = ["0%", "0%"]
+offset = [48, 48]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 80
+
+[[sources]]
+id = "vol"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 500
+
+[[sources]]
+id = "media"
+kind = "builtin"
+topic = "media.now_playing"
+interval_ms = 1000
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 1500
+
+[[actions]]
+id = "play_pause"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "next_track"
+kind = "builtin"
+op = "media.next"
+
+[[actions]]
+id = "prev_track"
+kind = "builtin"
+op = "media.prev"
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[permissions]
+sources = ["system.time", "audio.fft", "audio.volume", "media.now_playing", "system.cpu"]
+actions = ["play_pause", "next_track", "prev_track", "toggle_mute"]

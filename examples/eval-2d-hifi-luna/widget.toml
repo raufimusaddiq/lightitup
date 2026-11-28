@@ -1,0 +1,33 @@
+﻿id = "hifi-luna"
+name = "Hi-Fi Analog Clock"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 520
+height = 310
+dynamic_size = false
+monitor = "primary"
+anchor = "top-right"
+offset = [-28, 34]
+layer = "desktop"
+click_through = "never"
+backdrop = "none"
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "audio"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 500
+
+[permissions]
+sources = ["system.time", "audio.volume"]

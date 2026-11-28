@@ -1,0 +1,6 @@
+{
+  "system.time": { "iso": "2026-11-28T22:47:13", "unixMs": 1795906033000, "hour": "22", "minute": "47", "second": "13", "weekday": "Saturday", "weekdayShort": "Sat", "dateDisplay": "Sat · Nov 28", "timeHm": "22:47", "timeHms": "22:47:13" },
+  "audio.fft": { "bands": [0.82,0.74,0.66,0.58,0.52,0.47,0.42,0.38,0.33,0.29,0.25,0.21,0.17,0.13,0.09,0.06], "peak": 0.86, "rms": 0.34 },
+  "audio.volume": { "volume": 42, "scalar": 0.42, "muted": false },
+  "media.now_playing": { "active": true, "status": "playing", "title": "Mellow Night Drive", "artist": "Tokyo Tape Ensemble", "album": "Late Show", "thumbnail": "" }
+}

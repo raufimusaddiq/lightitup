@@ -1,0 +1,74 @@
+id = "eval-2d-hifi-kimi"
+name = "Kohaku SC-77 Stereo Clock"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 720
+height = 286
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+self_anchor = ["100%", "100%"]
+offset = [-28, -28]
+layer = "desktop"
+click_through = "transparent"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 90
+
+[[sources]]
+id = "volume"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 250
+
+[[sources]]
+id = "media"
+kind = "builtin"
+topic = "media.now_playing"
+interval_ms = 1000
+
+[[actions]]
+id = "play_pause"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "previous"
+kind = "builtin"
+op = "media.prev"
+
+[[actions]]
+id = "next"
+kind = "builtin"
+op = "media.next"
+
+[[actions]]
+id = "set_volume"
+kind = "builtin"
+op = "audio.set_volume"
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[permissions]
+sources = ["system.time", "audio.fft", "audio.volume", "media.now_playing"]
+actions = ["play_pause", "previous", "next", "set_volume", "toggle_mute"]

@@ -1,0 +1,75 @@
+id = "hifi-vu-clock"
+name = "Hi-Fi VU Clock"
+version = "0.2.0"
+runtime = "js"
+entry = "src/widget.tsx"
+groups = ["desktop"]
+
+[window]
+width = 560
+height = 254
+dynamic_size = false
+monitor = "primary"
+anchor = "bottom-right"
+offset = [-28, -24]
+layer = "desktop"
+click_through = "never"
+backdrop = "none"
+snap_edges = true
+keep_on_screen = true
+pause_on_fullscreen = true
+
+[[sources]]
+id = "time"
+kind = "builtin"
+topic = "system.time"
+interval_ms = 1000
+
+[[sources]]
+id = "fft"
+kind = "builtin"
+topic = "audio.fft"
+interval_ms = 100
+
+[[sources]]
+id = "volume"
+kind = "builtin"
+topic = "audio.volume"
+interval_ms = 500
+
+[[sources]]
+id = "media"
+kind = "builtin"
+topic = "media.now_playing"
+interval_ms = 1500
+
+[[sources]]
+id = "cpu"
+kind = "builtin"
+topic = "system.cpu"
+interval_ms = 2000
+
+[[sources]]
+id = "mem"
+kind = "builtin"
+topic = "system.memory"
+interval_ms = 2000
+
+[[actions]]
+id = "toggle_mute"
+kind = "builtin"
+op = "audio.toggle_mute"
+
+[[actions]]
+id = "play_pause"
+kind = "builtin"
+op = "media.play_pause"
+
+[[actions]]
+id = "set_volume"
+kind = "builtin"
+op = "audio.set_volume"
+
+[permissions]
+sources = ["system.time", "audio.fft", "audio.volume", "media.now_playing", "system.cpu", "system.memory"]
+actions = ["toggle_mute", "play_pause", "set_volume"]

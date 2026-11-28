@@ -42,6 +42,7 @@ pub struct HitRect {
     pub height: f32,
     pub key: Option<String>,
     pub interactive: bool,
+    pub pickable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,12 @@ pub enum WindowEvent {
     HoverChanged {
         id: String,
         node_key: Option<String>,
+    },
+    PointerMove {
+        id: String,
+        node_key: Option<String>,
+        x: f32,
+        y: f32,
     },
     ActiveChanged {
         id: String,
@@ -612,7 +619,17 @@ unsafe extern "system" fn widget_wnd_proc(
                     value_ratio: ratio,
                 });
             }
-            let (_, key) = state.hit_test_local(lx, ly);
+            let (_, rect) = state.hit_test_full(lx, ly);
+            let is_pickable = rect.is_some_and(|r| r.pickable);
+            let key = rect.and_then(|r| r.key.clone());
+            if is_pickable {
+                let _ = state.events.send(WindowEvent::PointerMove {
+                    id: state.id.clone(),
+                    node_key: key.clone(),
+                    x: lx,
+                    y: ly,
+                });
+            }
             if state.hovered_key != key {
                 state.hovered_key = key.clone();
                 let _ = state.events.send(WindowEvent::HoverChanged {

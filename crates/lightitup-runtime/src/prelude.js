@@ -158,6 +158,8 @@ const __MATERIAL_KEYS = [
 const __MESH_KEYS = [
   "key", "primitive", ...__TRANSFORM_KEYS, ...__MATERIAL_KEYS, "material", "segments", "radius", "outerRadius", "height",
   "width", "depth", "tube", "innerRadius", "castShadow", "receiveShadow",
+  "animation", "animationTime", "animationSpeed", "animationLoop", "morphWeights",
+  "onClick", "onHover",
 ];
 const __LIGHT_KEYS = [
   "kind", "position", "target", "color", "intensity", "distance", "decay", "angle", "angleDeg", "penumbra",
@@ -261,8 +263,23 @@ function __createCanvas3dRecorder(p) {
     lights: [],
     meshes: [],
     shader: null,
+    animate: Boolean(p.animate ?? base.animate ?? false),
+    orbit: Boolean(p.orbit ?? base.orbit ?? false),
+    pickable: Boolean(p.pickable ?? base.pickable ?? false),
     diagnostics,
   };
+  if (typeof p.fps === "number" && Number.isFinite(p.fps) && p.fps > 0) {
+    scene.fps = Math.max(1, Math.min(60, Math.round(p.fps)));
+    if (p.animate === undefined) scene.animate = true;
+  }
+  const timeProp = num("canvas3d.time", p.time ?? base.time);
+  if (timeProp !== undefined) {
+    scene.time = timeProp;
+  }
+  if (typeof p.onMeshClick === "function" || typeof p.onMeshHover === "function") {
+    scene.pickable = true;
+  }
+  const meshHandlers = { click: {}, hover: {} };
   set(scene, "width", typeof p.width === "number" ? p.width : undefined);
   set(scene, "height", typeof p.height === "number" ? p.height : undefined);
   let cameraSet = false;
@@ -334,8 +351,25 @@ function __createCanvas3dRecorder(p) {
       const segs = num(`${primitive}.segments`, o.segments);
       if (segs !== undefined) m.segments = Math.max(0, Math.round(segs));
       set(m, "side", oneOf(`${primitive}.side`, o.side, __SIDES));
-      for (const k of ["transparent", "wireframe", "castShadow", "receiveShadow"]) {
+      for (const k of ["transparent", "wireframe", "castShadow", "receiveShadow", "animationLoop"]) {
         if (o[k] !== undefined) m[k] = Boolean(o[k]);
+      }
+      if (o.animation !== undefined) {
+        if (typeof o.animation === "number" && Number.isFinite(o.animation)) {
+          m.animation = String(Math.round(o.animation));
+        } else if (o.animation === true) {
+          m.animation = "*";
+        } else if (typeof o.animation === "string") {
+          m.animation = o.animation;
+        }
+      }
+      set(m, "animationTime", num(`${primitive}.animationTime`, o.animationTime));
+      set(m, "animationSpeed", num(`${primitive}.animationSpeed`, o.animationSpeed));
+      if (Array.isArray(o.morphWeights)) {
+        m.morphWeights = o.morphWeights.map((v, i) => num(`${primitive}.morphWeights[${i}]`, v) ?? 0);
+      }
+      if (m.animation != null && m.animationTime === undefined) {
+        scene.animate = true;
       }
       if (o.uniforms !== undefined) {
         const u = Array.isArray(o.uniforms) ? o.uniforms.map((v, i) => num(`${primitive}.uniforms[${i}]`, v) ?? 0) : [];
@@ -344,6 +378,15 @@ function __createCanvas3dRecorder(p) {
       }
       if (m.opacity !== undefined && m.opacity < 1) m.transparent = true;
       if (parents.length) m.parents = parents.map((t) => ({ ...t }));
+      const meshIndex = scene.meshes.length;
+      if (typeof opts.onClick === "function") {
+        meshHandlers.click[meshIndex] = opts.onClick;
+        scene.pickable = true;
+      }
+      if (typeof opts.onHover === "function") {
+        meshHandlers.hover[meshIndex] = opts.onHover;
+        scene.pickable = true;
+      }
       scene.meshes.push(m);
       return m;
     },
@@ -845,7 +888,7 @@ function __createCanvas3dRecorder(p) {
   } else if (base.shader) {
     scene.shader = { ...base.shader };
   }
-  return { scene, ctx };
+  return { scene, ctx, meshHandlers };
 }
 
 function __flattenChildren(raw, out) {
@@ -967,9 +1010,47 @@ globalThis.__h = function __h(type, props, ...rawChildren) {
         rec.ctx.mesh(cp.primitive || "cube", cp);
       }
     }
+    const frameObj = globalThis.__lightitup_frame || { time: 0, dt: 0, index: 0 };
     if (typeof p.draw === "function") {
-      p.draw(rec.ctx);
+      p.draw(rec.ctx, frameObj);
+      if (p.draw.length >= 2) {
+        rec.scene.animate = true;
+        rec.scene.jsAnimated = true;
+      }
     }
+    if (rec.scene.animate && rec.scene.time === undefined) {
+      rec.scene.time = Number(frameObj.time || 0);
+    }
+    const attachCanvasEvent = (handlerName, domFn, meshMap, canvasMeshFn) => {
+      if (
+        typeof domFn !== "function" &&
+        Object.keys(meshMap).length === 0 &&
+        typeof canvasMeshFn !== "function"
+      ) {
+        return;
+      }
+      const seq = ++globalThis.__lightitup_cb_seq;
+      if (!node.key) {
+        node.key = "__node_" + seq;
+      }
+      const cbId = node.key + ":" + handlerName;
+      globalThis.__lightitup_callbacks[cbId] = (ev) => {
+        const hit = ev && ev.hit ? ev.hit : null;
+        if (hit) {
+          const meshCb = meshMap[hit.meshIndex];
+          if (typeof meshCb === "function") {
+            meshCb(Object.assign({}, hit, { hit, x: ev && ev.x, y: ev && ev.y }));
+          }
+        }
+        if (typeof canvasMeshFn === "function") {
+          canvasMeshFn(Object.assign({}, ev, { hit }));
+        }
+        if (typeof domFn === "function") domFn(ev);
+      };
+      node.handlers[handlerName] = "cb:" + cbId;
+    };
+    attachCanvasEvent("onClick", p.onClick, rec.meshHandlers.click, p.onMeshClick);
+    attachCanvasEvent("onHover", p.onHover, rec.meshHandlers.hover, p.onMeshHover);
     node.scene3d = rec.scene;
     return node;
   }
@@ -1006,9 +1087,10 @@ function __runWidgetPass(sources, theme, config, state) {
   return fn({});
 }
 
-globalThis.__lightitup_render_stateful = function __lightitup_render_stateful(sources, theme, config, state) {
+globalThis.__lightitup_render_stateful = function __lightitup_render_stateful(sources, theme, config, state, frame) {
   globalThis.__lightitup_logs = [];
   globalThis.__lightitup_action_queue = [];
+  globalThis.__lightitup_frame = frame && typeof frame === "object" ? frame : { time: 0, dt: 0, index: 0 };
   const tree = __runWidgetPass(sources, theme, config, state);
   return JSON.stringify({
     tree,
@@ -1023,6 +1105,7 @@ globalThis.__lightitup_render_stateful = function __lightitup_render_stateful(so
 
 globalThis.__lightitup_dispatch = function __lightitup_dispatch(sources, theme, config, state, cbId, payload) {
   globalThis.__lightitup_action_queue = [];
+  globalThis.__lightitup_frame = globalThis.__lightitup_frame || { time: 0, dt: 0, index: 0 };
   __runWidgetPass(sources, theme, config, state);
   // Reset logs after hydrating closures so replay logs don't duplicate pre-click output.
   globalThis.__lightitup_logs = [];

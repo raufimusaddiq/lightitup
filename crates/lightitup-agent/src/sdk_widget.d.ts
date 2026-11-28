@@ -318,10 +318,42 @@ export interface Mesh3dSpec extends Transform3D, Material3D {
   tube?: number;
   /** Ring inner radius. */
   innerRadius?: number;
+  /** glTF animation clip name (or numeric index string). */
+  animation?: string;
+  /** Explicit glTF animation time in seconds (defaults to Scene3d.time when animation is set). */
+  animationTime?: number;
+  /** Playback speed multiplier for glTF animations (default 1.0). */
+  animationSpeed?: number;
+  /** Loop glTF animation clip when exceeding duration (default true). */
+  animationLoop?: boolean;
+  /** Morph target weights overriding glTF defaults. */
+  morphWeights?: number[];
+  /** Per-mesh 3D raycast click handler (receives PickHit3D + click coordinates). */
+  onClick?: (ev: PickHit3D & { x: number; y: number; key?: string }) => void;
+  /** Per-mesh 3D raycast hover handler (`hit` is null on leave). */
+  onHover?: (ev: { hit: PickHit3D | null; x: number; y: number; key?: string }) => void;
   /** Default false (three.js). Needs a light with castShadow. */
   castShadow?: boolean;
   /** Default false (three.js). */
   receiveShadow?: boolean;
+}
+
+export interface Frame3D {
+  /** Elapsed widget animation seconds. */
+  time: number;
+  /** Step delta seconds (~0.0167 at 60fps). */
+  dt: number;
+  /** Monotonic 0-based frame counter. */
+  index: number;
+}
+
+export interface PickHit3D {
+  key?: string;
+  meshIndex: number;
+  instanceIndex?: number;
+  distance: number;
+  point: Vec3;
+  normal: Vec3;
 }
 
 export interface Light3dSpec {
@@ -400,6 +432,14 @@ export interface Geometry3D {
 }
 
 export interface Scene3dSpec {
+  /** Enable 60fps 3D animation loop for this scene (uniform `time` fast path if draw takes 1 arg, or JS re-eval if `draw(ctx, frame)`). */
+  animate?: boolean;
+  /** Optional FPS cap (1..=60). Defaults to 60. */
+  fps?: number;
+  /** Explicit shader/animation timestamp in seconds. */
+  time?: number;
+  /** Built-in left-drag yaw/pitch orbit and scroll-wheel zoom around camera.target. */
+  orbit?: boolean;
   /** null = transparent desktop behind the scene. */
   clearColor?: string | null;
   ambientColor?: string;
@@ -480,6 +520,10 @@ export interface CanvasContext3D {
   bloom(opts?: NonNullable<Scene3dSpec["bloom"]>): void;
   toneMapping(mode: NonNullable<Scene3dSpec["toneMapping"]>): void;
   exposure(value: number): void;
+  /** Enables/configures the 60fps animation loop (`true`, `false`, or `{ fps?: number; time?: number }`). */
+  animate(enabled?: boolean | { fps?: number; time?: number }): void;
+  /** Enables built-in drag/scroll orbit camera around `camera.target`. */
+  orbit(enabled?: boolean): void;
   /** Fullscreen WGSL background layer (same contract as `<shader>`: uniform `u: LightItUpUniforms { resolution_time: vec4<f32>(w,h,time,aspect), params0, params1, fft: array<vec4<f32>,4> }`, helper `fft_band(idx)`, input `in: VsOut { uv, ndc }`; pass a fragment body returning `vec4<f32>` or a full `@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32>`). */
   shader(wgsl: string, opts?: { time?: number; uniforms?: number[]; audioBands?: number[] }): void;
   /** Widget pixel (x right, y down, needs width/height props) → world point on the plane through
@@ -532,7 +576,17 @@ declare global {
       span: BaseElementProps;
       p: BaseElementProps;
       canvas: BaseElementProps & { width: number; height: number; draw: (ctx: CanvasContext2D) => void };
-      canvas3d: BaseElementProps & { width: number; height: number; draw: (ctx: CanvasContext3D) => void };
+      canvas3d: BaseElementProps & {
+        width: number;
+        height: number;
+        animate?: boolean | { fps?: number };
+        fps?: number;
+        time?: number;
+        orbit?: boolean;
+        onMeshClick?: (ev: { hit: PickHit3D | null; x?: number; y?: number; key?: string }) => void;
+        onMeshHover?: (ev: { hit: PickHit3D | null; x?: number; y?: number; key?: string }) => void;
+        draw: (ctx: CanvasContext3D, frame: Frame3D) => void;
+      };
       scene3d: BaseElementProps & Scene3dSpec & { width: number; height: number };
       shader: BaseElementProps & { width: number; height: number; wgsl: string; time?: number; uniforms?: number[]; audioBands?: number[] };
       /** Path string in `d` (preferred) or `path`; stroke/fill/strokeWidth live on `style`. */

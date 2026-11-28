@@ -7,7 +7,7 @@ use lightitup_protocol::{
     WallpaperPalette, decode_b64,
 };
 use png::{BitDepth, ColorType, Encoder};
-use windows::Win32::Foundation::{GENERIC_READ, HMODULE, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11Device1, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -46,7 +47,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Gdi::{AddFontResourceExW, FR_PRIVATE, RemoveFontResourceExW};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
@@ -62,6 +63,29 @@ use crate::RenderError;
 use crate::color::{PaintFill, Rgba, parse_box_shadow, parse_paint};
 use crate::layout::{ComputedLayout, ResolvedNode, TextMeasurer};
 
+struct SharedD2d3dSlot {
+    w: u32,
+    h: u32,
+    wgpu_tex: wgpu::Texture,
+    wgpu_view: wgpu::TextureView,
+    _d3d11_tex: ID3D11Texture2D,
+    d2d_bmp: ID2D1Bitmap1,
+}
+
+#[derive(Default)]
+struct SharedNodeSlots {
+    pair: [Option<SharedD2d3dSlot>; 2],
+    next: usize,
+    used: u64,
+}
+
+#[derive(Default)]
+struct Shared3dCache {
+    slots: std::collections::HashMap<usize, SharedNodeSlots>,
+    clock: u64,
+    disabled: bool,
+}
+
 pub struct D2dHeadlessRenderer {
     _d3d_device: ID3D11Device,
     d2d_factory: ID2D1Factory1,
@@ -71,11 +95,13 @@ pub struct D2dHeadlessRenderer {
     dwrite_factory: IDWriteFactory,
     wic_factory: Option<IWICImagingFactory>,
     wgpu_3d: std::sync::Mutex<Option<crate::wgpu_3d::Wgpu3dRenderer>>,
+    shared_3d: std::sync::Mutex<Shared3dCache>,
     diagnostics: std::sync::Mutex<Vec<lightitup_protocol::Diagnostic>>,
     stats3d: std::sync::Mutex<Option<lightitup_protocol::Render3dStats>>,
     gpu3d_disabled: bool,
     driver_kind: String,
     adapter_name: Option<String>,
+    adapter_luid: Option<(u32, i32)>,
 }
 
 pub(crate) struct MultithreadGuard<'a>(&'a ID2D1Multithread);
@@ -101,20 +127,23 @@ impl D2dHeadlessRenderer {
 
         let (d3d_device, driver_kind) = create_d3d11_device()?;
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-        let adapter_name = unsafe {
+        let adapter_desc = unsafe {
             dxgi_device
                 .GetAdapter()
                 .ok()
                 .and_then(|a: IDXGIAdapter| a.GetDesc().ok())
-                .map(|desc| {
-                    let len = desc
-                        .Description
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(desc.Description.len());
-                    String::from_utf16_lossy(&desc.Description[..len])
-                })
         };
+        let adapter_luid = adapter_desc
+            .as_ref()
+            .map(|desc| (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart));
+        let adapter_name = adapter_desc.map(|desc| {
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            String::from_utf16_lossy(&desc.Description[..len])
+        });
 
         // SAFETY: Multi-threaded Direct2D factory & device creation over valid DXGI device.
         let d2d_factory: ID2D1Factory1 =
@@ -137,34 +166,152 @@ impl D2dHeadlessRenderer {
             dwrite_factory,
             wic_factory,
             wgpu_3d: std::sync::Mutex::new(None),
+            shared_3d: std::sync::Mutex::new(Shared3dCache::default()),
             diagnostics: std::sync::Mutex::new(Vec::new()),
             stats3d: std::sync::Mutex::new(None),
             gpu3d_disabled: false,
             driver_kind,
             adapter_name,
+            adapter_luid,
         })
+    }
+
+    fn push_gpu_unavailable(&self, why: String) {
+        if let Ok(mut d) = self.diagnostics.lock() {
+            d.push(
+                lightitup_protocol::Diagnostic::error("gpu_unavailable", format!("3D rendering is unavailable: {why}"))
+                    .with_hint("check `lightitup doctor` (gpu3d); the rest of the widget still renders"),
+            );
+        }
+    }
+
+    fn render_3d_node_shared(
+        &self,
+        node_idx: usize,
+        scene: &lightitup_protocol::Scene3dSpec,
+        w: u32,
+        h: u32,
+    ) -> Result<Option<ID2D1Bitmap1>, RenderError> {
+        if self.gpu3d_disabled {
+            self.push_gpu_unavailable("disabled".into());
+            return Ok(None);
+        }
+        let mut wgpu_slot = self
+            .wgpu_3d
+            .lock()
+            .map_err(|_| RenderError::Message("wgpu_3d mutex poisoned".into()))?;
+        let mut shared = self
+            .shared_3d
+            .lock()
+            .map_err(|_| RenderError::Message("shared_3d mutex poisoned".into()))?;
+        if shared.disabled {
+            return Ok(None);
+        }
+        if wgpu_slot.is_none() {
+            match crate::wgpu_3d::Wgpu3dRenderer::new_with_luid(self.adapter_luid) {
+                Ok(r) => *wgpu_slot = Some(r),
+                Err(e) => {
+                    self.push_gpu_unavailable(e.to_string());
+                    return Ok(None);
+                }
+            }
+        }
+        let w3d = wgpu_slot.as_mut().expect("3d renderer");
+
+        shared.clock += 1;
+        let tick = shared.clock;
+        if !shared.slots.contains_key(&node_idx) && shared.slots.len() >= 32
+            && let Some(old) = shared.slots.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| *k)
+        {
+            shared.slots.remove(&old);
+        }
+        let node_slots = shared.slots.entry(node_idx).or_default();
+        node_slots.used = tick;
+        let slot_i = node_slots.next & 1;
+        node_slots.next ^= 1;
+
+        let needs_create = node_slots.pair[slot_i]
+            .as_ref()
+            .is_none_or(|s| s.w != w || s.h != h);
+        if needs_create {
+            let create_res = (|| -> Result<SharedD2d3dSlot, RenderError> {
+                let (wgpu_tex, wgpu_view, handle) = w3d.create_shared_dx12_target(w, h)?;
+                let open_res = (|| -> Result<(ID3D11Texture2D, ID2D1Bitmap1), RenderError> {
+                    let d3d11_1: ID3D11Device1 = self._d3d_device.cast()?;
+                    let d3d11_tex: ID3D11Texture2D = unsafe { d3d11_1.OpenSharedResource1(handle)? };
+                    let dxgi_surface: IDXGISurface = d3d11_tex.cast()?;
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: ManuallyDrop::new(None),
+                    };
+                    let d2d_bmp = unsafe {
+                        self.d2d_ctx
+                            .CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props))?
+                    };
+                    Ok((d3d11_tex, d2d_bmp))
+                })();
+                // SAFETY: Close NT handle immediately after OpenSharedResource1 completes or fails.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                let (d3d11_tex, d2d_bmp) = open_res?;
+                Ok(SharedD2d3dSlot {
+                    w,
+                    h,
+                    wgpu_tex,
+                    wgpu_view,
+                    _d3d11_tex: d3d11_tex,
+                    d2d_bmp,
+                })
+            })();
+            match create_res {
+                Ok(entry) => node_slots.pair[slot_i] = Some(entry),
+                Err(_) => {
+                    shared.disabled = true;
+                    shared.slots.clear();
+                    return Ok(None);
+                }
+            }
+        }
+        let entry = node_slots.pair[slot_i].as_ref().expect("shared slot initialized");
+        match w3d.render_scene_into_shared(scene, w, h, &entry.wgpu_tex, &entry.wgpu_view) {
+            Ok((diags, stats)) => {
+                self.record_stats3d(stats);
+                if let Ok(mut d) = self.diagnostics.lock() {
+                    d.extend(diags);
+                }
+                Ok(Some(entry.d2d_bmp.clone()))
+            }
+            Err(e) => {
+                *wgpu_slot = None;
+                shared.slots.clear();
+                self.push_gpu_unavailable(e.to_string());
+                Ok(None)
+            }
+        }
     }
 
     /// Renders one `Canvas3d` scene. A missing/lost GPU becomes a `gpu_unavailable` diagnostic and
     /// `None` (the node draws nothing) so the rest of the 2D widget still renders.
     fn render_3d_node(&self, scene: &lightitup_protocol::Scene3dSpec, w: u32, h: u32) -> Result<Option<Vec<u8>>, RenderError> {
-        let unavailable = |why: String| {
-            if let Ok(mut d) = self.diagnostics.lock() {
-                d.push(
-                    lightitup_protocol::Diagnostic::error("gpu_unavailable", format!("3D rendering is unavailable: {why}"))
-                        .with_hint("check `lightitup doctor` (gpu3d); the rest of the widget still renders"),
-                );
-            }
-            Ok(None)
-        };
         if self.gpu3d_disabled {
-            return unavailable("disabled".into());
+            self.push_gpu_unavailable("disabled".into());
+            return Ok(None);
         }
         let mut slot = self.wgpu_3d.lock().map_err(|_| RenderError::Message("wgpu_3d mutex poisoned".into()))?;
         if slot.is_none() {
-            match crate::wgpu_3d::Wgpu3dRenderer::new() {
+            match crate::wgpu_3d::Wgpu3dRenderer::new_with_luid(self.adapter_luid) {
                 Ok(r) => *slot = Some(r),
-                Err(e) => return unavailable(e.to_string()),
+                Err(e) => {
+                    self.push_gpu_unavailable(e.to_string());
+                    return Ok(None);
+                }
             }
         }
         match slot.as_mut().expect("3d renderer").render_scene(scene, w, h) {
@@ -178,7 +325,8 @@ impl D2dHeadlessRenderer {
             Err(e) => {
                 // Device lost or similar: drop the renderer so the next frame recreates it.
                 *slot = None;
-                unavailable(e.to_string())
+                self.push_gpu_unavailable(e.to_string());
+                Ok(None)
             }
         }
     }
@@ -274,12 +422,13 @@ impl D2dHeadlessRenderer {
     }
 
     /// Paints `layout` into an existing GPU `ID2D1Bitmap1` without allocating a new GPU texture.
+    #[cfg(test)]
     pub(crate) fn paint_into_gpu_bitmap(
         &self,
         target: &ID2D1Bitmap1,
         layout: &ComputedLayout,
     ) -> Result<(), RenderError> {
-        self.paint_into_gpu_bitmap_scaled(target, layout, 1.0)
+        self.paint_into_gpu_bitmap_inner(target, layout, 1.0, true)
     }
 
     /// Paints `layout` into an existing GPU `ID2D1Bitmap1` scaled uniformly by `scale`.
@@ -290,6 +439,16 @@ impl D2dHeadlessRenderer {
         target: &ID2D1Bitmap1,
         layout: &ComputedLayout,
         scale: f32,
+    ) -> Result<(), RenderError> {
+        self.paint_into_gpu_bitmap_inner(target, layout, scale, true)
+    }
+
+    fn paint_into_gpu_bitmap_inner(
+        &self,
+        target: &ID2D1Bitmap1,
+        layout: &ComputedLayout,
+        scale: f32,
+        allow_zero_copy: bool,
     ) -> Result<(), RenderError> {
         let scale = if scale.is_finite() && scale > 0.01 {
             scale
@@ -318,7 +477,7 @@ impl D2dHeadlessRenderer {
             self.d2d_ctx.SetTransform(&xform);
         }
 
-        let paint_res = self.paint_node(layout, layout.root_idx, 1.0);
+        let paint_res = self.paint_node(layout, layout.root_idx, 1.0, scale, allow_zero_copy);
         unsafe {
             self.d2d_ctx.SetTransform(&identity);
         }
@@ -328,6 +487,9 @@ impl D2dHeadlessRenderer {
         }
         paint_res?;
         end_res?;
+        if allow_zero_copy && let Ok(ctx) = unsafe { self._d3d_device.GetImmediateContext() } {
+            unsafe { ctx.Flush() };
+        }
         Ok(())
     }
 
@@ -339,7 +501,7 @@ impl D2dHeadlessRenderer {
         let width = layout.width.ceil().max(1.0) as u32;
         let height = layout.height.ceil().max(1.0) as u32;
         let target = self.create_gpu_bitmap(width, height)?;
-        self.paint_into_gpu_bitmap(&target, layout)?;
+        self.paint_into_gpu_bitmap_inner(&target, layout, 1.0, false)?;
         Ok((target, width, height))
     }
 
@@ -451,7 +613,7 @@ impl D2dHeadlessRenderer {
             }
         }
 
-        let paint_res = self.paint_node(layout, layout.root_idx, 1.0);
+        let paint_res = self.paint_node(layout, layout.root_idx, 1.0, 1.0, false);
         let end_res = unsafe { self.d2d_ctx.EndDraw(None, None) };
         unsafe {
             self.d2d_ctx.SetTarget(None);
@@ -683,6 +845,8 @@ impl D2dHeadlessRenderer {
         layout: &ComputedLayout,
         idx: usize,
         parent_opacity: f32,
+        scale: f32,
+        allow_zero_copy: bool,
     ) -> Result<(), RenderError> {
         let n = &layout.nodes[idx];
         if n.style.display.as_deref() == Some("none") {
@@ -825,7 +989,7 @@ impl D2dHeadlessRenderer {
 
                 let mut res = Ok(());
                 for &child_idx in &n.children {
-                    if let Err(e) = self.paint_node(layout, child_idx, opacity) {
+                    if let Err(e) = self.paint_node(layout, child_idx, opacity, scale, allow_zero_copy) {
                         res = Err(e);
                         break;
                     }
@@ -1129,76 +1293,90 @@ impl D2dHeadlessRenderer {
                 if let Some(scene) = &n.node.scene3d
                     && n.width >= 1.0
                     && n.height >= 1.0
-                    && let Some(bgra) = self.render_3d_node(
-                        scene,
-                        n.width.ceil().clamp(1.0, 4096.0) as u32,
-                        n.height.ceil().clamp(1.0, 4096.0) as u32,
-                    )?
                 {
-                    let w_px = n.width.ceil().clamp(1.0, 4096.0) as u32;
-                    let h_px = n.height.ceil().clamp(1.0, 4096.0) as u32;
-                    let props = D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                        colorContext: ManuallyDrop::new(None),
+                    let w_px = (n.width * scale).ceil().clamp(1.0, 4096.0) as u32;
+                    let h_px = (n.height * scale).ceil().clamp(1.0, 4096.0) as u32;
+                    let create_cpu_bmp = |bgra: &[u8]| -> Result<ID2D1Bitmap1, RenderError> {
+                        let props = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                            colorContext: ManuallyDrop::new(None),
+                        };
+                        let size = D2D_SIZE_U {
+                            width: w_px,
+                            height: h_px,
+                        };
+                        // SAFETY: `bgra` contains `w_px * h_px * 4` valid premultiplied BGRA bytes.
+                        Ok(unsafe {
+                            self.d2d_ctx.CreateBitmap(
+                                size,
+                                Some(bgra.as_ptr() as *const _),
+                                w_px * 4,
+                                &props,
+                            )?
+                        })
                     };
-                    let size = D2D_SIZE_U {
-                        width: w_px,
-                        height: h_px,
-                    };
-                    // SAFETY: `bgra` contains `w_px * h_px * 4` valid premultiplied BGRA bytes.
-                    unsafe {
-                        let bmp = self.d2d_ctx.CreateBitmap(
-                            size,
-                            Some(bgra.as_ptr() as *const _),
-                            w_px * 4,
-                            &props,
-                        )?;
-                        if radius > 0.5 {
-                            let geom = self.d2d_factory.CreateRoundedRectangleGeometry(
-                                &D2D1_ROUNDED_RECT {
-                                    rect,
-                                    radiusX: radius,
-                                    radiusY: radius,
-                                },
-                            )?;
-                            let layer = self.d2d_ctx.CreateLayer(None)?;
-                            let mut params =
-                                windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-                                    contentBounds: rect,
-                                    geometricMask: ManuallyDrop::new(Some(geom.cast()?)),
-                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                    maskTransform: windows_numerics::Matrix3x2::identity(),
-                                    opacity: 1.0,
-                                    opacityBrush: ManuallyDrop::new(None),
-                                    layerOptions:
-                                        windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-                                };
-                            self.d2d_ctx.PushLayer(&params, &layer);
-                            self.d2d_ctx.DrawBitmap(
-                                &bmp,
-                                Some(&rect),
-                                opacity,
-                                D2D1_INTERPOLATION_MODE_LINEAR,
-                                None,
-                                None,
-                            );
-                            self.d2d_ctx.PopLayer();
-                            ManuallyDrop::drop(&mut params.geometricMask);
+                    let bmp_opt = if allow_zero_copy {
+                        if let Some(shared_bmp) = self.render_3d_node_shared(idx, scene, w_px, h_px)? {
+                            Some(shared_bmp)
+                        } else if let Some(bgra) = self.render_3d_node(scene, w_px, h_px)? {
+                            Some(create_cpu_bmp(&bgra)?)
                         } else {
-                            self.d2d_ctx.DrawBitmap(
-                                &bmp,
-                                Some(&rect),
-                                opacity,
-                                D2D1_INTERPOLATION_MODE_LINEAR,
-                                None,
-                                None,
-                            );
+                            None
+                        }
+                    } else if let Some(bgra) = self.render_3d_node(scene, w_px, h_px)? {
+                        Some(create_cpu_bmp(&bgra)?)
+                    } else {
+                        None
+                    };
+                    if let Some(bmp) = bmp_opt {
+                        unsafe {
+                            if radius > 0.5 {
+                                let geom = self.d2d_factory.CreateRoundedRectangleGeometry(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect,
+                                        radiusX: radius,
+                                        radiusY: radius,
+                                    },
+                                )?;
+                                let layer = self.d2d_ctx.CreateLayer(None)?;
+                                let mut params =
+                                    windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
+                                        contentBounds: rect,
+                                        geometricMask: ManuallyDrop::new(Some(geom.cast()?)),
+                                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                        maskTransform: windows_numerics::Matrix3x2::identity(),
+                                        opacity: 1.0,
+                                        opacityBrush: ManuallyDrop::new(None),
+                                        layerOptions:
+                                            windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                                    };
+                                self.d2d_ctx.PushLayer(&params, &layer);
+                                self.d2d_ctx.DrawBitmap(
+                                    &bmp,
+                                    Some(&rect),
+                                    opacity,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                                self.d2d_ctx.PopLayer();
+                                ManuallyDrop::drop(&mut params.geometricMask);
+                            } else {
+                                self.d2d_ctx.DrawBitmap(
+                                    &bmp,
+                                    Some(&rect),
+                                    opacity,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -2567,6 +2745,38 @@ mod tests {
         assert!(renderer.take_stats3d().is_none(), "take_stats3d drains");
         let d = renderer.take_diagnostics();
         assert!(d.iter().all(|d| d.code == "frame_blown_out"), "{d:?}");
+    }
+
+    #[test]
+    fn renders_scaled_canvas3d_via_gpu_bitmap() {
+        let renderer = D2dHeadlessRenderer::new().expect("D2D renderer");
+        let root = WidgetNode {
+            kind: NodeKind::Canvas3d,
+            width: Some(128.0),
+            height: Some(128.0),
+            scene3d: Some(lightitup_protocol::Scene3dSpec {
+                lights: vec![lightitup_protocol::Light3dSpec { intensity: 3.0, ..Default::default() }],
+                meshes: vec![lightitup_protocol::Mesh3dSpec {
+                    primitive: "sphere".into(),
+                    color: "#7aa2f7".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let layout = crate::compute_layout(&root, 128.0, 128.0, &renderer).unwrap();
+        let bmp = renderer.create_gpu_bitmap(256, 256).expect("2x gpu bitmap");
+        renderer
+            .paint_into_gpu_bitmap_scaled(&bmp, &layout, 2.0)
+            .expect("2x scaled paint with zero-copy 3D");
+        let png = renderer.encode_target_bitmap_to_png(&bmp, 256, 256).expect("png");
+        let dec = png::Decoder::new(Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let lit = buf.chunks_exact(4).filter(|p| p[3] > 200).count();
+        assert!(lit > 1600, "expected 2x native-res 3D pixels, got {lit}");
     }
 
     fn canvas3d_with_text(w: f32, h: f32) -> WidgetNode {

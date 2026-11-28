@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use lightitup_protocol::WidgetNode;
+use lightitup_protocol::{Frame3dInfo, WidgetNode};
 use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Runtime};
 use serde::{Deserialize, Serialize};
@@ -80,8 +80,29 @@ pub fn render_js_widget(
     widget_config: &Value,
     cfg: &JsRenderConfig,
 ) -> Result<JsRenderOutput, RuntimeError> {
+    render_js_widget_with_frame(source_code, sources, theme, widget_config, None, cfg)
+}
+
+/// Executes a TSX/JSX/JS widget with an explicit 3D animation `Frame3dInfo` tick.
+pub fn render_js_widget_with_frame(
+    source_code: &str,
+    sources: &BTreeMap<String, Value>,
+    theme: &Value,
+    widget_config: &Value,
+    frame: Option<Frame3dInfo>,
+    cfg: &JsRenderConfig,
+) -> Result<JsRenderOutput, RuntimeError> {
     let transpiled = transpile_tsx(source_code, &cfg.entry_name)?;
-    render_pretranspiled_js_widget(&transpiled, sources, theme, widget_config, cfg)
+    eval_js_inner(
+        &transpiled,
+        sources,
+        theme,
+        widget_config,
+        &JsWidgetState::default(),
+        None,
+        frame,
+        cfg,
+    )
 }
 
 /// Executes pre-transpiled ES2020 JavaScript inside a confined QuickJS-NG VM with memory & CPU
@@ -100,6 +121,7 @@ pub fn render_pretranspiled_js_widget(
         widget_config,
         &JsWidgetState::default(),
         None,
+        None,
         cfg,
     )
 }
@@ -113,7 +135,16 @@ pub fn render_pretranspiled_js_widget_stateful(
     state: &JsWidgetState,
     cfg: &JsRenderConfig,
 ) -> Result<JsRenderOutput, RuntimeError> {
-    eval_js_inner(transpiled, sources, theme, widget_config, state, None, cfg)
+    eval_js_inner(
+        transpiled,
+        sources,
+        theme,
+        widget_config,
+        state,
+        None,
+        None,
+        cfg,
+    )
 }
 
 /// Invokes a widget UI closure (`onClick`, `onWheel`, `onDrag`, `onChange`, `onHover`) inside
@@ -136,6 +167,7 @@ pub fn dispatch_js_event(
         widget_config,
         state,
         Some((cb_id, payload)),
+        None,
         cfg,
     )
 }
@@ -207,6 +239,7 @@ fn run_vm_pass(
     widget_config: &Value,
     state: &JsWidgetState,
     dispatch: Option<(&str, &Value)>,
+    frame: Option<Frame3dInfo>,
     timeout_ms: u64,
     memory_limit_bytes: usize,
     force_gc: bool,
@@ -234,6 +267,10 @@ fn run_vm_pass(
             "ephemeral": if state.ephemeral.is_object() { &state.ephemeral } else { &empty },
             "persisted": if state.persisted.is_object() { &state.persisted } else { &empty },
         }))?;
+        let frame_json = match frame {
+            Some(f) => serde_json::to_string(&f)?,
+            None => "null".to_string(),
+        };
 
         let invoke = if let Some((cb_id, payload)) = dispatch {
             let cb_json = serde_json::to_string(cb_id)?;
@@ -243,7 +280,7 @@ fn run_vm_pass(
             )
         } else {
             format!(
-                "globalThis.__lightitup_logs = []; globalThis.__lightitup_render_stateful({sources_json}, {theme_json}, {config_json}, {state_json})"
+                "globalThis.__lightitup_logs = []; globalThis.__lightitup_render_stateful({sources_json}, {theme_json}, {config_json}, {state_json}, {frame_json})"
             )
         };
 
@@ -292,6 +329,7 @@ fn eval_js_inner(
     widget_config: &Value,
     state: &JsWidgetState,
     dispatch: Option<(&str, &Value)>,
+    frame: Option<Frame3dInfo>,
     cfg: &JsRenderConfig,
 ) -> Result<JsRenderOutput, RuntimeError> {
     let (rt, ctx, timed_out) = init_vm_context(transpiled, cfg)?;
@@ -305,6 +343,7 @@ fn eval_js_inner(
         widget_config,
         state,
         dispatch,
+        frame,
         cfg.timeout_ms,
         cfg.memory_limit_bytes,
         true,
@@ -320,6 +359,7 @@ enum PoolJob {
         widget_config: Value,
         state: JsWidgetState,
         dispatch: Option<(String, Value)>,
+        frame: Option<Frame3dInfo>,
         cfg: JsRenderConfig,
         reply: mpsc::SyncSender<Result<JsRenderOutput, RuntimeError>>,
     },
@@ -370,6 +410,7 @@ impl JsWidgetPool {
                             widget_config,
                             state,
                             dispatch,
+                            frame,
                             cfg,
                             reply,
                         } => {
@@ -417,6 +458,7 @@ impl JsWidgetPool {
                                     &widget_config,
                                     &state,
                                     dispatch.as_ref().map(|(c, v)| (c.as_str(), v)),
+                                    frame,
                                     cfg.timeout_ms,
                                     cfg.memory_limit_bytes,
                                     force_gc,
@@ -449,6 +491,32 @@ impl JsWidgetPool {
         dispatch: Option<(&str, &Value)>,
         cfg: &JsRenderConfig,
     ) -> Result<JsRenderOutput, RuntimeError> {
+        self.eval_widget_with_frame(
+            widget_id,
+            transpiled,
+            sources,
+            theme,
+            widget_config,
+            state,
+            dispatch,
+            None,
+            cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_widget_with_frame(
+        &self,
+        widget_id: &str,
+        transpiled: &str,
+        sources: &BTreeMap<String, Value>,
+        theme: &Value,
+        widget_config: &Value,
+        state: &JsWidgetState,
+        dispatch: Option<(&str, &Value)>,
+        frame: Option<Frame3dInfo>,
+        cfg: &JsRenderConfig,
+    ) -> Result<JsRenderOutput, RuntimeError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job = PoolJob::Eval {
             widget_id: widget_id.to_string(),
@@ -458,6 +526,7 @@ impl JsWidgetPool {
             widget_config: widget_config.clone(),
             state: state.clone(),
             dispatch: dispatch.map(|(c, v)| (c.to_string(), v.clone())),
+            frame,
             cfg: cfg.clone(),
             reply: reply_tx,
         };
@@ -1057,5 +1126,86 @@ export default function ThreeD() {
         assert_eq!(ring.key.as_deref(), Some("halo"));
         assert_eq!(ring.inner_radius, Some(0.3));
         assert_eq!(ring.radius, Some(0.7));
+    }
+
+    #[test]
+    fn canvas3d_frame_and_picking_handler_routing() {
+        let src = r#"
+          export default function App() {
+            const [canvasHit, setCanvasHit] = useState("none");
+            const [meshHit, setMeshHit] = useState("none");
+            return (
+              <canvas3d
+                width={200}
+                height={100}
+                animate
+                fps={30}
+                orbit
+                onMeshClick={(ev) => setCanvasHit("canvas:" + (ev.hit?.key ?? "miss"))}
+                draw={(ctx, frame) => {
+                  ctx.camera([0, 0, 5], [0, 0, 0]);
+                  ctx.box({
+                    key: "cube",
+                    position: [frame.time, 0, 0],
+                    onClick: (ev) => setMeshHit("mesh:" + ev.key),
+                  });
+                }}
+              />
+            );
+          }
+        "#;
+        let transpiled = transpile_tsx(src, "widget.tsx").unwrap();
+        let pool = JsWidgetPool::new();
+        let out = pool
+            .eval_widget_with_frame(
+                "pick-test",
+                &transpiled,
+                &BTreeMap::new(),
+                &json!({}),
+                &json!({}),
+                &JsWidgetState::default(),
+                None,
+                Some(Frame3dInfo { time: 1.5, dt: 0.016, index: 3 }),
+                &JsRenderConfig::default(),
+            )
+            .unwrap();
+        let scene = out.tree.scene3d.as_ref().expect("scene3d emitted");
+        assert!(scene.animate);
+        assert_eq!(scene.fps, Some(30));
+        assert!(scene.js_animated);
+        assert!(scene.orbit);
+        assert!(scene.pickable);
+        assert!((scene.meshes[0].position[0] - 1.5).abs() < 1e-4);
+
+        let cb_id = out
+            .tree
+            .handlers
+            .on_click
+            .as_deref()
+            .and_then(|s| s.strip_prefix("cb:"))
+            .expect("onClick callback");
+        let after = pool
+            .eval_widget_with_frame(
+                "pick-test",
+                &transpiled,
+                &BTreeMap::new(),
+                &json!({}),
+                &json!({}),
+                &out.state,
+                Some((
+                    cb_id,
+                    &json!({
+                        "x": 100.0,
+                        "y": 50.0,
+                        "hit": { "key": "cube", "meshIndex": 0, "distance": 4.0, "point": [0, 0, 0.5], "normal": [0, 0, 1] }
+                    }),
+                )),
+                Some(Frame3dInfo { time: 1.5, dt: 0.016, index: 4 }),
+                &JsRenderConfig::default(),
+            )
+            .unwrap();
+        let persisted_ephemeral = serde_json::to_string(&after.state.ephemeral).unwrap();
+        assert!(persisted_ephemeral.contains("canvas:cube"), "{persisted_ephemeral}");
+        assert!(persisted_ephemeral.contains("mesh:cube"), "{persisted_ephemeral}");
     }
 }

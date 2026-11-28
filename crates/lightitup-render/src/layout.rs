@@ -42,6 +42,7 @@ pub struct NodeHitRegion {
     pub height: f32,
     pub key: Option<String>,
     pub interactive: bool,
+    pub pickable: bool,
 }
 
 /// Active pointer interaction keys for resolving `_hover` and `_active` style overlays.
@@ -72,7 +73,20 @@ impl ComputedLayout {
         let Some(node) = self.nodes.get(idx) else {
             return;
         };
+        let pickable = matches!(node.node.kind, NodeKind::Canvas3d)
+            && node
+                .node
+                .scene3d
+                .as_ref()
+                .is_some_and(|s| s.pickable);
+        let interactive_3d = matches!(node.node.kind, NodeKind::Canvas3d)
+            && node
+                .node
+                .scene3d
+                .as_ref()
+                .is_some_and(|s| s.orbit || s.pickable);
         let interactive = matches!(node.node.kind, NodeKind::Slider | NodeKind::TextInput)
+            || interactive_3d
             || node.node.handlers.on_click.is_some()
             || node.node.handlers.on_wheel.is_some()
             || node.node.handlers.on_hover.is_some()
@@ -107,6 +121,7 @@ impl ComputedLayout {
                 height: node.height,
                 key: node.node.key.clone(),
                 interactive,
+                pickable,
             });
         }
 

@@ -17,6 +17,7 @@ lightitup-render = { path = "../lightitup-render" }
 lightitup-runtime = { path = "../lightitup-runtime" }
 lightitup-sources = { path = "../lightitup-sources" }
 lightitup-win = { path = "../lightitup-win" }
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

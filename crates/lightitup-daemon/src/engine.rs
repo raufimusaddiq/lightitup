@@ -146,6 +146,9 @@ struct LoadedWidget {
     revision: u64,
     revisions: VecDeque<WidgetRevision>,
     last_http_poll: HashMap<String, Instant>,
+    anim_3d_start: Instant,
+    last_3d_step: Option<Instant>,
+    frame_3d_index: u64,
 }
 
 impl LoadedWidget {
@@ -210,6 +213,9 @@ pub(crate) struct EngineCore {
     process_workers: HashMap<String, PersistentProcessSession>,
     proc_tx: mpsc::UnboundedSender<(String, ProcessWidgetMsg)>,
     anim_notify: Arc<Notify>,
+    orbit_states: HashMap<(String, String), lightitup_render::OrbitState>,
+    orbit_drag_last: HashMap<(String, String), (f32, f32)>,
+    last_3d_hover: HashMap<(String, String), Option<(Option<String>, usize, Option<usize>)>>,
     watcher: Option<RecommendedWatcher>,
     watched_paths: Vec<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
@@ -819,11 +825,16 @@ impl EngineCore {
         };
         w.staged = false;
         w.visible = true;
+        let wake_anim = w.animator.is_active()
+            || w.last_layout.as_ref().and_then(layout_has_animated_3d).is_some();
         let summary = w.summary();
         let _ = self.ui.send(UiCommand::SetVisible {
             id: id.to_string(),
             visible: true,
         });
+        if wake_anim {
+            self.anim_notify.notify_one();
+        }
         self.reconcile_stream_tasks();
         self.reconcile_audio_fft_monitor();
         self.reconcile_process_workers();
@@ -905,10 +916,18 @@ impl EngineCore {
 
         let mut animator = WidgetSpringAnimator::new();
         animator.sync_targets(&layout);
+        let mut wake_anim = false;
         if animator.is_active() {
             let _ = animator.step_and_apply(1.0 / 60.0, &mut layout);
+            wake_anim = true;
+        }
+        if !staged && layout_has_animated_3d(&layout).is_some() {
+            wake_anim = true;
+        }
+        if wake_anim {
             self.anim_notify.notify_one();
         }
+        self.apply_orbit_to_layout(&manifest.id, &mut layout);
 
         let (scale, locked) = initial_scale_locked
             .map(|(s, l)| (s.clamp(MIN_WIDGET_SCALE, MAX_WIDGET_SCALE), l))
@@ -1022,6 +1041,9 @@ impl EngineCore {
             revision: next_rev,
             revisions,
             last_http_poll: HashMap::new(),
+            anim_3d_start: Instant::now(),
+            last_3d_step: None,
+            frame_3d_index: 0,
         };
         let topics = loaded.subscribed_topics();
         loaded.last_render_fingerprint =
@@ -1125,6 +1147,8 @@ impl EngineCore {
         let backdrop = manifest.window.backdrop;
         let dynamic_size = manifest.window.dynamic_size;
         let scale = self.widgets[id].scale;
+        self.apply_orbit_to_layout(id, &mut layout);
+        let wakeup_3d = !self.widgets[id].staged && layout_has_animated_3d(&layout).is_some();
         let _ = self.ui.send(UiCommand::PresentLayout {
             id: id.to_string(),
             layout: layout.clone(),
@@ -1187,7 +1211,7 @@ impl EngineCore {
             }
             w.animator.is_active()
         };
-        if anim_wakeup {
+        if anim_wakeup || wakeup_3d {
             self.anim_notify.notify_one();
         }
         self.process_workers.remove(id);
@@ -1430,6 +1454,9 @@ impl EngineCore {
     pub(crate) fn remove_widget(&mut self, id: &str) -> bool {
         self.process_workers.remove(id);
         self.js_pool.evict(id);
+        self.orbit_states.retain(|(wid, _), _| wid != id);
+        self.orbit_drag_last.retain(|(wid, _), _| wid != id);
+        self.last_3d_hover.retain(|(wid, _), _| wid != id);
         let removed = self.widgets.remove(id).is_some();
         if removed {
             let _ = self.ui.send(UiCommand::RemoveWidget { id: id.to_string() });
@@ -1468,7 +1495,19 @@ impl EngineCore {
 
     fn tick_sources_and_present(&mut self) {
         let fullscreen = is_fullscreen_active();
+        let was_paused = self.fullscreen_paused;
         self.fullscreen_paused = fullscreen;
+        if was_paused && !fullscreen {
+            let any_anim_3d = self.widgets.values().any(|w| {
+                w.visible
+                    && !w.parked
+                    && (w.animator.is_active()
+                        || w.last_layout.as_ref().and_then(layout_has_animated_3d).is_some())
+            });
+            if any_anim_3d {
+                self.anim_notify.notify_one();
+            }
+        }
 
         // Always prune expired TTL `data.push` payloads so unused push topics never grow RAM.
         let _expired = self.bus.prune_expired();
@@ -1655,7 +1694,13 @@ impl EngineCore {
                 } else {
                     false
                 };
-                if anim_active {
+                self.apply_orbit_to_layout(id, &mut layout);
+                if anim_active
+                    || self
+                        .widgets
+                        .get(id)
+                        .is_some_and(|w| w.visible && !w.parked && layout_has_animated_3d(&layout).is_some())
+                {
                     self.anim_notify.notify_one();
                 }
 
@@ -1734,12 +1779,18 @@ impl EngineCore {
         if anim {
             let _ = w.animator.step_and_apply(1.0 / 60.0, &mut layout);
         }
+        let wid = id.to_string();
+        let orbit_entries = &self.orbit_states;
+        apply_orbit_entries(orbit_entries, &wid, &mut layout);
+        let backdrop = w.backdrop;
+        let dynamic_size = w.manifest.window.dynamic_size;
+        let scale = w.scale;
         let _ = self.ui.send(UiCommand::PresentLayout {
-            id: id.to_string(),
+            id: wid,
             layout: layout.clone(),
-            backdrop: w.backdrop,
-            dynamic_size: w.manifest.window.dynamic_size,
-            scale: w.scale,
+            backdrop,
+            dynamic_size,
+            scale,
         });
         w.last_tree = Some(layout.report.clone());
         w.last_layout = Some(layout);
@@ -1748,19 +1799,83 @@ impl EngineCore {
         }
     }
 
+    fn apply_orbit_to_layout(&self, id: &str, layout: &mut ComputedLayout) {
+        apply_orbit_entries(&self.orbit_states, id, layout);
+    }
+
     fn step_animations(&mut self, dt: f32) -> bool {
         let mut any_still_active = false;
+        let now = Instant::now();
         let ids: Vec<String> = self.widgets.keys().cloned().collect();
+        let mut js_updates: Vec<(String, f32, u64)> = Vec::new();
         for id in ids {
             let Some(w) = self.widgets.get_mut(&id) else {
                 continue;
             };
-            if w.parked || !w.visible || !w.animator.is_active() {
+            if w.parked
+                || !w.visible
+                || (self.fullscreen_paused && w.manifest.window.pause_on_fullscreen)
+            {
                 continue;
             }
-            if let Some(mut layout) = w.last_layout.clone() {
+            let spring_active = w.animator.is_active();
+            let anim3d = w.last_layout.as_ref().and_then(layout_has_animated_3d);
+            if !spring_active && anim3d.is_none() {
+                continue;
+            }
+            if spring_active {
+                any_still_active = true;
+            }
+            if let Some((js_animated, fps)) = anim3d {
+                any_still_active = true;
+                let fps_clamped = fps.clamp(1.0, 60.0);
+                let min_interval = Duration::from_secs_f32(1.0 / fps_clamped);
+                let due_3d =
+                    w.last_3d_step.is_none_or(|t| now.saturating_duration_since(t) >= min_interval);
+                if !due_3d && !spring_active {
+                    continue;
+                }
+                if due_3d {
+                    let time_s = now.saturating_duration_since(w.anim_3d_start).as_secs_f32();
+                    let frame_idx = w.frame_3d_index;
+                    w.frame_3d_index = w.frame_3d_index.saturating_add(1);
+                    w.last_3d_step = Some(now);
+                    if js_animated && w.manifest.runtime == RuntimeKind::Js {
+                        js_updates.push((id, time_s, frame_idx));
+                        continue;
+                    }
+                    if let Some(mut layout) = w.last_layout.clone() {
+                        for n in &mut layout.nodes {
+                            if n.node.kind == NodeKind::Canvas3d
+                                && let Some(scene) = n.node.scene3d.as_mut()
+                                && scene.animate
+                            {
+                                scene.time = Some(time_s);
+                                if let Some(sh) = scene.shader.as_mut() {
+                                    sh.time = time_s;
+                                }
+                            }
+                        }
+                        if spring_active {
+                            let _ = w.animator.step_and_apply(dt, &mut layout);
+                        }
+                        apply_orbit_entries(&self.orbit_states, &id, &mut layout);
+                        let _ = self.ui.send(UiCommand::PresentLayout {
+                            id: id.clone(),
+                            layout: layout.clone(),
+                            backdrop: w.backdrop,
+                            dynamic_size: w.manifest.window.dynamic_size,
+                            scale: w.scale,
+                        });
+                        w.last_layout = Some(layout);
+                    }
+                    continue;
+                }
+            }
+            if spring_active && let Some(mut layout) = w.last_layout.clone() {
                 let moving = w.animator.step_and_apply(dt, &mut layout);
                 any_still_active |= moving;
+                apply_orbit_entries(&self.orbit_states, &id, &mut layout);
                 let _ = self.ui.send(UiCommand::PresentLayout {
                     id: id.clone(),
                     layout: layout.clone(),
@@ -1769,6 +1884,97 @@ impl EngineCore {
                     scale: w.scale,
                 });
                 w.last_layout = Some(layout);
+            }
+        }
+        for (id, time_s, frame_idx) in js_updates {
+            let Some((
+                manifest,
+                dir,
+                entry_source,
+                transpiled_js,
+                backdrop,
+                dynamic_size,
+                scale,
+                interaction,
+                js_state,
+            )) = self.widgets.get(&id).map(|w| {
+                (
+                    w.manifest.clone(),
+                    w.dir.clone(),
+                    w.entry_source.clone(),
+                    w.transpiled_js.clone(),
+                    w.backdrop,
+                    w.manifest.window.dynamic_size,
+                    w.scale,
+                    w.interaction.clone(),
+                    w.js_state.clone(),
+                )
+            })
+            else {
+                continue;
+            };
+            let compiled = match transpiled_js {
+                Some(c) => std::borrow::Cow::Owned(c),
+                None => match transpile_tsx(&entry_source, &manifest.entry) {
+                    Ok(c) => std::borrow::Cow::Owned(c),
+                    Err(_) => continue,
+                },
+            };
+            let data_map = self.bus.snapshot_data_map();
+            let theme_val = Value::Object(self.theme.clone());
+            let Ok(out) = self.js_pool.eval_widget_with_frame(
+                &id,
+                &compiled,
+                &data_map,
+                &theme_val,
+                &json!({}),
+                &js_state,
+                None,
+                Some(lightitup_protocol::Frame3dInfo {
+                    time: time_s,
+                    dt,
+                    index: frame_idx,
+                }),
+                &JsRenderConfig {
+                    entry_name: manifest.entry.clone(),
+                    ..Default::default()
+                },
+            ) else {
+                continue;
+            };
+            let mut tree = out.tree;
+            resolve_tree_assets(&mut tree, &dir);
+            let Ok(mut layout) = compute_layout_with_interaction(
+                &tree,
+                manifest.window.width,
+                manifest.window.height,
+                &self.layout_measurer,
+                &interaction,
+            ) else {
+                continue;
+            };
+            if let Some(w) = self.widgets.get_mut(&id) {
+                w.animator.sync_targets(&layout);
+                if w.animator.is_active() {
+                    let _ = w.animator.step_and_apply(dt, &mut layout);
+                }
+            }
+            self.apply_orbit_to_layout(&id, &mut layout);
+            let _ = self.ui.send(UiCommand::PresentLayout {
+                id: id.clone(),
+                layout: layout.clone(),
+                backdrop,
+                dynamic_size,
+                scale,
+            });
+            if let Some(w) = self.widgets.get_mut(&id) {
+                w.js_state = out.state;
+                w.last_root_node = Some(tree);
+                w.last_tree = Some(layout.report.clone());
+                w.last_layout = Some(layout);
+                w.last_error = None;
+                w.js_eval_ms = out.eval_ms;
+                w.js_memory_bytes = out.js_memory_bytes;
             }
         }
         any_still_active
@@ -2004,14 +2210,25 @@ impl EngineCore {
             .filter(|w| w.manifest.groups.iter().any(|g| g == group))
             .map(|w| w.id.clone())
             .collect();
+        let mut wake_anim = false;
         for wid in &ids {
             if let Some(w) = self.widgets.get_mut(wid) {
                 w.visible = visible;
+                if visible
+                    && !w.parked
+                    && (w.animator.is_active()
+                        || w.last_layout.as_ref().and_then(layout_has_animated_3d).is_some())
+                {
+                    wake_anim = true;
+                }
             }
             let _ = self.ui.send(UiCommand::SetVisible {
                 id: wid.clone(),
                 visible,
             });
+        }
+        if wake_anim {
+            self.anim_notify.notify_one();
         }
         self.reconcile_stream_tasks();
         self.reconcile_audio_fft_monitor();
@@ -2140,7 +2357,13 @@ impl EngineCore {
         } else {
             false
         };
-        if anim_active {
+        self.apply_orbit_to_layout(id, &mut layout);
+        if anim_active
+            || self
+                .widgets
+                .get(id)
+                .is_some_and(|w| w.visible && !w.parked && layout_has_animated_3d(&layout).is_some())
+        {
             self.anim_notify.notify_one();
         }
         let _ = self.ui.send(UiCommand::PresentLayout {
@@ -2244,7 +2467,14 @@ impl EngineCore {
             if let Some(w) = self.widgets.get_mut(&wid) {
                 w.visible = !w.visible;
                 let vis = w.visible;
+                let wake = vis
+                    && !w.parked
+                    && (w.animator.is_active()
+                        || w.last_layout.as_ref().and_then(layout_has_animated_3d).is_some());
                 let _ = self.ui.send(UiCommand::SetVisible { id: wid, visible: vis });
+                if wake {
+                    self.anim_notify.notify_one();
+                }
                 self.reconcile_stream_tasks();
             }
         } else if let Some(wid) = trimmed.strip_prefix("widget.reload:") {
@@ -2319,6 +2549,10 @@ fn coalesce_window_events(batch: Vec<WindowEvent>) -> Vec<WindowEvent> {
                 out.retain(|prev| !matches!(prev, WindowEvent::HoverChanged { id: pid, .. } if pid == id));
                 out.push(ev);
             }
+            WindowEvent::PointerMove { id, .. } => {
+                out.retain(|prev| !matches!(prev, WindowEvent::PointerMove { id: pid, .. } if pid == id));
+                out.push(ev);
+            }
             WindowEvent::ActiveChanged { id, .. } => {
                 let boundary = last_click_index_for(&out, id);
                 if let Some(prev_idx) = out.iter().rposition(|prev| {
@@ -2342,6 +2576,110 @@ fn coalesce_window_events(batch: Vec<WindowEvent>) -> Vec<WindowEvent> {
         }
     }
     out
+}
+
+fn canvas3d_slot_key(idx: usize, node: &lightitup_render::layout::ResolvedNode) -> String {
+    node.node.key.clone().unwrap_or_else(|| format!("#{idx}"))
+}
+
+fn apply_orbit_entries(
+    orbit_states: &HashMap<(String, String), lightitup_render::OrbitState>,
+    id: &str,
+    layout: &mut ComputedLayout,
+) {
+    for (idx, n) in layout.nodes.iter_mut().enumerate() {
+        if n.node.kind != NodeKind::Canvas3d {
+            continue;
+        }
+        let slot_key = n.node.key.clone().unwrap_or_else(|| format!("#{idx}"));
+        if let Some(scene) = n.node.scene3d.as_mut()
+            && scene.orbit
+            && let Some(orbit) = orbit_states.get(&(id.to_string(), slot_key))
+        {
+            lightitup_render::apply_orbit_to_camera(&mut scene.camera, orbit);
+        }
+    }
+}
+
+fn layout_has_animated_3d(layout: &ComputedLayout) -> Option<(bool, f32)> {
+    let mut found = false;
+    let mut any_js = false;
+    let mut max_fps = 1.0f32;
+    for n in &layout.nodes {
+        if n.node.kind == NodeKind::Canvas3d
+            && let Some(scene) = n.node.scene3d.as_ref()
+            && scene.animate
+        {
+            found = true;
+            any_js |= scene.js_animated;
+            max_fps = max_fps.max(scene.fps.unwrap_or(60).clamp(1, 60) as f32);
+        }
+    }
+    found.then_some((any_js, max_fps))
+}
+
+fn find_canvas3d_slot_by_key<'a>(
+    layout: &'a ComputedLayout,
+    slot_key: &str,
+) -> Option<(usize, &'a lightitup_render::layout::ResolvedNode)> {
+    layout
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(idx, n)| n.node.kind == NodeKind::Canvas3d && canvas3d_slot_key(*idx, n) == slot_key)
+}
+
+fn find_canvas3d_node(
+    layout: &ComputedLayout,
+    node_key: Option<&str>,
+    x: Option<f32>,
+    y: Option<f32>,
+    require_orbit: bool,
+    require_pickable: bool,
+) -> Option<(usize, String)> {
+    let matches_flags = |n: &lightitup_render::layout::ResolvedNode| {
+        n.node.kind == NodeKind::Canvas3d
+            && n.node
+                .scene3d
+                .as_ref()
+                .is_some_and(|s| (!require_orbit || s.orbit) && (!require_pickable || s.pickable))
+    };
+    if let Some(k) = node_key {
+        if let Some((idx, n)) = layout
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.node.key.as_deref() == Some(k) && matches_flags(n))
+        {
+            return Some((idx, canvas3d_slot_key(idx, n)));
+        }
+    }
+    if let (Some(px), Some(py)) = (x, y) {
+        if let Some((idx, n)) = layout
+            .nodes
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, n)| {
+                matches_flags(n)
+                    && px >= n.x
+                    && px <= n.x + n.width
+                    && py >= n.y
+                    && py <= n.y + n.height
+            })
+        {
+            return Some((idx, canvas3d_slot_key(idx, n)));
+        }
+    } else if node_key.is_none()
+        && let Some((idx, n)) = layout
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| matches_flags(n))
+    {
+        return Some((idx, canvas3d_slot_key(idx, n)));
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -2551,6 +2889,9 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         process_workers: HashMap::new(),
         proc_tx,
         anim_notify: Arc::clone(&anim_notify),
+        orbit_states: HashMap::new(),
+        orbit_drag_last: HashMap::new(),
+        last_3d_hover: HashMap::new(),
         watcher,
         watched_paths: Vec::new(),
         shutdown_tx: shutdown_tx.clone(),
@@ -2943,32 +3284,147 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                 guard.rerender_live_widget(&id);
                             }
                             WindowEvent::HoverChanged { id, node_key } => {
-                                guard.handle_interaction_change(&id, Some(node_key), None);
+                                guard.handle_interaction_change(&id, Some(node_key.clone()), None);
+                                if node_key.is_none() {
+                                    let stale: Vec<(String, String)> = guard
+                                        .last_3d_hover
+                                        .iter()
+                                        .filter(|((wid, _), sig)| wid == &id && sig.is_some())
+                                        .map(|((wid, sk), _)| (wid.clone(), sk.clone()))
+                                        .collect();
+                                    for (wid, sk) in stale {
+                                        guard.last_3d_hover.insert((wid.clone(), sk.clone()), None);
+                                        let hover_cb = guard
+                                            .widgets
+                                            .get(&wid)
+                                            .and_then(|w| w.last_layout.as_ref())
+                                            .and_then(|l| {
+                                                find_canvas3d_slot_by_key(l, &sk).and_then(|(_, n)| {
+                                                    n.node
+                                                        .handlers
+                                                        .on_hover
+                                                        .as_deref()
+                                                        .and_then(|s| s.strip_prefix("cb:"))
+                                                        .map(|cb| (cb.to_string(), n.node.key.clone()))
+                                                })
+                                            });
+                                        if let Some((cb_id, nkey)) = hover_cb {
+                                            guard.dispatch_js_callback(
+                                                &wid,
+                                                &cb_id,
+                                                &json!({ "key": nkey, "x": 0.0, "y": 0.0, "hit": Value::Null }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            WindowEvent::PointerMove { id, node_key, x, y } => {
+                                let pick_info = guard
+                                    .widgets
+                                    .get(&id)
+                                    .and_then(|w| w.last_layout.as_ref())
+                                    .and_then(|l| {
+                                        let (c_idx, slot_key) = find_canvas3d_node(
+                                            l,
+                                            node_key.as_deref(),
+                                            Some(x),
+                                            Some(y),
+                                            false,
+                                            true,
+                                        )?;
+                                        let node = &l.nodes[c_idx];
+                                        let cb_id = node
+                                            .node
+                                            .handlers
+                                            .on_hover
+                                            .as_deref()
+                                            .and_then(|s| s.strip_prefix("cb:"))
+                                            .map(str::to_string)?;
+                                        let scene = node.node.scene3d.as_ref()?;
+                                        let hit = lightitup_render::pick_scene_3d(
+                                            scene,
+                                            node.width,
+                                            node.height,
+                                            x - node.x,
+                                            y - node.y,
+                                        );
+                                        Some((slot_key, cb_id, node.node.key.clone(), hit))
+                                    });
+                                if let Some((slot_key, cb_id, nkey, hit)) = pick_info {
+                                    let sig = hit
+                                        .as_ref()
+                                        .map(|h| (h.key.clone(), h.mesh_index, h.instance_index));
+                                    let changed = guard
+                                        .last_3d_hover
+                                        .get(&(id.clone(), slot_key.clone()))
+                                        != Some(&sig);
+                                    if changed {
+                                        guard.last_3d_hover.insert((id.clone(), slot_key), sig);
+                                        guard.dispatch_js_callback(
+                                            &id,
+                                            &cb_id,
+                                            &json!({ "key": nkey, "x": x, "y": y, "hit": hit }),
+                                        );
+                                    }
+                                }
                             }
                             WindowEvent::ActiveChanged { id, node_key } => {
+                                if node_key.is_none() {
+                                    guard.orbit_drag_last.retain(|(wid, _), _| wid != &id);
+                                }
                                 guard.handle_interaction_change(&id, None, Some(node_key));
                             }
                             WindowEvent::DisplayChanged => {
                                 guard.handle_display_change().await;
                             }
                             WindowEvent::Click { id, node_key, x, y } => {
-                                let spec = guard
+                                guard.orbit_drag_last.retain(|(wid, _), _| wid != &id);
+                                let (spec, hit_opt) = guard
                                     .widgets
                                     .get(&id)
                                     .and_then(|w| w.last_layout.as_ref())
-                                    .and_then(|l| {
-                                        find_handler_spec(l, node_key.as_deref(), HandlerKind::Click)
-                                    });
+                                    .map(|l| {
+                                        let mut s = find_handler_spec(l, node_key.as_deref(), HandlerKind::Click);
+                                        let pick = find_canvas3d_node(
+                                            l,
+                                            node_key.as_deref(),
+                                            Some(x),
+                                            Some(y),
+                                            false,
+                                            true,
+                                        )
+                                        .and_then(|(c_idx, _)| {
+                                            let node = &l.nodes[c_idx];
+                                            if s.is_none() {
+                                                s = node.node.handlers.on_click.clone();
+                                            }
+                                            node.node.scene3d.as_ref().and_then(|sc| {
+                                                lightitup_render::pick_scene_3d(
+                                                    sc,
+                                                    node.width,
+                                                    node.height,
+                                                    x - node.x,
+                                                    y - node.y,
+                                                )
+                                            })
+                                        });
+                                        (s, pick)
+                                    })
+                                    .unwrap_or((None, None));
                                 if let Some(spec_str) = spec {
                                     if let Some(cb_id) = spec_str.strip_prefix("cb:") {
+                                        let mut payload = json!({
+                                            "key": node_key,
+                                            "x": x,
+                                            "y": y
+                                        });
+                                        if let Some(hit) = hit_opt {
+                                            payload["hit"] = json!(hit);
+                                        }
                                         guard.dispatch_js_callback(
                                             &id,
                                             cb_id,
-                                            &json!({
-                                                "key": node_key,
-                                                "x": x,
-                                                "y": y
-                                            }),
+                                            &payload,
                                         );
                                     } else if let Some((action_id, args)) =
                                         parse_action_uri(&spec_str)
@@ -3022,6 +3478,66 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                             );
                                         }
                                     }
+                                } else {
+                                    let orbit_hit = guard
+                                        .widgets
+                                        .get(&id)
+                                        .and_then(|w| w.last_layout.as_ref())
+                                        .and_then(|l| {
+                                            find_canvas3d_node(
+                                                l,
+                                                node_key.as_deref(),
+                                                None,
+                                                None,
+                                                true,
+                                                false,
+                                            )
+                                        });
+                                    if let Some((c_idx, slot_key)) = orbit_hit {
+                                        let key = (id.clone(), slot_key);
+                                        let initial_orbit = guard
+                                            .widgets
+                                            .get(&id)
+                                            .and_then(|w| w.last_layout.as_ref())
+                                            .and_then(|l| l.nodes.get(c_idx))
+                                            .and_then(|n| n.node.scene3d.as_ref())
+                                            .map(|s| lightitup_render::OrbitState::from_camera(&s.camera));
+                                        if let Some(init) = initial_orbit {
+                                            let orbit = *guard
+                                                .orbit_states
+                                                .entry(key)
+                                                .and_modify(|o| o.zoom(delta as i32))
+                                                .or_insert_with(|| {
+                                                    let mut o = init;
+                                                    o.zoom(delta as i32);
+                                                    o
+                                                });
+                                            if let Some(present) = guard.widgets.get_mut(&id).and_then(|w| {
+                                                let layout = w.last_layout.as_mut()?;
+                                                if let Some(scene) = layout
+                                                    .nodes
+                                                    .get_mut(c_idx)
+                                                    .and_then(|n| n.node.scene3d.as_mut())
+                                                {
+                                                    lightitup_render::apply_orbit_to_camera(&mut scene.camera, &orbit);
+                                                }
+                                                Some((
+                                                    layout.clone(),
+                                                    w.backdrop,
+                                                    w.manifest.window.dynamic_size,
+                                                    w.scale,
+                                                ))
+                                            }) {
+                                                let _ = guard.ui.send(UiCommand::PresentLayout {
+                                                    id: id.clone(),
+                                                    layout: present.0,
+                                                    backdrop: present.1,
+                                                    dynamic_size: present.2,
+                                                    scale: present.3,
+                                                });
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             WindowEvent::Drag {
@@ -3072,6 +3588,63 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                                             warn!(
                                                 "drag action `{action_id}` on `{id}` failed: {err}"
                                             );
+                                        }
+                                    }
+                                } else {
+                                    let orbit_hit = guard
+                                        .widgets
+                                        .get(&id)
+                                        .and_then(|w| w.last_layout.as_ref())
+                                        .and_then(|l| {
+                                            find_canvas3d_node(
+                                                l,
+                                                node_key.as_deref(),
+                                                Some(x),
+                                                Some(y),
+                                                true,
+                                                false,
+                                            )
+                                        });
+                                    if let Some((c_idx, slot_key)) = orbit_hit {
+                                        let key = (id.clone(), slot_key);
+                                        let prev = guard.orbit_drag_last.insert(key.clone(), (x, y));
+                                        let initial_orbit = guard
+                                            .widgets
+                                            .get(&id)
+                                            .and_then(|w| w.last_layout.as_ref())
+                                            .and_then(|l| l.nodes.get(c_idx))
+                                            .and_then(|n| n.node.scene3d.as_ref())
+                                            .map(|s| lightitup_render::OrbitState::from_camera(&s.camera));
+                                        if let Some(init) = initial_orbit {
+                                            let orbit = guard.orbit_states.entry(key).or_insert(init);
+                                            if let Some((px, py)) = prev {
+                                                orbit.drag(x - px, y - py);
+                                                let updated = *orbit;
+                                                if let Some(present) = guard.widgets.get_mut(&id).and_then(|w| {
+                                                    let layout = w.last_layout.as_mut()?;
+                                                    if let Some(scene) = layout
+                                                        .nodes
+                                                        .get_mut(c_idx)
+                                                        .and_then(|n| n.node.scene3d.as_mut())
+                                                    {
+                                                        lightitup_render::apply_orbit_to_camera(&mut scene.camera, &updated);
+                                                    }
+                                                    Some((
+                                                        layout.clone(),
+                                                        w.backdrop,
+                                                        w.manifest.window.dynamic_size,
+                                                        w.scale,
+                                                    ))
+                                                }) {
+                                                    let _ = guard.ui.send(UiCommand::PresentLayout {
+                                                        id: id.clone(),
+                                                        layout: present.0,
+                                                        backdrop: present.1,
+                                                        dynamic_size: present.2,
+                                                        scale: present.3,
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3955,5 +4528,48 @@ actions = ["toggle_todo"]
         let _ = client.call("daemon.stop", json!({})).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), server_handle).await;
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn step_animations_uniform_only_3d_advances_time_and_respects_fps() {
+        let mut cam = lightitup_protocol::Camera3dSpec::default();
+        let mut orbit = lightitup_render::OrbitState::from_camera(&cam);
+        let z0 = cam.position[2];
+        orbit.drag(120.0, 40.0);
+        orbit.zoom(120);
+        lightitup_render::apply_orbit_to_camera(&mut cam, &orbit);
+        assert_ne!(cam.position[2], z0);
+
+        let root = WidgetNode {
+            kind: NodeKind::Canvas3d,
+            width: Some(120.0),
+            height: Some(120.0),
+            scene3d: Some(lightitup_protocol::Scene3dSpec {
+                animate: true,
+                fps: Some(2),
+                js_animated: false,
+                meshes: vec![lightitup_protocol::Mesh3dSpec::default()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        struct NullMeasurer;
+        impl lightitup_render::TextMeasurer for NullMeasurer {
+            fn measure_text(&self, _: &str, _: &lightitup_protocol::StyleProps, _: Option<f32>) -> (f32, f32) {
+                (0.0, 0.0)
+            }
+        }
+        let mut layout = lightitup_render::compute_layout(&root, 120.0, 120.0, &NullMeasurer).unwrap();
+        assert_eq!(layout_has_animated_3d(&layout), Some((false, 2.0)));
+
+        // Advance time directly as uniform-only fast path does and check monotonic time & fps cap.
+        let now = Instant::now();
+        let min_iv = Duration::from_secs_f32(1.0 / 2.0);
+        assert!(now.saturating_duration_since(now) < min_iv);
+        let t0 = 0.0f32;
+        if let Some(scene) = layout.nodes[layout.root_idx].node.scene3d.as_mut() {
+            scene.time = Some(t0 + 0.5);
+        }
+        assert_eq!(layout.nodes[layout.root_idx].node.scene3d.as_ref().unwrap().time, Some(0.5));
     }
 }

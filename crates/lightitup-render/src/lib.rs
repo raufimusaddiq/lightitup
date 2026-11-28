@@ -24,6 +24,7 @@ pub use layout::{
 };
 pub use spring::{SpringSpec, SpringState, WidgetSpringAnimator};
 pub use style_parser::{merge_styles, parse_class_list, resolve_node_style};
+pub use wgpu_3d::picking::{OrbitState, apply_orbit_to_camera, pick_scene_3d};
 pub use wgpu_3d::{SUPPORTED_3D_PRIMITIVES, Wgpu3dInfo, Wgpu3dRenderer, probe_3d_gpu};
 
 use thiserror::Error;

@@ -808,6 +808,7 @@ dependencies = [
  "lightitup-runtime",
  "lightitup-sources",
  "lightitup-win",
+ "png",
  "serde",
  "serde_json",
  "thiserror",

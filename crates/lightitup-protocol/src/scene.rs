@@ -449,6 +449,18 @@ pub struct Scene3dSpec {
     pub diagnostics: Vec<Diagnostic>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    /// Enable 60fps 3D animation loop (`true` when `draw(ctx, frame)`, `animate`, `fps`, or active glTF clip is set).
+    pub animate: bool,
+    /// Target frame rate cap for animated 3D scenes (default `60` when omitted).
+    pub fps: Option<u32>,
+    /// Evaluation time in seconds (set on uniform/tick animation or `widget preview --frames`).
+    pub time: Option<f32>,
+    /// True when `draw(ctx, frame)` requested per-frame JS callback re-evaluation instead of uniform-only ticking.
+    pub js_animated: bool,
+    /// Enable built-in mouse drag orbit & wheel zoom around `camera.target`.
+    pub orbit: bool,
+    /// True when per-mesh `onClick`/`onHover` or `onMeshClick`/`onMeshHover` handlers are registered.
+    pub pickable: bool,
 }
 
 impl Default for Scene3dSpec {
@@ -469,8 +481,35 @@ impl Default for Scene3dSpec {
             diagnostics: Vec::new(),
             width: None,
             height: None,
+            animate: false,
+            fps: None,
+            time: None,
+            js_animated: false,
+            orbit: false,
+            pickable: false,
         }
     }
+}
+
+/// Raycast hit details delivered to `onMeshClick` / `onMeshHover` and per-mesh 3D handlers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickHit3d {
+    pub key: Option<String>,
+    pub mesh_index: usize,
+    pub instance_index: Option<usize>,
+    pub distance: f32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Per-frame timing argument passed to `<canvas3d draw={(ctx, frame) => ...} />`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame3dInfo {
+    pub time: f32,
+    pub dt: f32,
+    pub index: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -674,6 +713,26 @@ pub struct Mesh3dSpec {
     pub parents: Vec<Transform3dSpec>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
+    /// Optional glTF animation clip selector (`"*"` / clip name / `"0"` index).
+    pub animation: Option<String>,
+    /// Explicit glTF animation time override in seconds (`None` follows scene time).
+    pub animation_time: Option<f32>,
+    /// Playback speed multiplier for glTF animations (default `1.0`).
+    #[serde(default = "default_animation_speed")]
+    pub animation_speed: f32,
+    /// Loop glTF animations when time exceeds clip duration (default `true`).
+    #[serde(default = "default_animation_loop")]
+    pub animation_loop: bool,
+    /// Optional morph target weight overrides (`0..=1`).
+    pub morph_weights: Vec<f32>,
+}
+
+fn default_animation_speed() -> f32 {
+    1.0
+}
+
+fn default_animation_loop() -> bool {
+    true
 }
 
 impl Default for Mesh3dSpec {
@@ -715,6 +774,11 @@ impl Default for Mesh3dSpec {
             parents: Vec::new(),
             cast_shadow: false,
             receive_shadow: false,
+            animation: None,
+            animation_time: None,
+            animation_speed: 1.0,
+            animation_loop: true,
+            morph_weights: Vec::new(),
         }
     }
 }

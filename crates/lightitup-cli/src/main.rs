@@ -15,14 +15,14 @@ use lightitup_daemon::{
     export_liup_bundle, import_liup_bundle, run_daemon,
 };
 use lightitup_protocol::{
-    Anchor, BackdropMode, ClickThroughMode, MonitorTarget, NodeKind, Rect, RuntimeKind,
-    ScalarOrPx, SensorMockParams, StyleProps, WidgetInspectParams, WidgetManifest, WidgetMoveParams,
-    WidgetNode, WidgetRollbackParams, WindowLayer,
+    Anchor, BackdropMode, ClickThroughMode, Frame3dInfo, MonitorTarget, NodeKind, Rect,
+    RuntimeKind, ScalarOrPx, SensorMockParams, StyleProps, WidgetInspectParams, WidgetManifest,
+    WidgetMoveParams, WidgetNode, WidgetRollbackParams, WindowLayer,
 };
 use lightitup_render::{D2dHeadlessRenderer, compute_layout, probe_3d_gpu, resolve_widget_assets};
 use lightitup_runtime::{
     JsRenderConfig, detect_webview2_runtime, render_declarative_widget, render_js_widget,
-    render_process_widget,
+    render_js_widget_with_frame, render_process_widget,
 };
 use lightitup_sources::{
     BuiltinCollector, SecretVault, TopicBus, evaluate_source_spec, fetch_http_source,
@@ -446,6 +446,12 @@ enum WidgetCmd {
         /// Composite the real Windows desktop wallpaper behind the rendered widget
         #[arg(long)]
         wallpaper: bool,
+        /// Number of frames to render and stitch into a horizontal filmstrip PNG (1..=32)
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+        /// Time step in seconds between filmstrip frames when `--frames > 1`
+        #[arg(long, default_value_t = 0.25)]
+        dt: f32,
         #[arg(long)]
         json: bool,
     },
@@ -1092,6 +1098,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tree: tree_file,
                 mocks,
                 wallpaper,
+                frames,
+                dt,
                 json,
             } => {
                 let manifest_path = dir.join("widget.toml");
@@ -1134,106 +1142,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     apply_cli_mock(&mut bus, &raw_mock)?;
                 }
 
-                let eval_start = Instant::now();
+                let frame_count = frames.clamp(1, 32);
+                let frame_dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.25 };
                 let data_map = bus.snapshot_data_map();
-                let (tree, js_eval_ms, js_memory_bytes, console_logs) = match manifest.runtime {
-                    RuntimeKind::Js => {
-                        let js_out = render_js_widget(
-                            &source_code,
-                            &data_map,
-                            &json!({}),
-                            &json!({}),
-                            &JsRenderConfig {
-                                entry_name: manifest.entry.clone(),
-                                ..Default::default()
-                            },
-                        )?;
-                        (
-                            js_out.tree,
-                            js_out.eval_ms,
-                            js_out.js_memory_bytes,
-                            js_out.console_logs,
-                        )
-                    }
-                    RuntimeKind::Declarative => {
-                        let t = render_declarative_widget(
-                            &source_code,
-                            &manifest.entry,
-                            &data_map,
-                            &json!({}),
-                            &json!({}),
-                        )?;
-                        (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
-                    }
-                    RuntimeKind::Process => {
-                        let t = render_process_widget(
-                            &manifest.id,
-                            &entry_path,
-                            Some(&dir),
-                            &data_map,
-                            &json!({}),
-                            Rect {
-                                x: 0,
-                                y: 0,
-                                width: manifest.window.width.ceil().max(1.0) as i32,
-                                height: manifest.window.height.ceil().max(1.0) as i32,
-                            },
-                            3000,
-                        )?;
-                        (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
-                    }
-                    RuntimeKind::Webview => {
-                        let probe = detect_webview2_runtime();
-                        let t = WidgetNode {
-                            kind: NodeKind::Box,
-                            class_name: Some("p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2".into()),
-                            style: StyleProps {
-                                width: Some(ScalarOrPx::Px(manifest.window.width)),
-                                height: Some(ScalarOrPx::Px(manifest.window.height)),
-                                ..Default::default()
-                            },
-                            children: vec![WidgetNode {
-                                kind: NodeKind::Text,
-                                style: StyleProps {
-                                    font_size: Some(13.0),
-                                    color: Some("#ffffff".into()),
-                                    ..Default::default()
-                                },
-                                text: Some(format!(
-                                    "WebView2 ({}) loader={}",
-                                    probe.runtime_version.as_deref().unwrap_or("unavailable"),
-                                    probe.loader_dll_found
-                                )),
-                                ..Default::default()
-                            }],
-                            ..Default::default()
-                        };
-                        (t, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
-                    }
-                };
-
-                let mut tree = tree;
-                let mut diagnostics = resolve_widget_assets(&mut tree, Some(&dir));
-                let render_start = Instant::now();
                 let renderer = D2dHeadlessRenderer::new()?;
-                let layout = compute_layout(
-                    &tree,
-                    manifest.window.width,
-                    manifest.window.height,
-                    &renderer,
-                )?;
-                let width = layout.width.ceil().max(1.0) as u32;
-                let height = layout.height.ceil().max(1.0) as u32;
-                let png_bytes = if wallpaper
+                let wp_info = if wallpaper
                     && let Some(wp_path) = get_desktop_wallpaper_path()
                 {
                     let monitors = list_monitors().unwrap_or_default();
-                    let target_rect = resolve_widget_rect(
-                        &manifest.window,
-                        width as i32,
-                        height as i32,
-                        &monitors,
-                    );
                     let mon_bounds = select_monitor(&manifest.window.monitor, &monitors)
                         .map(|m| m.bounds.clone())
                         .unwrap_or(Rect {
@@ -1242,27 +1158,200 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             width: 1920,
                             height: 1080,
                         });
-                    renderer
-                        .render_to_png_over_wallpaper(
-                            &layout,
-                            &wp_path,
-                            &target_rect,
-                            &mon_bounds,
-                            true,
-                        )
-                        .unwrap_or_else(|_| renderer.render_to_png(&layout).unwrap_or_default())
+                    Some((wp_path, monitors, mon_bounds))
                 } else {
-                    renderer.render_to_png(&layout)?
+                    None
                 };
-                let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
-                diagnostics.extend(renderer.take_diagnostics());
 
+                let mut all_diagnostics = Vec::new();
+                let mut total_js_eval_ms = 0.0;
+                let mut total_render_ms = 0.0;
+                let mut js_memory_bytes = 0usize;
+                let mut console_logs = Vec::new();
+                let mut last_layout = None;
+                let mut last_stats3d = None;
+                let mut frame_rgba: Vec<Vec<u8>> = Vec::new();
+                let mut frame_dims = (1u32, 1u32);
+                let mut single_png = Vec::new();
+
+                for frame_idx in 0..frame_count {
+                    let t = frame_idx as f32 * frame_dt;
+                    let eval_start = Instant::now();
+                    let (mut tree, js_eval_ms, mem, logs) = match manifest.runtime {
+                        RuntimeKind::Js => {
+                            let cfg = JsRenderConfig {
+                                entry_name: manifest.entry.clone(),
+                                ..Default::default()
+                            };
+                            let js_out = if frame_count > 1 {
+                                render_js_widget_with_frame(
+                                    &source_code,
+                                    &data_map,
+                                    &json!({}),
+                                    &json!({}),
+                                    Some(Frame3dInfo {
+                                        time: t,
+                                        dt: frame_dt,
+                                        index: frame_idx as u64,
+                                    }),
+                                    &cfg,
+                                )?
+                            } else {
+                                render_js_widget(
+                                    &source_code,
+                                    &data_map,
+                                    &json!({}),
+                                    &json!({}),
+                                    &cfg,
+                                )?
+                            };
+                            (
+                                js_out.tree,
+                                js_out.eval_ms,
+                                js_out.js_memory_bytes,
+                                js_out.console_logs,
+                            )
+                        }
+                        RuntimeKind::Declarative => {
+                            let t_node = render_declarative_widget(
+                                &source_code,
+                                &manifest.entry,
+                                &data_map,
+                                &json!({}),
+                                &json!({}),
+                            )?;
+                            (t_node, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+                        }
+                        RuntimeKind::Process => {
+                            let t_node = render_process_widget(
+                                &manifest.id,
+                                &entry_path,
+                                Some(&dir),
+                                &data_map,
+                                &json!({}),
+                                Rect {
+                                    x: 0,
+                                    y: 0,
+                                    width: manifest.window.width.ceil().max(1.0) as i32,
+                                    height: manifest.window.height.ceil().max(1.0) as i32,
+                                },
+                                3000,
+                            )?;
+                            (t_node, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+                        }
+                        RuntimeKind::Webview => {
+                            let probe = detect_webview2_runtime();
+                            let t_node = WidgetNode {
+                                kind: NodeKind::Box,
+                                class_name: Some("p-4 rounded-xl bg-black/75 border border-white/15 flex flex-col gap-2".into()),
+                                style: StyleProps {
+                                    width: Some(ScalarOrPx::Px(manifest.window.width)),
+                                    height: Some(ScalarOrPx::Px(manifest.window.height)),
+                                    ..Default::default()
+                                },
+                                children: vec![WidgetNode {
+                                    kind: NodeKind::Text,
+                                    style: StyleProps {
+                                        font_size: Some(13.0),
+                                        color: Some("#ffffff".into()),
+                                        ..Default::default()
+                                    },
+                                    text: Some(format!(
+                                        "WebView2 ({}) loader={}",
+                                        probe.runtime_version.as_deref().unwrap_or("unavailable"),
+                                        probe.loader_dll_found
+                                    )),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            };
+                            (t_node, eval_start.elapsed().as_secs_f64() * 1000.0, 0, Vec::new())
+                        }
+                    };
+                    if frame_count > 1 {
+                        advance_scene3d_time(&mut tree, t);
+                    }
+                    total_js_eval_ms += js_eval_ms;
+                    js_memory_bytes = mem;
+                    if frame_idx == 0 {
+                        console_logs = logs;
+                    }
+
+                    let diags = resolve_widget_assets(&mut tree, Some(&dir));
+                    if frame_idx == 0 {
+                        all_diagnostics.extend(diags);
+                    }
+                    let render_start = Instant::now();
+                    let layout = compute_layout(
+                        &tree,
+                        manifest.window.width,
+                        manifest.window.height,
+                        &renderer,
+                    )?;
+                    let w = layout.width.ceil().max(1.0) as u32;
+                    let h = layout.height.ceil().max(1.0) as u32;
+                    let png_bytes = if let Some((wp_path, monitors, mon_bounds)) = &wp_info {
+                        let target_rect = resolve_widget_rect(
+                            &manifest.window,
+                            w as i32,
+                            h as i32,
+                            monitors,
+                        );
+                        renderer
+                            .render_to_png_over_wallpaper(
+                                &layout,
+                                wp_path,
+                                &target_rect,
+                                mon_bounds,
+                                true,
+                            )
+                            .unwrap_or_else(|_| renderer.render_to_png(&layout).unwrap_or_default())
+                    } else {
+                        renderer.render_to_png(&layout)?
+                    };
+                    total_render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
+                    if frame_idx == 0 {
+                        all_diagnostics.extend(renderer.take_diagnostics());
+                    } else {
+                        let _ = renderer.take_diagnostics();
+                    }
+                    if let Some(s) = renderer.take_stats3d() {
+                        last_stats3d = Some(s);
+                    }
+                    if frame_count == 1 {
+                        frame_dims = (w, h);
+                        single_png = png_bytes;
+                    } else {
+                        if frame_idx == 0 {
+                            frame_dims = (w, h);
+                        }
+                        let mut dec = png::Decoder::new(std::io::Cursor::new(&png_bytes))
+                            .read_info()?;
+                        let mut buf = vec![0u8; dec.output_buffer_size().unwrap_or(0)];
+                        dec.next_frame(&mut buf)?;
+                        frame_rgba.push(buf);
+                    }
+                    last_layout = Some(layout);
+                }
+
+                let final_png = if frame_count == 1 {
+                    single_png
+                } else {
+                    stitch_rgba_filmstrip(&frame_rgba, frame_dims.0, frame_dims.1)?
+                };
                 if let Some(parent) = out.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&out, &png_bytes)?;
+                fs::write(&out, &final_png)?;
+
+                let layout = last_layout.expect("at least one preview frame rendered");
+                let width = frame_dims.0 * frame_count;
+                let height = frame_dims.1;
+                let js_eval_ms = total_js_eval_ms / frame_count as f64;
+                let render_ms = total_render_ms / frame_count as f64;
+                let diagnostics = all_diagnostics;
 
                 let tree_path_str = if let Some(tree_path) = &tree_file {
                     if let Some(parent) = tree_path.parent()
@@ -1296,7 +1385,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     zero_sized_nodes: layout.report.zero_sized_nodes,
                     warnings,
                     diagnostics,
-                    stats3d: renderer.take_stats3d(),
+                    stats3d: last_stats3d,
                     console_logs,
                 };
 
@@ -1721,6 +1810,54 @@ fn apply_cli_mock(bus: &mut TopicBus, raw_mock: &str) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+fn advance_scene3d_time(node: &mut WidgetNode, t: f32) {
+    if let Some(scene) = node.scene3d.as_mut() {
+        if scene.time.is_none() {
+            scene.time = Some(t);
+        }
+        if let Some(sh) = scene.shader.as_mut()
+            && sh.time == 0.0
+        {
+            sh.time = t;
+        }
+    }
+    for child in &mut node.children {
+        advance_scene3d_time(child, t);
+    }
+}
+
+fn stitch_rgba_filmstrip(
+    frames: &[Vec<u8>],
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let w = frame_w.max(1) as usize;
+    let h = frame_h.max(1) as usize;
+    let count = frames.len().max(1);
+    let total_w = w * count;
+    let mut strip = vec![0u8; total_w * h * 4];
+    for (fi, frame) in frames.iter().enumerate() {
+        for y in 0..h {
+            let src_start = y * w * 4;
+            let src_end = (y + 1) * w * 4;
+            if src_end > frame.len() {
+                break;
+            }
+            let dst_start = (y * total_w + fi * w) * 4;
+            strip[dst_start..dst_start + w * 4].copy_from_slice(&frame[src_start..src_end]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, total_w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(&strip)?;
+    }
+    Ok(out)
+}
+
 fn print_value(val: &Value, json_flag: bool) -> Result<(), Box<dyn std::error::Error>> {
     if json_flag {
         println!("{}", serde_json::to_string_pretty(val)?);
@@ -1764,5 +1901,22 @@ mod tests {
         assert_eq!(snap["audio.volume"]["volume"], 65);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stitch_rgba_filmstrip_places_frames_side_by_side() {
+        let f0 = vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
+        let f1 = vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255];
+        let strip_png = stitch_rgba_filmstrip(&[f0, f1], 2, 2).expect("stitch filmstrip");
+        let mut dec = png::Decoder::new(std::io::Cursor::new(&strip_png))
+            .read_info()
+            .unwrap();
+        let info = dec.info();
+        assert_eq!((info.width, info.height), (4, 2));
+        let mut buf = vec![0u8; dec.output_buffer_size().unwrap()];
+        dec.next_frame(&mut buf).unwrap();
+        // Left half red, right half green
+        assert_eq!(&buf[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&buf[8..12], &[0, 255, 0, 255]);
     }
 }

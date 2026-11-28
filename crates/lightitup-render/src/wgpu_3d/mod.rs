@@ -9,12 +9,23 @@ use lightitup_protocol::{Diagnostic, LightKind, Mesh3dSpec, Render3dStats, Scene
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12DeviceChild, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows_core::{Interface, PCWSTR};
+
 mod camera;
 mod diagnose;
 mod geometry;
 mod gltf_load;
 mod hooks;
 mod ibl;
+pub mod picking;
 mod post;
 mod shadows;
 mod textures;
@@ -23,7 +34,7 @@ pub(crate) use camera::{cross3, dot3, norm3, sub3};
 use camera::{Aabb, ResolvedCamera, mat4_inverse, mat4_trs, normal_matrix, resolve_camera, world_matrix};
 use diagnose::{DiagItem, frame_diagnostics};
 use geometry::{Geometry, Vertex3d, build_custom, build_primitive, wireframe_indices};
-use gltf_load::{ModelCache, ModelMaterial};
+use gltf_load::{EvaluatedPose, ModelCache, ModelMaterial, deform_part_vertices, evaluate_model_pose};
 use hooks::{assemble_surface_wgsl, validate_wgsl};
 use ibl::{Ibl, SPEC_MIPS};
 use post::Bloom;
@@ -45,6 +56,9 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_CACHED_SHADERS: usize = 16;
 const MAX_HOOK_MODULES: usize = 32;
 const MAX_INSTANCES: usize = 16_384;
+const MAX_INSTANCE_CACHE: usize = 128;
+const MAX_WIREFRAME_CACHE: usize = 256;
+const MAX_DEFORMED_VBS: usize = 128;
 
 const PBR_WGSL: &str = include_str!("shaders/pbr.wgsl");
 const SHADOW_WGSL: &str = r#"
@@ -257,6 +271,23 @@ fn request_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, wgpu::Req
     })
 }
 
+fn request_adapter_for_luid(
+    instance: &wgpu::Instance,
+    target_luid: Option<(u32, i32)>,
+) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
+    if let Some((low, high)) = target_luid {
+        for adp in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+            let matched = unsafe { adp.as_hal::<wgpu::hal::api::Dx12>() }
+                .and_then(|dx| unsafe { dx.raw_adapter().GetDesc2().ok() })
+                .is_some_and(|d| d.AdapterLuid.LowPart == low && d.AdapterLuid.HighPart == high);
+            if matched {
+                return Ok(adp);
+            }
+        }
+    }
+    request_adapter(instance)
+}
+
 fn dx12_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::DX12,
@@ -354,11 +385,18 @@ struct ShadowMaps {
     layer_views: Vec<wgpu::TextureView>,
 }
 
+struct InstanceEntry {
+    hash: u64,
+    buf: wgpu::Buffer,
+    cap: u64,
+    count: u32,
+    used: u64,
+}
+
 /// Hardware-accelerated lazy `wgpu` DX12 3D & custom WGSL renderer.
 pub struct Wgpu3dRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    scene_bgl: wgpu::BindGroupLayout,
     mesh_bgl: wgpu::BindGroupLayout,
     shader_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
@@ -371,7 +409,6 @@ pub struct Wgpu3dRenderer {
     white_tex: GpuTexture,
     flat_normal_tex: GpuTexture,
     shadow_bgl: wgpu::BindGroupLayout,
-    shadow_pass_bgl: wgpu::BindGroupLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     shadow_maps: Option<ShadowMaps>,
@@ -391,6 +428,24 @@ pub struct Wgpu3dRenderer {
     shader_cache: HashMap<u64, wgpu::RenderPipeline>,
     targets: Option<Targets>,
     uniform_stride: u64,
+    scene_buf: wgpu::Buffer,
+    scene_bg: wgpu::BindGroup,
+    mesh_ubuf: wgpu::Buffer,
+    mesh_ubuf_cap: u64,
+    mesh_bg: wgpu::BindGroup,
+    post_buf: wgpu::Buffer,
+    shadow_buf: wgpu::Buffer,
+    env_buf: wgpu::Buffer,
+    shader_buf: wgpu::Buffer,
+    shader_bg: wgpu::BindGroup,
+    shadow_pass_bufs: Vec<wgpu::Buffer>,
+    shadow_pass_bgs: Vec<wgpu::BindGroup>,
+    readback_buf: Option<(wgpu::Buffer, u64)>,
+    instance_cache: HashMap<(usize, String), InstanceEntry>,
+    wireframe_cache: HashMap<u64, (wgpu::Buffer, u32, u64)>,
+    deformed_vbs: HashMap<(u64, usize, usize), (wgpu::Buffer, u64, u64)>,
+    deform_scratch: Vec<Vertex3d>,
+    misc_clock: u64,
 }
 
 fn uniform_entry(binding: u32, dynamic: bool, min: Option<u64>) -> wgpu::BindGroupLayoutEntry {
@@ -489,7 +544,11 @@ fn fullscreen_pipeline(
 
 impl Wgpu3dRenderer {
     pub fn new() -> Result<Self, RenderError> {
-        let adapter = request_adapter(&dx12_instance())
+        Self::new_with_luid(None)
+    }
+
+    pub fn new_with_luid(target_luid: Option<(u32, i32)>) -> Result<Self, RenderError> {
+        let adapter = request_adapter_for_luid(&dx12_instance(), target_luid)
             .map_err(|e| RenderError::Message(format!("wgpu adapter request failed: {e}")))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("LightItUp-wgpu-3d"),
@@ -709,11 +768,59 @@ impl Wgpu3dRenderer {
             contents: bytemuck::bytes_of(&IDENTITY_INSTANCE),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let make_ubuf = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let scene_buf = make_ubuf("scene_u", std::mem::size_of::<SceneUniforms>() as u64);
+        let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_bg"),
+            layout: &scene_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buf.as_entire_binding() }],
+        });
+        let mesh_ubuf_cap = uniform_stride * 32;
+        let mesh_ubuf = make_ubuf("mesh_u", mesh_ubuf_cap);
+        let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh_bg"),
+            layout: &mesh_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &mesh_ubuf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(mesh_size),
+                }),
+            }],
+        });
+        let post_buf = make_ubuf("post_u", std::mem::size_of::<PostUniforms>() as u64);
+        let shadow_buf = make_ubuf("shadow_u", std::mem::size_of::<ShadowUniforms>() as u64);
+        let env_buf = make_ubuf("env_u", std::mem::size_of::<EnvUniforms>() as u64);
+        let shader_buf = make_ubuf("shader_u", std::mem::size_of::<ShaderUniforms>() as u64);
+        let shader_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shader_bg"),
+            layout: &shader_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: shader_buf.as_entire_binding() }],
+        });
+        let mut shadow_pass_bufs = Vec::with_capacity(MAX_SHADOW_CASTERS);
+        let mut shadow_pass_bgs = Vec::with_capacity(MAX_SHADOW_CASTERS);
+        for _ in 0..MAX_SHADOW_CASTERS {
+            let b = make_ubuf("shadow_pass_u", 64);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow_pass_bg"),
+                layout: &shadow_pass_bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }],
+            });
+            shadow_pass_bufs.push(b);
+            shadow_pass_bgs.push(bg);
+        }
 
         Ok(Self {
             device,
             queue,
-            scene_bgl,
             mesh_bgl,
             shader_bgl,
             post_bgl,
@@ -726,7 +833,6 @@ impl Wgpu3dRenderer {
             white_tex,
             flat_normal_tex,
             shadow_bgl,
-            shadow_pass_bgl,
             shadow_pipeline,
             shadow_sampler,
             shadow_maps: None,
@@ -746,6 +852,24 @@ impl Wgpu3dRenderer {
             shader_cache: HashMap::new(),
             targets: None,
             uniform_stride,
+            scene_buf,
+            scene_bg,
+            mesh_ubuf,
+            mesh_ubuf_cap,
+            mesh_bg,
+            post_buf,
+            shadow_buf,
+            env_buf,
+            shader_buf,
+            shader_bg,
+            shadow_pass_bufs,
+            shadow_pass_bgs,
+            readback_buf: None,
+            instance_cache: HashMap::new(),
+            wireframe_cache: HashMap::new(),
+            deformed_vbs: HashMap::new(),
+            deform_scratch: Vec::new(),
+            misc_clock: 0,
         })
     }
 
@@ -974,6 +1098,119 @@ impl Wgpu3dRenderer {
         });
     }
 
+    pub fn create_shared_dx12_target(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(wgpu::Texture, wgpu::TextureView, HANDLE), RenderError> {
+        let w = width.clamp(1, 4096);
+        let h = height.clamp(1, 4096);
+        let hal_dev = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }
+            .ok_or_else(|| RenderError::Message("wgpu device is not DX12".into()))?;
+        let raw_dev = hal_dev.raw_device();
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CPUPageProperty: windows::Win32::Graphics::Direct3D12::D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: windows::Win32::Graphics::Direct3D12::D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 0,
+            VisibleNodeMask: 0,
+        };
+        let res_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: w as u64,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        };
+        let mut raw_res: Option<ID3D12Resource> = None;
+        unsafe {
+            raw_dev
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_SHARED,
+                    &res_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut raw_res,
+                )
+                .map_err(|e| RenderError::Message(format!("D3D12 CreateCommittedResource shared failed: {e}")))?;
+        }
+        let raw_res = raw_res.ok_or_else(|| RenderError::Message("D3D12 shared resource null".into()))?;
+        let dev_child: ID3D12DeviceChild = raw_res
+            .cast()
+            .map_err(|e| RenderError::Message(format!("D3D12 resource cast failed: {e}")))?;
+        let handle = unsafe {
+            raw_dev
+                .CreateSharedHandle(&dev_child, None, 0x1000_0000, PCWSTR::null())
+                .map_err(|e| RenderError::Message(format!("D3D12 CreateSharedHandle failed: {e}")))?
+        };
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let hal_tex = unsafe {
+            wgpu::hal::dx12::Device::texture_from_raw(
+                raw_res,
+                OUTPUT_FORMAT,
+                wgpu::TextureDimension::D2,
+                size,
+                1,
+                1,
+            )
+        };
+        let tex_desc = wgpu::TextureDescriptor {
+            label: Some("3d_shared_out"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OUTPUT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        let tex = unsafe {
+            self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+                hal_tex,
+                &tex_desc,
+                wgpu::wgt::TextureUses::PRESENT,
+            )
+        };
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok((tex, view, handle))
+    }
+
+    /// Renders `scene` directly into a shared D3D12 texture view with zero CPU readback.
+    pub fn render_scene_into_shared(
+        &mut self,
+        scene: &Scene3dSpec,
+        width: u32,
+        height: u32,
+        shared_tex: &wgpu::Texture,
+        shared_view: &wgpu::TextureView,
+    ) -> Result<(Vec<Diagnostic>, Render3dStats), RenderError> {
+        let t0 = std::time::Instant::now();
+        let w = width.clamp(1, 4096);
+        let h = height.clamp(1, 4096);
+        let mut diags = Vec::new();
+        let mut stats = Render3dStats::default();
+        let (mut encoder, _cam, _items) =
+            self.encode_scene(scene, w, h, Some(shared_view), &mut diags, &mut stats);
+        encoder.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::wgt::TextureTransition {
+                texture: shared_tex,
+                selector: None,
+                state: wgpu::wgt::TextureUses::PRESENT,
+            }),
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        stats.render3d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((diags, stats))
+    }
+
     /// Renders `scene` via hardware `wgpu` DX12. Agent mistakes become diagnostics, never errors;
     /// `Err` means the GPU itself failed.
     pub fn render_scene(&mut self, scene: &Scene3dSpec, width: u32, height: u32) -> Result<Rendered3d, RenderError> {
@@ -982,6 +1219,22 @@ impl Wgpu3dRenderer {
         let h = height.clamp(1, 4096);
         let mut diags = Vec::new();
         let mut stats = Render3dStats::default();
+        let (encoder, cam, items) = self.encode_scene(scene, w, h, None, &mut diags, &mut stats);
+        let bgra = self.read_back(encoder, w, h)?;
+        diags.extend(frame_diagnostics(&bgra, scene, &cam, &items));
+        stats.render3d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Rendered3d { bgra, diagnostics: diags, stats })
+    }
+
+    fn encode_scene(
+        &mut self,
+        scene: &Scene3dSpec,
+        w: u32,
+        h: u32,
+        out_override: Option<&wgpu::TextureView>,
+        diags: &mut Vec<Diagnostic>,
+        stats: &mut Render3dStats,
+    ) -> (wgpu::CommandEncoder, ResolvedCamera, Vec<DiagItem>) {
         self.ensure_targets(w, h);
 
         // Fullscreen `<shader>` layer (display-referred sRGB) rendered into its own texture.
@@ -1029,6 +1282,11 @@ impl Wgpu3dRenderer {
             local_aabb: Option<Aabb>,
             material: Option<std::sync::Arc<ModelMaterial>>,
         }
+        let empty_pose = EvaluatedPose {
+            node_worlds: Vec::new(),
+            node_weights: Vec::new(),
+            skin_matrices: Vec::new(),
+        };
         for (idx, m) in scene.meshes.iter().enumerate() {
             let who = m.key.clone().unwrap_or_else(|| idx.to_string());
             let src = format!("mesh:{who}");
@@ -1040,22 +1298,61 @@ impl Wgpu3dRenderer {
                 );
                 continue;
             }
-            let lines_buf = |dev: &wgpu::Device, g: &Geometry, prim: &str| {
-                let li = wireframe_indices(g, prim);
-                let n = li.len() as u32;
-                (dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_lines"), contents: bytemuck::cast_slice(&li), usage: wgpu::BufferUsages::INDEX }), n)
-            };
             let parts: Vec<Part> = if let Some(uri) = m.model.as_deref() {
-                let Some(lm) = self.models.get(&self.device, &self.queue, uri, &mut diags, &format!("{src}.model")) else { continue };
+                let Some(lm) = self.models.get(&self.device, &self.queue, uri, diags, &format!("{src}.model")) else { continue };
+                let mut uh = std::collections::hash_map::DefaultHasher::new();
+                uri.hash(&mut uh);
+                let uri_hash = uh.finish();
+                let anim_active = !lm.animations.is_empty() && (m.animation.is_some() || m.animation_time.is_some());
+                let anim_t = m.animation_time.unwrap_or_else(|| scene.time.unwrap_or(0.0));
+                let pose = anim_active.then(|| {
+                    evaluate_model_pose(&lm, m.animation.as_deref(), anim_t, m.animation_speed, m.animation_loop)
+                });
                 lm.parts
                     .iter()
-                    .map(|p| {
+                    .enumerate()
+                    .map(|(part_idx, p)| {
                         let (ibuf, idx_count) = if m.wireframe {
-                            lines_buf(&self.device, &Geometry { vertices: Vec::new(), indices: p.indices.clone() }, "model")
+                            ensure_wireframe_ib(
+                                &self.device,
+                                &mut self.wireframe_cache,
+                                &mut self.misc_clock,
+                                uri_hash ^ (part_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                                &p.indices,
+                                "model",
+                            )
                         } else {
                             (p.ibuf.clone(), p.indices.len() as u32)
                         };
-                        Part { vbuf: p.vbuf.clone(), ibuf, idx_count, local: p.local, local_aabb: p.local_aabb, material: Some(p.material.clone()) }
+                        let local = pose
+                            .as_ref()
+                            .and_then(|ep| ep.node_worlds.get(p.node_index).copied())
+                            .unwrap_or(p.local);
+                        let use_deform = p.has_deformers() && (anim_active || !m.morph_weights.is_empty());
+                        let (vbuf, local_aabb) = if use_deform {
+                            let mp = pose.as_ref().unwrap_or(&empty_pose);
+                            deform_part_vertices(p, mp, &m.morph_weights, &mut self.deform_scratch);
+                            let aabb = Aabb::from_points(self.deform_scratch.iter().map(|v| v.position));
+                            let vb = ensure_deformed_vb(
+                                &self.device,
+                                &self.queue,
+                                &mut self.deformed_vbs,
+                                &mut self.misc_clock,
+                                (uri_hash, idx, part_idx),
+                                &self.deform_scratch,
+                            );
+                            (vb, aabb.or(p.local_aabb))
+                        } else {
+                            (p.vbuf.clone(), p.local_aabb)
+                        };
+                        Part {
+                            vbuf,
+                            ibuf,
+                            idx_count,
+                            local,
+                            local_aabb,
+                            material: Some(p.material.clone()),
+                        }
                     })
                     .collect()
             } else if m.primitive.eq_ignore_ascii_case("model") {
@@ -1077,7 +1374,9 @@ impl Wgpu3dRenderer {
                         };
                         let entry = geo.map(|geo| {
                             let (ibuf, idx_count) = if m.wireframe {
-                                lines_buf(&self.device, &geo, &m.primitive)
+                                let li = wireframe_indices(&geo, &m.primitive);
+                                let n = li.len() as u32;
+                                (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_lines"), contents: bytemuck::cast_slice(&li), usage: wgpu::BufferUsages::INDEX }), n)
                             } else {
                                 let n = geo.indices.len() as u32;
                                 (self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh_ib"), contents: bytemuck::cast_slice(&geo.indices), usage: wgpu::BufferUsages::INDEX }), n)
@@ -1120,18 +1419,18 @@ impl Wgpu3dRenderer {
                     material: None,
                 }]
             };
-            let (inst, inst_count) = match self.instance_buffer(m, &src, &mut diags) {
+            let (inst, inst_count) = match self.instance_buffer(idx, m, &src, diags) {
                 Some(v) => v,
                 None => continue,
             };
             let hook = match m.wgsl.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
-                Some(agent) => self.hook_module(agent, &src, &mut diags).ok_or(()),
+                Some(agent) => self.hook_module(agent, &src, diags).ok_or(()),
                 None => Ok(0),
             };
             // Standard-material maps (glTF parts bring their own).
             let mesh_maps = if parts.iter().any(|p| p.material.is_none()) {
                 let mut tex = |uri: &Option<String>, srgb: bool, field: &str| {
-                    uri.as_deref().and_then(|u| self.textures.get(&self.device, &self.queue, u, srgb, &mut diags, &format!("{src}.{field}")))
+                    uri.as_deref().and_then(|u| self.textures.get(&self.device, &self.queue, u, srgb, diags, &format!("{src}.{field}")))
                 };
                 [
                     tex(&m.map, true, "map"),
@@ -1147,7 +1446,7 @@ impl Wgpu3dRenderer {
             for part in parts {
                 let world = camera::mat4_mul(&model, &part.local);
                 let mut mu = match &part.material {
-                    None => pack_mesh_uniforms(m, &world, &src, &mut diags),
+                    None => pack_mesh_uniforms(m, &world, &src, diags),
                     Some(mm) => pack_model_uniforms(mm, &world, m),
                 };
                 let maps = part.material.as_ref().map(|mm| mm.maps.clone()).unwrap_or_else(|| mesh_maps.clone());
@@ -1169,13 +1468,17 @@ impl Wgpu3dRenderer {
                     mu.emissive = [1.0, 0.0, 1.0, 0.0];
                     mu.material = [0.0, 1.0, 1.0, 0.0];
                 }
-                let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.mat_sampler) }];
-                for (i, t) in maps.iter().enumerate() {
-                    let fallback = if i == 1 { &self.flat_normal_tex } else { &self.white_tex };
-                    let view = t.as_deref().map(|t| &t.view).unwrap_or(&fallback.view);
-                    entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) });
-                }
-                let mat_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("mat_bg"), layout: &self.mat_bgl, entries: &entries });
+                let mat_bg = if maps.iter().all(Option::is_none) {
+                    self.default_mat_bg.clone()
+                } else {
+                    let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&self.mat_sampler) }];
+                    for (i, t) in maps.iter().enumerate() {
+                        let fallback = if i == 1 { &self.flat_normal_tex } else { &self.white_tex };
+                        let view = t.as_deref().map(|t| &t.view).unwrap_or(&fallback.view);
+                        entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) });
+                    }
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("mat_bg"), layout: &self.mat_bgl, entries: &entries })
+                };
                 let offset = draws.len() * self.uniform_stride as usize;
                 mesh_bytes.resize(offset + self.uniform_stride as usize, 0);
                 let raw = bytemuck::bytes_of(&mu);
@@ -1226,15 +1529,15 @@ impl Wgpu3dRenderer {
             mesh_bytes.resize(self.uniform_stride as usize, 0);
         }
         let fit_bounds: Vec<(Option<&str>, Aabb)> = draws.iter().filter_map(|d| d.aabb.map(|b| (d.key.as_deref(), b))).collect();
-        let cam = resolve_camera(&scene.camera, w as f32 / h as f32, &fit_bounds, &mut diags);
+        let cam = resolve_camera(&scene.camera, w as f32 / h as f32, &fit_bounds, diags);
         for d in &mut draws {
             let v = sub3(d.center, cam.position);
             d.depth = dot3(v, v);
         }
-        let (su, casters) = pack_scene_uniforms(scene, &cam, &mut diags);
+        let (su, casters) = pack_scene_uniforms(scene, &cam, diags);
         let map_size = casters.first().map(|l| l.shadow_map_size.clamp(256, 4096)).unwrap_or(1);
         self.ensure_shadow_maps(map_size);
-        let env_maps = scene.environment.as_ref().and_then(|e| self.ibl.get(&self.device, &self.queue, e, &mut diags));
+        let env_maps = scene.environment.as_ref().and_then(|e| self.ibl.get(&self.device, &self.queue, e, diags));
         let env_u = EnvUniforms {
             inv_view_proj: mat4_inverse(&su.view_proj),
             intensity: scene.environment.as_ref().map(|e| e.intensity.max(0.0)).unwrap_or(0.0),
@@ -1244,16 +1547,7 @@ impl Wgpu3dRenderer {
         };
         let env = env_maps.unwrap_or_else(|| self.ibl.dummy.clone());
         let env_bg_pipeline = (env_u.background != 0).then(|| self.env_bg_pipeline());
-        let scene_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scene_u"),
-            contents: bytemuck::bytes_of(&su),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene_bg"),
-            layout: &self.scene_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buf.as_entire_binding() }],
-        });
+        self.queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&su));
 
         // Opaque first, then transparent back-to-front.
         draws.sort_by(|a, b| a.transparent.cmp(&b.transparent).then(if a.transparent {
@@ -1263,26 +1557,32 @@ impl Wgpu3dRenderer {
         }));
         stats.draw_calls = draws.len() as u32;
 
-        let mesh_ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh_u"),
-            contents: &mesh_bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let mesh_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mesh_bg"),
-            layout: &self.mesh_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &mesh_ubuf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<MeshUniforms>() as u64),
-                }),
-            }],
-        });
+        let mesh_need = mesh_bytes.len() as u64;
+        if mesh_need > self.mesh_ubuf_cap {
+            let new_cap = mesh_need.next_power_of_two().max(self.uniform_stride * 32);
+            self.mesh_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh_u"),
+                size: new_cap,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.mesh_ubuf_cap = new_cap;
+            self.mesh_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mesh_bg"),
+                layout: &self.mesh_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.mesh_ubuf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<MeshUniforms>() as u64),
+                    }),
+                }],
+            });
+        }
+        self.queue.write_buffer(&self.mesh_ubuf, 0, &mesh_bytes);
 
-        let t = self.targets.as_ref().expect("targets ensured");
-        let clear = scene.clear_color.as_deref().map(|c| parse_color_linear(c, "clearColor", &mut diags)).unwrap_or([0.0; 4]);
+        let clear = scene.clear_color.as_deref().map(|c| parse_color_linear(c, "clearColor", diags)).unwrap_or([0.0; 4]);
         let clear_color = wgpu::Color {
             r: (clear[0] * clear[3]) as f64,
             g: (clear[1] * clear[3]) as f64,
@@ -1301,67 +1601,57 @@ impl Wgpu3dRenderer {
             bloom_strength: scene.bloom.as_ref().map(|b| b.strength.max(0.0)).unwrap_or(0.0),
             has_bg: u32::from(bg_pipeline.is_some()),
         };
-        let post_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("post_u"),
-            contents: bytemuck::bytes_of(&post_u),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3d_encoder") });
+        self.queue.write_buffer(&self.post_buf, 0, bytemuck::bytes_of(&post_u));
 
         // Shadow maps: fit each caster's projection to everything that casts or receives.
         let bounds = draws.iter().filter(|d| d.casts || d.receives).filter_map(|d| d.aabb).reduce(Aabb::union);
         let mut shadow_u = ShadowUniforms { vp: [camera::IDENTITY; MAX_SHADOW_CASTERS], params: [[0.0; 4]; MAX_SHADOW_CASTERS], count: [0; 4] };
-        if let Some(bounds) = bounds.filter(|_| !casters.is_empty()) {
+        let active_casters = if let Some(bounds) = bounds.filter(|_| !casters.is_empty()) {
             shadow_u.count[0] = casters.len() as u32;
             for (slot, l) in casters.iter().enumerate() {
                 let vp = light_view_proj(l, bounds);
                 shadow_u.vp[slot] = vp;
                 shadow_u.params[slot] = [l.shadow_bias, l.shadow_normal_bias, l.shadow_radius.max(0.0), 1.0 / map_size as f32];
-                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("shadow_pass_u"),
-                    contents: bytemuck::bytes_of(&vp),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let pass_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("shadow_pass_bg"),
-                    layout: &self.shadow_pass_bgl,
-                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
-                });
-                let maps = self.shadow_maps.as_ref().expect("shadow maps ensured");
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("shadow_pass"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &maps.layer_views[slot],
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.shadow_pipeline);
-                pass.set_bind_group(0, &pass_bg, &[]);
-                for d in draws.iter().filter(|d| d.casts) {
-                    pass.set_bind_group(1, &mesh_bg, &[d.dyn_offset]);
-                    pass.set_vertex_buffer(0, d.vbuf.slice(..));
-                    pass.set_vertex_buffer(1, d.inst.as_ref().unwrap_or(&self.identity_instance).slice(..));
-                    pass.set_index_buffer(d.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..d.idx_count, 0, 0..d.inst_count);
-                }
+                self.queue.write_buffer(&self.shadow_pass_bufs[slot], 0, bytemuck::bytes_of(&vp));
+            }
+            casters.len()
+        } else {
+            0
+        };
+        self.queue.write_buffer(&self.shadow_buf, 0, bytemuck::bytes_of(&shadow_u));
+        self.queue.write_buffer(&self.env_buf, 0, bytemuck::bytes_of(&env_u));
+        if let Some((_, sh)) = bg_pipeline.as_ref() {
+            let su = pack_shader_uniforms(w as f32, h as f32, sh);
+            self.queue.write_buffer(&self.shader_buf, 0, bytemuck::bytes_of(&su));
+        }
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3d_encoder") });
+        for slot in 0..active_casters {
+            let maps = self.shadow_maps.as_ref().expect("shadow maps ensured");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &maps.layer_views[slot],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.shadow_pass_bgs[slot], &[]);
+            for d in draws.iter().filter(|d| d.casts) {
+                pass.set_bind_group(1, &self.mesh_bg, &[d.dyn_offset]);
+                pass.set_vertex_buffer(0, d.vbuf.slice(..));
+                pass.set_vertex_buffer(1, d.inst.as_ref().unwrap_or(&self.identity_instance).slice(..));
+                pass.set_index_buffer(d.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..d.idx_count, 0, 0..d.inst_count);
             }
         }
-        let shadow_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shadow_u"),
-            contents: bytemuck::bytes_of(&shadow_u),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let env_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("env_u"),
-            contents: bytemuck::bytes_of(&env_u),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+
+        let t = self.targets.as_ref().expect("targets ensured");
         let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow_bg"),
             layout: &self.shadow_bgl,
@@ -1371,45 +1661,32 @@ impl Wgpu3dRenderer {
                     resource: wgpu::BindingResource::TextureView(&self.shadow_maps.as_ref().expect("shadow maps").sample_view),
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: shadow_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.shadow_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&env.specular) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&env.irradiance) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(self.ibl.lut_view()) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
-                wgpu::BindGroupEntry { binding: 7, resource: env_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: self.env_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&env.base) },
             ],
         });
-        if let Some((pipe, sh)) = bg_pipeline.as_ref() {
-            let su = pack_shader_uniforms(w as f32, h as f32, sh);
-            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("shader_u"),
-                contents: bytemuck::bytes_of(&su),
-                usage: wgpu::BufferUsages::UNIFORM,
+        if let Some((pipe, _)) = bg_pipeline.as_ref() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("3d_bg_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.bg_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
             });
-            let ubg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shader_bg"),
-                layout: &self.shader_bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("3d_bg_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &t.bg_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &ubg, &[]);
-                pass.draw(0..3, 0..1);
-            }
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &self.shader_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1431,17 +1708,17 @@ impl Wgpu3dRenderer {
             });
             if let Some(p) = &env_bg_pipeline {
                 pass.set_pipeline(p);
-                pass.set_bind_group(0, &scene_bg, &[]);
-                pass.set_bind_group(1, &mesh_bg, &[0]);
+                pass.set_bind_group(0, &self.scene_bg, &[]);
+                pass.set_bind_group(1, &self.mesh_bg, &[0]);
                 pass.set_bind_group(2, &self.default_mat_bg, &[]);
                 pass.set_bind_group(3, &shadow_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
-            pass.set_bind_group(0, &scene_bg, &[]);
+            pass.set_bind_group(0, &self.scene_bg, &[]);
             pass.set_bind_group(3, &shadow_bg, &[]);
             for d in &draws {
                 pass.set_pipeline(&d.pipeline);
-                pass.set_bind_group(1, &mesh_bg, &[d.dyn_offset]);
+                pass.set_bind_group(1, &self.mesh_bg, &[d.dyn_offset]);
                 pass.set_bind_group(2, &d.mat_bg, &[]);
                 pass.set_vertex_buffer(0, d.vbuf.slice(..));
                 pass.set_vertex_buffer(1, d.inst.as_ref().unwrap_or(&self.identity_instance).slice(..));
@@ -1458,17 +1735,18 @@ impl Wgpu3dRenderer {
             layout: &self.post_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.hdr_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: post_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.post_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.bloom.sampler_for_composite) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.bg_view) },
             ],
         });
         {
+            let post_target = out_override.unwrap_or(&t.out_view);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3d_post_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.out_view,
+                    view: post_target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -1483,12 +1761,9 @@ impl Wgpu3dRenderer {
             pass.draw(0..3, 0..1);
         }
 
-        let bgra = self.read_back(encoder, w, h)?;
         let items: Vec<DiagItem> =
             draws.iter().filter_map(|d| d.aabb.map(|aabb| DiagItem { source: d.src.clone(), aabb, flat: d.flat })).collect();
-        diags.extend(frame_diagnostics(&bgra, scene, &cam, &items));
-        stats.render3d_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(Rendered3d { bgra, diagnostics: diags, stats })
+        (encoder, cam, items)
     }
 
     fn ensure_shadow_maps(&mut self, size: u32) {
@@ -1523,7 +1798,7 @@ impl Wgpu3dRenderer {
     }
 
     /// Instance buffer for `m` (`None` buffer = shared identity). `None` result = nothing to draw.
-    fn instance_buffer(&self, m: &Mesh3dSpec, src: &str, diags: &mut Vec<Diagnostic>) -> Option<(Option<wgpu::Buffer>, u32)> {
+    fn instance_buffer(&mut self, idx: usize, m: &Mesh3dSpec, src: &str, diags: &mut Vec<Diagnostic>) -> Option<(Option<wgpu::Buffer>, u32)> {
         if m.instances.is_empty() {
             return Some((None, 1));
         }
@@ -1568,25 +1843,64 @@ impl Wgpu3dRenderer {
         if raw.is_empty() {
             return None;
         }
-        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let bytes: &[u8] = bytemuck::cast_slice(&raw);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        let inst_hash = h.finish();
+        self.misc_clock += 1;
+        let tick = self.misc_clock;
+        let cache_key = (idx, src.to_string());
+        let count = raw.len() as u32;
+        if let Some(entry) = self.instance_cache.get_mut(&cache_key) {
+            if entry.hash == inst_hash && entry.count == count {
+                entry.used = tick;
+                return Some((Some(entry.buf.clone()), count));
+            }
+            if entry.cap >= bytes.len() as u64 {
+                self.queue.write_buffer(&entry.buf, 0, bytes);
+                entry.hash = inst_hash;
+                entry.count = count;
+                entry.used = tick;
+                return Some((Some(entry.buf.clone()), count));
+            }
+        }
+        if self.instance_cache.len() >= MAX_INSTANCE_CACHE
+            && let Some(old) = self.instance_cache.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone())
+        {
+            self.instance_cache.remove(&old);
+        }
+        let cap = (bytes.len() as u64).next_power_of_two().max(64);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
-            contents: bytemuck::cast_slice(&raw),
-            usage: wgpu::BufferUsages::VERTEX,
+            size: cap,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        Some((Some(buf), raw.len() as u32))
+        self.queue.write_buffer(&buf, 0, bytes);
+        self.instance_cache.insert(
+            cache_key,
+            InstanceEntry { hash: inst_hash, buf: buf.clone(), cap, count, used: tick },
+        );
+        Some((Some(buf), count))
     }
 
-    fn read_back(&self, mut encoder: wgpu::CommandEncoder, w: u32, h: u32) -> Result<Vec<u8>, RenderError> {
-        let t = self.targets.as_ref().expect("targets ensured");
+    fn read_back(&mut self, mut encoder: wgpu::CommandEncoder, w: u32, h: u32) -> Result<Vec<u8>, RenderError> {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded = w * 4;
         let padded = unpadded.div_ceil(align) * align;
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_readback"),
-            size: (padded * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let need = (padded * h) as u64;
+        if self.readback_buf.as_ref().is_none_or(|(_, cap)| *cap < need) {
+            let cap = need.next_power_of_two();
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("3d_readback"),
+                size: cap,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.readback_buf = Some((buf, cap));
+        }
+        let t = self.targets.as_ref().expect("targets ensured");
+        let buf = &self.readback_buf.as_ref().expect("readback ensured").0;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &t.out_tex,
@@ -1595,13 +1909,13 @@ impl Wgpu3dRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
+                buffer: buf,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.queue.submit(std::iter::once(encoder.finish()));
-        let slice = buf.slice(..);
+        let slice = buf.slice(..need);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -1622,6 +1936,72 @@ impl Wgpu3dRenderer {
         buf.unmap();
         Ok(out)
     }
+}
+
+fn ensure_wireframe_ib(
+    device: &wgpu::Device,
+    cache: &mut HashMap<u64, (wgpu::Buffer, u32, u64)>,
+    clock: &mut u64,
+    key: u64,
+    indices: &[u32],
+    prim: &str,
+) -> (wgpu::Buffer, u32) {
+    *clock += 1;
+    let tick = *clock;
+    if let Some((buf, count, used)) = cache.get_mut(&key) {
+        *used = tick;
+        return (buf.clone(), *count);
+    }
+    if cache.len() >= MAX_WIREFRAME_CACHE
+        && let Some(old) = cache.iter().min_by_key(|(_, (_, _, u))| *u).map(|(k, _)| *k)
+    {
+        cache.remove(&old);
+    }
+    let li = wireframe_indices(&Geometry { vertices: Vec::new(), indices: indices.to_vec() }, prim);
+    let count = li.len() as u32;
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mesh_lines"),
+        contents: bytemuck::cast_slice(&li),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    cache.insert(key, (buf.clone(), count, tick));
+    (buf, count)
+}
+
+fn ensure_deformed_vb(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut HashMap<(u64, usize, usize), (wgpu::Buffer, u64, u64)>,
+    clock: &mut u64,
+    key: (u64, usize, usize),
+    verts: &[Vertex3d],
+) -> wgpu::Buffer {
+    *clock += 1;
+    let tick = *clock;
+    let bytes: &[u8] = bytemuck::cast_slice(verts);
+    let need = (bytes.len() as u64).max(64);
+    if let Some((buf, cap, used)) = cache.get_mut(&key)
+        && *cap >= need
+    {
+        *used = tick;
+        queue.write_buffer(buf, 0, bytes);
+        return buf.clone();
+    }
+    if cache.len() >= MAX_DEFORMED_VBS
+        && let Some(old) = cache.iter().min_by_key(|(_, (_, _, u))| *u).map(|(k, _)| *k)
+    {
+        cache.remove(&old);
+    }
+    let cap = need.next_power_of_two();
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gltf_deformed_vb"),
+        size: cap,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buf, 0, bytes);
+    cache.insert(key, (buf.clone(), cap, tick));
+    buf
 }
 
 fn assemble_custom_wgsl(raw: &str) -> String {
@@ -1756,7 +2136,7 @@ fn pack_scene_uniforms(scene: &Scene3dSpec, cam: &ResolvedCamera, diags: &mut Ve
     let p = cam.position;
     let su = SceneUniforms {
         view_proj: cam.view_proj,
-        camera_pos: [p[0], p[1], p[2], hook_time()],
+        camera_pos: [p[0], p[1], p[2], scene.time.unwrap_or_else(hook_time)],
         ambient: [ambient[0], ambient[1], ambient[2], 0.0],
         counts: [count as u32, 0, 0, 0],
         fog_color,
@@ -2173,5 +2553,48 @@ mod tests {
         eprintln!("median static frame {median:.2} ms, new environment frame {cold:.1} ms");
         assert!(median <= 8.0, "median static frame {median:.2} ms > 8 ms");
         assert!(cold - median <= 150.0, "new environment costs {:.1} ms > 150 ms", cold - median);
+    }
+
+    #[test]
+    fn pooled_buffers_resize_and_reuse_cleanly() {
+        let Some(mut r) = gpu() else { return };
+        let mut s = Scene3dSpec {
+            lights: vec![Light3dSpec { intensity: 3.0, ..Default::default() }],
+            meshes: vec![Mesh3dSpec {
+                primitive: "box".into(),
+                color: "#7aa2f7".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let a = r.render_scene(&s, 64, 64).unwrap();
+        assert!(noisy(&a.diagnostics).is_empty(), "{:?}", a.diagnostics);
+
+        // Grow mesh count past initial 32-slot mesh_ubuf capacity + add instances.
+        s.meshes = (0..40)
+            .map(|i| Mesh3dSpec {
+                primitive: "box".into(),
+                position: [(i as f32 - 20.0) * 0.1, 0.0, 0.0],
+                scale: [0.2; 3],
+                color: "#f7768e".into(),
+                instances: if i == 0 {
+                    vec![
+                        lightitup_protocol::Instance3dSpec { position: [0.0, 0.2, 0.0], ..Default::default() },
+                        lightitup_protocol::Instance3dSpec { position: [0.0, -0.2, 0.0], ..Default::default() },
+                    ]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let b = r.render_scene(&s, 240, 160).unwrap();
+        assert!(noisy(&b.diagnostics).is_empty(), "{:?}", b.diagnostics);
+        assert_eq!(b.bgra.len(), 240 * 160 * 4);
+        assert_eq!(b.stats.draw_calls, 40);
+
+        // Reuse grown pooled buffers again.
+        let c = r.render_scene(&s, 240, 160).unwrap();
+        assert_eq!(c.bgra.len(), 240 * 160 * 4);
     }
 }

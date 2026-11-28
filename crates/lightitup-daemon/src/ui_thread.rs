@@ -695,6 +695,7 @@ fn layout_to_hit_rects(layout: &ComputedLayout) -> Vec<HitRect> {
             height: r.height,
             key: r.key,
             interactive: r.interactive,
+            pickable: r.pickable,
         })
         .collect()
 }

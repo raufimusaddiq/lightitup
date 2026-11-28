@@ -8,7 +8,7 @@ use std::sync::Arc;
 use lightitup_protocol::{Diagnostic, Geometry3dSpec};
 use wgpu::util::DeviceExt;
 
-use super::camera::{Aabb, IDENTITY, M4, mat4_mul};
+use super::camera::{Aabb, IDENTITY, M4, mat4_inverse, mat4_mul, normal_matrix, norm3, transform_point};
 use super::geometry::{Vertex3d, build_custom};
 use super::textures::{GpuTexture, decode_ldr_bytes, read_bytes, upload_rgba8};
 
@@ -29,17 +29,162 @@ pub(crate) struct ModelMaterial {
     pub alpha_cutoff: Option<f32>,
 }
 
+#[derive(Clone)]
+pub(crate) struct MorphTargetData {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 3]>,
+}
+
 pub(crate) struct ModelPart {
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
     pub indices: Vec<u32>,
+    pub base_vertices: Vec<Vertex3d>,
+    pub morph_targets: Vec<MorphTargetData>,
+    pub joints: Option<Vec<[u16; 4]>>,
+    pub weights: Option<Vec<[f32; 4]>>,
+    pub default_weights: Vec<f32>,
+    pub node_index: usize,
+    pub skin_index: Option<usize>,
     pub local: M4,
     pub local_aabb: Option<Aabb>,
     pub material: Arc<ModelMaterial>,
 }
 
+impl ModelPart {
+    pub fn has_deformers(&self) -> bool {
+        self.skin_index.is_some() || !self.morph_targets.is_empty()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GltfNode {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub children: Vec<usize>,
+    pub mesh_weights: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AnimInterp {
+    Step,
+    Linear,
+    CubicSpline,
+}
+
+pub(crate) enum AnimOutputs {
+    Translation(Vec<[f32; 3]>),
+    Rotation(Vec<[f32; 4]>),
+    Scale(Vec<[f32; 3]>),
+    Weights(Vec<f32>),
+}
+
+pub(crate) struct AnimChannel {
+    pub node_index: usize,
+    pub interp: AnimInterp,
+    pub inputs: Vec<f32>,
+    pub outputs: AnimOutputs,
+}
+
+pub(crate) struct GltfAnimation {
+    pub name: Option<String>,
+    pub duration: f32,
+    pub channels: Vec<AnimChannel>,
+}
+
+pub(crate) struct GltfSkin {
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Vec<M4>,
+}
+
 pub(crate) struct LoadedModel {
     pub parts: Vec<ModelPart>,
+    pub nodes: Vec<GltfNode>,
+    pub root_nodes: Vec<usize>,
+    pub animations: Vec<GltfAnimation>,
+    pub skins: Vec<GltfSkin>,
+}
+
+pub(crate) struct CpuModelPart {
+    pub indices: Vec<u32>,
+    pub base_vertices: Vec<Vertex3d>,
+    pub morph_targets: Vec<MorphTargetData>,
+    pub joints: Option<Vec<[u16; 4]>>,
+    pub weights: Option<Vec<[f32; 4]>>,
+    pub default_weights: Vec<f32>,
+    pub node_index: usize,
+    pub skin_index: Option<usize>,
+    pub local: M4,
+    pub local_aabb: Option<Aabb>,
+}
+
+impl CpuModelPart {
+    pub fn has_deformers(&self) -> bool {
+        !self.morph_targets.is_empty() || self.skin_index.is_some()
+    }
+}
+
+pub(crate) struct CpuModel {
+    pub parts: Vec<CpuModelPart>,
+    pub nodes: Vec<GltfNode>,
+    pub root_nodes: Vec<usize>,
+    pub animations: Vec<GltfAnimation>,
+    pub skins: Vec<GltfSkin>,
+}
+
+#[derive(Default)]
+struct CpuModelCache {
+    entries: HashMap<(String, u128, u64), (Arc<CpuModel>, u64)>,
+    clock: u64,
+}
+
+fn cpu_model_cache_key(uri: &str) -> (String, u128, u64) {
+    let meta = (!uri.starts_with("data:")).then(|| std::fs::metadata(uri).ok()).flatten();
+    (
+        uri.to_string(),
+        meta.as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        meta.map(|m| m.len()).unwrap_or(0),
+    )
+}
+
+pub(crate) fn load_cpu_model_cached(uri: &str) -> Option<Arc<CpuModel>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CpuModelCache>> = std::sync::OnceLock::new();
+    let mutex = CACHE.get_or_init(|| std::sync::Mutex::new(CpuModelCache::default()));
+    let key = cpu_model_cache_key(uri);
+    if let Ok(mut guard) = mutex.lock() {
+        guard.clock += 1;
+        let tick = guard.clock;
+        if let Some((m, used)) = guard.entries.get_mut(&key) {
+            *used = tick;
+            return Some(m.clone());
+        }
+    }
+    let mut diags = Vec::new();
+    let parsed = load_cpu_model(uri, &mut diags, "pick")?;
+    let arc = Arc::new(parsed);
+    if let Ok(mut guard) = mutex.lock() {
+        guard.clock += 1;
+        let tick = guard.clock;
+        if guard.entries.len() >= 16
+            && let Some(old) = guard.entries.iter().min_by_key(|(_, (_, u))| *u).map(|(k, _)| k.clone())
+        {
+            guard.entries.remove(&old);
+        }
+        guard.entries.insert(key, (arc.clone(), tick));
+    }
+    Some(arc)
+}
+
+pub(crate) struct EvaluatedPose {
+    pub node_worlds: Vec<M4>,
+    pub node_weights: Vec<Vec<f32>>,
+    pub skin_matrices: Vec<Vec<M4>>,
 }
 
 #[derive(Default)]
@@ -136,7 +281,16 @@ fn json_of(bytes: &[u8]) -> Option<serde_json::Value> {
     }
 }
 
-pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, diags: &mut Vec<Diagnostic>, source: &str) -> Option<LoadedModel> {
+struct ParsedGltfBase {
+    shown: String,
+    gltf: gltf::Gltf,
+    buffers: Vec<Vec<u8>>,
+    nodes: Vec<GltfNode>,
+    skins: Vec<GltfSkin>,
+    animations: Vec<GltfAnimation>,
+}
+
+fn parse_gltf_base(uri: &str, diags: &mut Vec<Diagnostic>, source: &str) -> Option<ParsedGltfBase> {
     let shown = if uri.starts_with("data:") { "data: URI".to_string() } else { uri.to_string() };
     let fail = |diags: &mut Vec<Diagnostic>, code: &str, msg: String| {
         diags.push(Diagnostic::error(code, msg).with_source(source));
@@ -163,15 +317,6 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
     };
     let doc = &gltf.document;
     let mut ignored = Vec::new();
-    if doc.animations().len() > 0 {
-        ignored.push("animations");
-    }
-    if doc.skins().len() > 0 {
-        ignored.push("skins");
-    }
-    if doc.meshes().any(|m| m.weights().is_some() || m.primitives().any(|p| p.morph_targets().len() > 0)) {
-        ignored.push("morph targets");
-    }
     if doc.cameras().len() > 0 {
         ignored.push("cameras");
     }
@@ -180,7 +325,7 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
     }
     if !ignored.is_empty() {
         diags.push(
-            Diagnostic::warning("gltf_feature_ignored", format!("`{shown}`: {} are not used in v0.2.0 (static models)", ignored.join(", ")))
+            Diagnostic::warning("gltf_feature_ignored", format!("`{shown}`: {} are not supported yet", ignored.join(", ")))
                 .with_source(source),
         );
     }
@@ -202,6 +347,201 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
         }
         buffers.push(data);
     }
+
+    let mut nodes: Vec<GltfNode> = doc
+        .nodes()
+        .map(|node| {
+            let (translation, rotation, scale) = node.transform().decomposed();
+            let mesh_weights = node
+                .weights()
+                .map(|w| w.to_vec())
+                .or_else(|| node.mesh().and_then(|m| m.weights().map(|w| w.to_vec())))
+                .unwrap_or_default();
+            GltfNode {
+                translation,
+                rotation,
+                scale,
+                children: node.children().map(|c| c.index()).collect(),
+                mesh_weights,
+            }
+        })
+        .collect();
+    if nodes.is_empty() {
+        nodes.push(GltfNode {
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            children: Vec::new(),
+            mesh_weights: Vec::new(),
+        });
+    }
+
+    let skins: Vec<GltfSkin> = doc
+        .skins()
+        .map(|skin| {
+            let reader = skin.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+            let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+            let mut inverse_bind_matrices: Vec<M4> = reader
+                .read_inverse_bind_matrices()
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            inverse_bind_matrices.resize(joints.len(), IDENTITY);
+            GltfSkin {
+                joints,
+                inverse_bind_matrices,
+            }
+        })
+        .collect();
+
+    let animations: Vec<GltfAnimation> = doc
+        .animations()
+        .map(|anim| {
+            let mut duration = 0.0f32;
+            let mut channels = Vec::new();
+            for ch in anim.channels() {
+                let reader = ch.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+                let Some(inputs_it) = reader.read_inputs() else { continue };
+                let inputs: Vec<f32> = inputs_it.collect();
+                if inputs.is_empty() {
+                    continue;
+                }
+                if let Some(&last_t) = inputs.last()
+                    && last_t.is_finite()
+                {
+                    duration = duration.max(last_t);
+                }
+                let interp = match ch.sampler().interpolation() {
+                    gltf::animation::Interpolation::Step => AnimInterp::Step,
+                    gltf::animation::Interpolation::Linear => AnimInterp::Linear,
+                    gltf::animation::Interpolation::CubicSpline => AnimInterp::CubicSpline,
+                };
+                let Some(raw_out) = reader.read_outputs() else { continue };
+                let outputs = match raw_out {
+                    gltf::animation::util::ReadOutputs::Translations(it) => {
+                        AnimOutputs::Translation(it.collect())
+                    }
+                    gltf::animation::util::ReadOutputs::Rotations(it) => {
+                        AnimOutputs::Rotation(it.into_f32().collect())
+                    }
+                    gltf::animation::util::ReadOutputs::Scales(it) => {
+                        AnimOutputs::Scale(it.collect())
+                    }
+                    gltf::animation::util::ReadOutputs::MorphTargetWeights(it) => {
+                        AnimOutputs::Weights(it.into_f32().collect())
+                    }
+                };
+                channels.push(AnimChannel {
+                    node_index: ch.target().node().index(),
+                    interp,
+                    inputs,
+                    outputs,
+                });
+            }
+            GltfAnimation {
+                name: anim.name().map(str::to_string),
+                duration,
+                channels,
+            }
+        })
+        .collect();
+
+    Some(ParsedGltfBase { shown, gltf, buffers, nodes, skins, animations })
+}
+
+fn build_cpu_part(
+    prim: &gltf::Primitive,
+    buffers: &[Vec<u8>],
+    default_weights: &[f32],
+    node_index: usize,
+    skin_index: Option<usize>,
+    local: M4,
+    diags: &mut Vec<Diagnostic>,
+    source: &str,
+) -> Option<CpuModelPart> {
+    if prim.mode() != gltf::mesh::Mode::Triangles {
+        return None;
+    }
+    let reader = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+    let pos = reader.read_positions()?;
+    let spec = Geometry3dSpec {
+        positions: pos.flatten().collect(),
+        normals: reader.read_normals().map(|n| n.flatten().collect()).unwrap_or_default(),
+        uvs: reader.read_tex_coords(0).map(|t| t.into_f32().flatten().collect()).unwrap_or_default(),
+        indices: reader.read_indices().map(|i| i.into_u32().collect()).unwrap_or_default(),
+    };
+    let mut gd = Vec::new();
+    let Some(mut geo) = build_custom(&spec, &mut gd) else {
+        diags.extend(gd.into_iter().map(|d| d.with_source(source)));
+        return None;
+    };
+    if let Some(tangents) = reader.read_tangents() {
+        for (v, t) in geo.vertices.iter_mut().zip(tangents) {
+            v.tangent = t;
+        }
+    }
+    let joints = reader.read_joints(0).map(|j| j.into_u16().collect::<Vec<[u16; 4]>>());
+    let weights = reader.read_weights(0).map(|w| w.into_f32().collect::<Vec<[f32; 4]>>());
+    let mut morph_targets = Vec::new();
+    for (mp, mn, mt) in reader.read_morph_targets() {
+        morph_targets.push(MorphTargetData {
+            positions: mp.map(|p| p.collect()).unwrap_or_default(),
+            normals: mn.map(|n| n.collect()).unwrap_or_default(),
+            tangents: mt.map(|t| t.collect()).unwrap_or_default(),
+        });
+    }
+    let local_aabb = Aabb::from_points(geo.vertices.iter().map(|v| v.position));
+    Some(CpuModelPart {
+        indices: geo.indices,
+        base_vertices: geo.vertices,
+        morph_targets,
+        joints,
+        weights,
+        default_weights: default_weights.to_vec(),
+        node_index,
+        skin_index,
+        local,
+        local_aabb,
+    })
+}
+
+fn load_cpu_model(uri: &str, diags: &mut Vec<Diagnostic>, source: &str) -> Option<CpuModel> {
+    let parsed = parse_gltf_base(uri, diags, source)?;
+    let doc = &parsed.gltf.document;
+    let scene = doc.default_scene().or_else(|| doc.scenes().next())?;
+    let root_nodes: Vec<usize> = scene.nodes().map(|n| n.index()).collect();
+    let mut parts = Vec::new();
+    let mut stack: Vec<(gltf::Node, M4)> = scene.nodes().map(|n| (n, IDENTITY)).collect();
+    while let Some((node, parent)) = stack.pop() {
+        let world = mat4_mul(&parent, &node.transform().matrix());
+        for child in node.children() {
+            stack.push((child, world));
+        }
+        let Some(mesh) = node.mesh() else { continue };
+        let node_index = node.index();
+        let skin_index = node.skin().map(|s| s.index());
+        let default_weights = parsed.nodes[node_index].mesh_weights.clone();
+        for prim in mesh.primitives() {
+            if let Some(cp) = build_cpu_part(&prim, &parsed.buffers, &default_weights, node_index, skin_index, world, diags, source) {
+                parts.push(cp);
+            }
+        }
+    }
+    (!parts.is_empty()).then_some(CpuModel {
+        parts,
+        nodes: parsed.nodes,
+        root_nodes,
+        animations: parsed.animations,
+        skins: parsed.skins,
+    })
+}
+
+pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, diags: &mut Vec<Diagnostic>, source: &str) -> Option<LoadedModel> {
+    let ParsedGltfBase { shown, gltf, buffers, nodes, skins, animations } = parse_gltf_base(uri, diags, source)?;
+    let fail = |diags: &mut Vec<Diagnostic>, code: &str, msg: String| {
+        diags.push(Diagnostic::error(code, msg).with_source(source));
+        None
+    };
+    let doc = &gltf.document;
 
     // Images → GPU textures, decoded lazily per (image, colorspace).
     let mut images: HashMap<(usize, bool), Option<Arc<GpuTexture>>> = HashMap::new();
@@ -239,6 +579,7 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
     let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) else {
         return fail(diags, "asset_decode_failed", format!("`{shown}` has no scene"));
     };
+    let root_nodes: Vec<usize> = scene.nodes().map(|n| n.index()).collect();
     let mut stack: Vec<(gltf::Node, M4)> = scene.nodes().map(|n| (n, IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let world = mat4_mul(&parent, &node.transform().matrix());
@@ -246,28 +587,13 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
             stack.push((child, world));
         }
         let Some(mesh) = node.mesh() else { continue };
+        let node_index = node.index();
+        let skin_index = node.skin().map(|s| s.index());
+        let default_weights = nodes[node_index].mesh_weights.clone();
         for prim in mesh.primitives() {
-            if prim.mode() != gltf::mesh::Mode::Triangles {
-                continue;
-            }
-            let reader = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
-            let Some(pos) = reader.read_positions() else { continue };
-            let spec = Geometry3dSpec {
-                positions: pos.flatten().collect(),
-                normals: reader.read_normals().map(|n| n.flatten().collect()).unwrap_or_default(),
-                uvs: reader.read_tex_coords(0).map(|t| t.into_f32().flatten().collect()).unwrap_or_default(),
-                indices: reader.read_indices().map(|i| i.into_u32().collect()).unwrap_or_default(),
-            };
-            let mut gd = Vec::new();
-            let Some(mut geo) = build_custom(&spec, &mut gd) else {
-                diags.extend(gd.into_iter().map(|d| d.with_source(source)));
+            let Some(cp) = build_cpu_part(&prim, &buffers, &default_weights, node_index, skin_index, world, diags, source) else {
                 continue;
             };
-            if let Some(tangents) = reader.read_tangents() {
-                for (v, t) in geo.vertices.iter_mut().zip(tangents) {
-                    v.tangent = t;
-                }
-            }
             let mat = prim.material();
             let material = materials
                 .entry(mat.index())
@@ -299,17 +625,24 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
             parts.push(ModelPart {
                 vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("gltf_vb"),
-                    contents: bytemuck::cast_slice::<Vertex3d, u8>(&geo.vertices),
+                    contents: bytemuck::cast_slice::<Vertex3d, u8>(&cp.base_vertices),
                     usage: wgpu::BufferUsages::VERTEX,
                 }),
                 ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("gltf_ib"),
-                    contents: bytemuck::cast_slice(&geo.indices),
+                    contents: bytemuck::cast_slice(&cp.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 }),
-                local_aabb: Aabb::from_points(geo.vertices.iter().map(|v| v.position)),
-                indices: geo.indices,
-                local: world,
+                local_aabb: cp.local_aabb,
+                indices: cp.indices,
+                base_vertices: cp.base_vertices,
+                morph_targets: cp.morph_targets,
+                joints: cp.joints,
+                weights: cp.weights,
+                default_weights: cp.default_weights,
+                node_index: cp.node_index,
+                skin_index: cp.skin_index,
+                local: cp.local,
                 material,
             });
         }
@@ -317,7 +650,452 @@ pub(crate) fn load_model(device: &wgpu::Device, queue: &wgpu::Queue, uri: &str, 
     if parts.is_empty() {
         return fail(diags, "asset_decode_failed", format!("`{shown}` contains no triangle meshes"));
     }
-    Some(LoadedModel { parts })
+    Some(LoadedModel {
+        parts,
+        nodes,
+        root_nodes,
+        animations,
+        skins,
+    })
+}
+
+fn mat4_trs_quat(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> M4 {
+    let ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let [x, y, z, w] = if ql > 1e-6 {
+        [q[0] / ql, q[1] / ql, q[2] / ql, q[3] / ql]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+    let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+    [
+        [(1.0 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0.0],
+        [(xy - wz) * s[1], (1.0 - (xx + zz)) * s[1], (yz + wx) * s[1], 0.0],
+        [(xz + wy) * s[2], (yz - wx) * s[2], (1.0 - (xx + yy)) * s[2], 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+fn slerp_quat(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let mut b = b;
+    if dot < 0.0 {
+        dot = -dot;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    let out = if dot > 0.9995 {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]
+    } else {
+        let theta0 = dot.clamp(-1.0, 1.0).acos();
+        let theta = theta0 * t;
+        let sin_theta = theta.sin();
+        let sin_theta0 = theta0.sin().max(1e-6);
+        let s0 = theta.cos() - dot * sin_theta / sin_theta0;
+        let s1 = sin_theta / sin_theta0;
+        [
+            s0 * a[0] + s1 * b[0],
+            s0 * a[1] + s1 * b[1],
+            s0 * a[2] + s1 * b[2],
+            s0 * a[3] + s1 * b[3],
+        ]
+    };
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if len > 1e-6 {
+        [out[0] / len, out[1] / len, out[2] / len, out[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn keyframe_interval(inputs: &[f32], t: f32) -> (usize, usize, f32, f32) {
+    if inputs.len() <= 1 || t <= inputs[0] {
+        return (0, 0, 0.0, 0.0);
+    }
+    let last = inputs.len() - 1;
+    if t >= inputs[last] {
+        return (last, last, 0.0, 0.0);
+    }
+    let idx = inputs.partition_point(|&v| v <= t).saturating_sub(1).min(last - 1);
+    let dt = (inputs[idx + 1] - inputs[idx]).max(1e-6);
+    let u = ((t - inputs[idx]) / dt).clamp(0.0, 1.0);
+    (idx, idx + 1, u, dt)
+}
+
+fn hermite(p0: f32, m0: f32, p1: f32, m1: f32, u: f32, dt: f32) -> f32 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    (2.0 * u3 - 3.0 * u2 + 1.0) * p0
+        + (u3 - 2.0 * u2 + u) * dt * m0
+        + (-2.0 * u3 + 3.0 * u2) * p1
+        + (u3 - u2) * dt * m1
+}
+
+fn sample_vec3(vals: &[[f32; 3]], interp: AnimInterp, i0: usize, i1: usize, u: f32, dt: f32) -> [f32; 3] {
+    match interp {
+        AnimInterp::Step => vals[i0],
+        AnimInterp::Linear => {
+            let (a, b) = (vals[i0], vals[i1]);
+            [
+                a[0] + (b[0] - a[0]) * u,
+                a[1] + (b[1] - a[1]) * u,
+                a[2] + (b[2] - a[2]) * u,
+            ]
+        }
+        AnimInterp::CubicSpline => {
+            if vals.len() >= (i1 + 1) * 3 {
+                let p0 = vals[i0 * 3 + 1];
+                let out0 = vals[i0 * 3 + 2];
+                let in1 = vals[i1 * 3];
+                let p1 = vals[i1 * 3 + 1];
+                if i0 == i1 {
+                    return p0;
+                }
+                [
+                    hermite(p0[0], out0[0], p1[0], in1[0], u, dt),
+                    hermite(p0[1], out0[1], p1[1], in1[1], u, dt),
+                    hermite(p0[2], out0[2], p1[2], in1[2], u, dt),
+                ]
+            } else {
+                vals[i0]
+            }
+        }
+    }
+}
+
+fn sample_quat(vals: &[[f32; 4]], interp: AnimInterp, i0: usize, i1: usize, u: f32, dt: f32) -> [f32; 4] {
+    match interp {
+        AnimInterp::Step => vals[i0],
+        AnimInterp::Linear => {
+            if i0 == i1 {
+                vals[i0]
+            } else {
+                slerp_quat(vals[i0], vals[i1], u)
+            }
+        }
+        AnimInterp::CubicSpline => {
+            if vals.len() >= (i1 + 1) * 3 {
+                let p0 = vals[i0 * 3 + 1];
+                let out0 = vals[i0 * 3 + 2];
+                let in1 = vals[i1 * 3];
+                let p1 = vals[i1 * 3 + 1];
+                if i0 == i1 {
+                    return p0;
+                }
+                let q = [
+                    hermite(p0[0], out0[0], p1[0], in1[0], u, dt),
+                    hermite(p0[1], out0[1], p1[1], in1[1], u, dt),
+                    hermite(p0[2], out0[2], p1[2], in1[2], u, dt),
+                    hermite(p0[3], out0[3], p1[3], in1[3], u, dt),
+                ];
+                let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                if len > 1e-6 {
+                    [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                }
+            } else {
+                vals[i0]
+            }
+        }
+    }
+}
+
+fn select_animation<'a>(animations: &'a [GltfAnimation], clip: Option<&str>) -> Option<&'a GltfAnimation> {
+    if animations.is_empty() {
+        return None;
+    }
+    match clip {
+        None | Some("") | Some("*") => animations.first(),
+        Some(sel) => {
+            if let Some(a) = animations.iter().find(|a| a.name.as_deref() == Some(sel)) {
+                return Some(a);
+            }
+            if let Ok(idx) = sel.parse::<usize>() {
+                return animations.get(idx);
+            }
+            animations.first()
+        }
+    }
+}
+
+/// Evaluates glTF node transforms, morph weights, and skin matrices at `time_s`.
+pub(crate) fn evaluate_model_pose(
+    model: &LoadedModel,
+    clip: Option<&str>,
+    time_s: f32,
+    speed: f32,
+    looping: bool,
+) -> EvaluatedPose {
+    evaluate_rig_pose(&model.nodes, &model.root_nodes, &model.animations, &model.skins, clip, time_s, speed, looping)
+}
+
+pub(crate) fn evaluate_cpu_pose(
+    model: &CpuModel,
+    clip: Option<&str>,
+    time_s: f32,
+    speed: f32,
+    looping: bool,
+) -> EvaluatedPose {
+    evaluate_rig_pose(&model.nodes, &model.root_nodes, &model.animations, &model.skins, clip, time_s, speed, looping)
+}
+
+fn evaluate_rig_pose(
+    nodes: &[GltfNode],
+    root_nodes: &[usize],
+    animations: &[GltfAnimation],
+    skins: &[GltfSkin],
+    clip: Option<&str>,
+    time_s: f32,
+    speed: f32,
+    looping: bool,
+) -> EvaluatedPose {
+    let mut local_nodes = nodes.to_vec();
+    if let Some(anim) = select_animation(animations, clip) {
+        let t_scaled = if time_s.is_finite() { time_s * speed } else { 0.0 };
+        let anim_t = if anim.duration <= 1e-6 {
+            0.0
+        } else if looping {
+            t_scaled.rem_euclid(anim.duration)
+        } else {
+            t_scaled.clamp(0.0, anim.duration)
+        };
+        for ch in &anim.channels {
+            let Some(node) = local_nodes.get_mut(ch.node_index) else { continue };
+            let (i0, i1, u, dt) = keyframe_interval(&ch.inputs, anim_t);
+            match &ch.outputs {
+                AnimOutputs::Translation(v) if !v.is_empty() => {
+                    node.translation = sample_vec3(v, ch.interp, i0.min(v.len() - 1), i1.min(v.len() - 1), u, dt);
+                }
+                AnimOutputs::Rotation(v) if !v.is_empty() => {
+                    node.rotation = sample_quat(v, ch.interp, i0.min(v.len() - 1), i1.min(v.len() - 1), u, dt);
+                }
+                AnimOutputs::Scale(v) if !v.is_empty() => {
+                    node.scale = sample_vec3(v, ch.interp, i0.min(v.len() - 1), i1.min(v.len() - 1), u, dt);
+                }
+                AnimOutputs::Weights(v) if !v.is_empty() => {
+                    let keys = ch.inputs.len().max(1);
+                    let stride = match ch.interp {
+                        AnimInterp::CubicSpline => v.len() / (keys * 3),
+                        _ => v.len() / keys,
+                    };
+                    if stride > 0 {
+                        let mut out_w = vec![0.0f32; stride];
+                        for k in 0..stride {
+                            out_w[k] = match ch.interp {
+                                AnimInterp::Step => v[i0 * stride + k],
+                                AnimInterp::Linear => {
+                                    let a = v[i0 * stride + k];
+                                    let b = v[i1 * stride + k];
+                                    a + (b - a) * u
+                                }
+                                AnimInterp::CubicSpline => {
+                                    let p0 = v[(i0 * 3 + 1) * stride + k];
+                                    if i0 == i1 {
+                                        p0
+                                    } else {
+                                        let out0 = v[(i0 * 3 + 2) * stride + k];
+                                        let in1 = v[(i1 * 3) * stride + k];
+                                        let p1 = v[(i1 * 3 + 1) * stride + k];
+                                        hermite(p0, out0, p1, in1, u, dt)
+                                    }
+                                }
+                            };
+                        }
+                        node.mesh_weights = out_w;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut node_worlds = vec![IDENTITY; local_nodes.len()];
+    let mut stack: Vec<(usize, M4)> = root_nodes.iter().map(|&r| (r, IDENTITY)).collect();
+    while let Some((idx, parent)) = stack.pop() {
+        let Some(nd) = local_nodes.get(idx) else { continue };
+        let w = mat4_mul(&parent, &mat4_trs_quat(nd.translation, nd.rotation, nd.scale));
+        node_worlds[idx] = w;
+        for &child in &nd.children {
+            stack.push((child, w));
+        }
+    }
+
+    let skin_matrices = skins
+        .iter()
+        .map(|skin| {
+            skin.joints
+                .iter()
+                .enumerate()
+                .map(|(ji, &joint_node)| {
+                    let jw = node_worlds.get(joint_node).copied().unwrap_or(IDENTITY);
+                    let ibm = skin.inverse_bind_matrices.get(ji).copied().unwrap_or(IDENTITY);
+                    mat4_mul(&jw, &ibm)
+                })
+                .collect()
+        })
+        .collect();
+
+    let node_weights = local_nodes.into_iter().map(|n| n.mesh_weights).collect();
+    EvaluatedPose {
+        node_worlds,
+        node_weights,
+        skin_matrices,
+    }
+}
+
+/// Applies glTF morph target deltas + linear-blend skeletal skinning into `out` in `part`'s local mesh space.
+pub(crate) fn deform_part_vertices(
+    part: &ModelPart,
+    pose: &EvaluatedPose,
+    morph_override: &[f32],
+    out: &mut Vec<Vertex3d>,
+) {
+    deform_raw_vertices(
+        &part.base_vertices,
+        &part.morph_targets,
+        &part.default_weights,
+        part.node_index,
+        part.skin_index,
+        part.joints.as_deref(),
+        part.weights.as_deref(),
+        pose,
+        morph_override,
+        out,
+    );
+}
+
+pub(crate) fn deform_cpu_part_vertices(
+    part: &CpuModelPart,
+    pose: &EvaluatedPose,
+    morph_override: &[f32],
+    out: &mut Vec<Vertex3d>,
+) {
+    deform_raw_vertices(
+        &part.base_vertices,
+        &part.morph_targets,
+        &part.default_weights,
+        part.node_index,
+        part.skin_index,
+        part.joints.as_deref(),
+        part.weights.as_deref(),
+        pose,
+        morph_override,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deform_raw_vertices(
+    base_vertices: &[Vertex3d],
+    morph_targets: &[MorphTargetData],
+    default_weights: &[f32],
+    node_index: usize,
+    skin_index: Option<usize>,
+    joints: Option<&[[u16; 4]]>,
+    jweights: Option<&[[f32; 4]]>,
+    pose: &EvaluatedPose,
+    morph_override: &[f32],
+    out: &mut Vec<Vertex3d>,
+) {
+    out.clear();
+    out.extend_from_slice(base_vertices);
+
+    let weights: &[f32] = if !morph_override.is_empty() {
+        morph_override
+    } else if let Some(nw) = pose.node_weights.get(node_index).filter(|w| !w.is_empty()) {
+        nw.as_slice()
+    } else {
+        default_weights
+    };
+
+    if !morph_targets.is_empty() && !weights.is_empty() {
+        for (ti, mt) in morph_targets.iter().enumerate() {
+            let w = weights.get(ti).copied().unwrap_or(0.0);
+            if w.abs() < 1e-6 {
+                continue;
+            }
+            for (vi, v) in out.iter_mut().enumerate() {
+                if let Some(dp) = mt.positions.get(vi) {
+                    v.position[0] += dp[0] * w;
+                    v.position[1] += dp[1] * w;
+                    v.position[2] += dp[2] * w;
+                }
+                if let Some(dn) = mt.normals.get(vi) {
+                    v.normal[0] += dn[0] * w;
+                    v.normal[1] += dn[1] * w;
+                    v.normal[2] += dn[2] * w;
+                }
+                if let Some(dt) = mt.tangents.get(vi) {
+                    v.tangent[0] += dt[0] * w;
+                    v.tangent[1] += dt[1] * w;
+                    v.tangent[2] += dt[2] * w;
+                }
+            }
+        }
+        for v in out.iter_mut() {
+            v.normal = norm3(v.normal);
+            let t = norm3([v.tangent[0], v.tangent[1], v.tangent[2]]);
+            v.tangent[0] = t[0];
+            v.tangent[1] = t[1];
+            v.tangent[2] = t[2];
+        }
+    }
+
+    if let (Some(si), Some(joints), Some(jweights)) = (skin_index, joints, jweights)
+        && let Some(raw_skin) = pose.skin_matrices.get(si)
+    {
+        let mesh_inv = pose
+            .node_worlds
+            .get(node_index)
+            .map(mat4_inverse)
+            .unwrap_or(IDENTITY);
+        let local_joints: Vec<M4> = raw_skin.iter().map(|m| mat4_mul(&mesh_inv, m)).collect();
+        for (vi, v) in out.iter_mut().enumerate() {
+            let Some(&js) = joints.get(vi) else { continue };
+            let Some(&ws) = jweights.get(vi) else { continue };
+            let wsum = ws[0] + ws[1] + ws[2] + ws[3];
+            if wsum < 1e-6 {
+                continue;
+            }
+            let mut m = [[0.0f32; 4]; 4];
+            for k in 0..4 {
+                let wk = ws[k] / wsum;
+                if wk == 0.0 {
+                    continue;
+                }
+                let jm = local_joints.get(js[k] as usize).copied().unwrap_or(IDENTITY);
+                for c in 0..4 {
+                    for r in 0..4 {
+                        m[c][r] += jm[c][r] * wk;
+                    }
+                }
+            }
+            v.position = transform_point(&m, v.position);
+            let nm = normal_matrix(&m);
+            let n = [
+                nm[0][0] * v.normal[0] + nm[1][0] * v.normal[1] + nm[2][0] * v.normal[2],
+                nm[0][1] * v.normal[0] + nm[1][1] * v.normal[1] + nm[2][1] * v.normal[2],
+                nm[0][2] * v.normal[0] + nm[1][2] * v.normal[1] + nm[2][2] * v.normal[2],
+            ];
+            v.normal = norm3(n);
+            let t = [
+                m[0][0] * v.tangent[0] + m[1][0] * v.tangent[1] + m[2][0] * v.tangent[2],
+                m[0][1] * v.tangent[0] + m[1][1] * v.tangent[1] + m[2][1] * v.tangent[2],
+                m[0][2] * v.tangent[0] + m[1][2] * v.tangent[1] + m[2][2] * v.tangent[2],
+            ];
+            let tn = norm3(t);
+            v.tangent[0] = tn[0];
+            v.tangent[1] = tn[1];
+            v.tangent[2] = tn[2];
+        }
+    }
 }
 
 #[cfg(test)]
@@ -504,5 +1282,137 @@ pub(crate) mod tests {
         s.meshes[0].color = "#0000ff".into();
         let out = r.render_scene(&s, 64, 64).unwrap();
         assert!(is_red(px(&out.bgra, 64, 32, 36)));
+    }
+
+    #[test]
+    fn gltf_node_animation_translates_mesh() {
+        let Some(mut r) = gpu() else { return };
+        let dir = assets_dir("anim_node");
+        let (mut doc, mut bin) = triangle_gltf(json!({}), None);
+        let t_off = bin.len();
+        for v in [0.0f32, 0.5] {
+            bin.extend(v.to_le_bytes());
+        }
+        let v_off = bin.len();
+        for v in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0] {
+            bin.extend(v.to_le_bytes());
+        }
+        doc["buffers"][0]["byteLength"] = json!(bin.len());
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({ "buffer": 0, "byteOffset": t_off, "byteLength": 8 }));
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({ "buffer": 0, "byteOffset": v_off, "byteLength": 24 }));
+        doc["accessors"].as_array_mut().unwrap().push(json!({ "bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [0.5] }));
+        doc["accessors"].as_array_mut().unwrap().push(json!({ "bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3" }));
+        doc["animations"] = json!([{
+            "name": "slide",
+            "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }],
+            "samplers": [{ "input": 2, "interpolation": "LINEAR", "output": 3 }]
+        }]);
+        let p = dir.join("slide.glb");
+        std::fs::write(&p, glb(&doc, &bin)).unwrap();
+
+        let mut s = scene_with(&p);
+        s.meshes[0].animation = Some("slide".into());
+        s.meshes[0].animation_time = Some(0.0);
+        let out0 = r.render_scene(&s, 64, 64).unwrap();
+        assert!(!out0.diagnostics.iter().any(|d| d.code == "gltf_feature_ignored"), "{:?}", out0.diagnostics);
+        assert!(is_red(px(&out0.bgra, 64, 32, 36)), "at t=0 triangle covers center");
+
+        s.meshes[0].animation_time = Some(0.45);
+        let out1 = r.render_scene(&s, 64, 64).unwrap();
+        assert!(!is_red(px(&out1.bgra, 64, 32, 36)), "at t=0.45 triangle slides off center");
+    }
+
+    #[test]
+    fn gltf_skeletal_skinning_deforms_vertices() {
+        let Some(mut r) = gpu() else { return };
+        let dir = assets_dir("skin");
+        let (mut doc, mut bin) = triangle_gltf(json!({}), None);
+        // bin is 44 bytes (4-byte aligned from triangle_gltf's +2 padding). Append JOINTS_0 (VEC4 UNSIGNED_SHORT), WEIGHTS_0, times, translations.
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let j_off = bin.len();
+        for _ in 0..3 {
+            for u in [0u16, 0, 0, 0] {
+                bin.extend(u.to_le_bytes());
+            }
+        }
+        let w_off = bin.len();
+        for _ in 0..3 {
+            for f in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let t_off = bin.len();
+        for f in [0.0f32, 0.5] {
+            bin.extend(f.to_le_bytes());
+        }
+        let tv_off = bin.len();
+        for f in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0] {
+            bin.extend(f.to_le_bytes());
+        }
+        doc["buffers"][0]["byteLength"] = json!(bin.len());
+        doc["bufferViews"].as_array_mut().unwrap().extend([
+            json!({ "buffer": 0, "byteOffset": j_off, "byteLength": 24 }),
+            json!({ "buffer": 0, "byteOffset": w_off, "byteLength": 48 }),
+            json!({ "buffer": 0, "byteOffset": t_off, "byteLength": 8 }),
+            json!({ "buffer": 0, "byteOffset": tv_off, "byteLength": 24 }),
+        ]);
+        doc["accessors"].as_array_mut().unwrap().extend([
+            json!({ "bufferView": 2, "componentType": 5123, "count": 3, "type": "VEC4" }),
+            json!({ "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" }),
+            json!({ "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [0.5] }),
+            json!({ "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3" }),
+        ]);
+        doc["scenes"] = json!([{ "nodes": [0, 1] }]);
+        doc["nodes"] = json!([{ "mesh": 0, "skin": 0 }, {}]);
+        doc["skins"] = json!([{ "joints": [1] }]);
+        doc["meshes"][0]["primitives"][0]["attributes"]["JOINTS_0"] = json!(2);
+        doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"] = json!(3);
+        doc["animations"] = json!([{
+            "name": "bone",
+            "channels": [{ "sampler": 0, "target": { "node": 1, "path": "translation" } }],
+            "samplers": [{ "input": 4, "interpolation": "LINEAR", "output": 5 }]
+        }]);
+        let p = dir.join("skinned.glb");
+        std::fs::write(&p, glb(&doc, &bin)).unwrap();
+
+        let mut s = scene_with(&p);
+        s.meshes[0].animation = Some("bone".into());
+        s.meshes[0].animation_time = Some(0.0);
+        let out0 = r.render_scene(&s, 64, 64).unwrap();
+        assert!(!out0.diagnostics.iter().any(|d| d.code == "gltf_feature_ignored"), "{:?}", out0.diagnostics);
+        assert!(is_red(px(&out0.bgra, 64, 32, 36)));
+
+        s.meshes[0].animation_time = Some(0.45);
+        let out1 = r.render_scene(&s, 64, 64).unwrap();
+        assert!(!is_red(px(&out1.bgra, 64, 32, 36)), "skinned mesh must translate with joint");
+    }
+
+    #[test]
+    fn gltf_morph_target_deforms_positions() {
+        let Some(mut r) = gpu() else { return };
+        let dir = assets_dir("morph");
+        let (mut doc, mut bin) = triangle_gltf(json!({}), None);
+        let m_off = bin.len();
+        for _ in 0..3 {
+            for f in [2.0f32, 0.0, 0.0] {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        doc["buffers"][0]["byteLength"] = json!(bin.len());
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({ "buffer": 0, "byteOffset": m_off, "byteLength": 36 }));
+        doc["accessors"].as_array_mut().unwrap().push(json!({ "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3" }));
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{ "POSITION": 2 }]);
+        let p = dir.join("morph.glb");
+        std::fs::write(&p, glb(&doc, &bin)).unwrap();
+
+        let mut s = scene_with(&p);
+        let out0 = r.render_scene(&s, 64, 64).unwrap();
+        assert!(is_red(px(&out0.bgra, 64, 32, 36)));
+
+        s.meshes[0].morph_weights = vec![1.0];
+        let out1 = r.render_scene(&s, 64, 64).unwrap();
+        assert!(!is_red(px(&out1.bgra, 64, 32, 36)), "morph weight=1.0 must displace triangle");
     }
 }

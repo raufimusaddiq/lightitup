@@ -154,4 +154,4 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture details, [`docs/SHOWCASE
 
 ## 📄 License
 
-[MIT](Cargo.toml)
+[MIT](LICENSE)

@@ -2,6 +2,11 @@
 
 All notable changes to LightItUp are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Community files: `LICENSE` (MIT), `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `ACCESSIBILITY.md`, issue and pull request templates.
+
 ## [0.2.1] - 2026-11-28
 
 ### Added

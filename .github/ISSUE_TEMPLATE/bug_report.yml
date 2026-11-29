@@ -1,0 +1,35 @@
+name: Bug report
+description: Something renders wrong, crashes, or behaves unexpectedly
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected instead. Screenshots help a lot for rendering bugs.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The widget source or the agent prompt that triggers it, if you can share it.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LightItUp version
+      placeholder: v0.2.1
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version and GPU
+      placeholder: Windows 11 24H2, RTX 3060
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / diagnostics
+      render: text

@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest an engine capability or improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The widget or agent workflow you can't build today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Remember the engine stays a blank canvas, so capabilities rather than presets.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

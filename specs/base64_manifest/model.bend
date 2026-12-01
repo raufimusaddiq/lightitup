@@ -121,8 +121,26 @@ def decode_quad(q: Quantum) -> Maybe<Chunk>:
     case _:
       None{}
 
-def sym_pad(s: Symbol) -> Nat:
-  match s:
+# Decode then re-encode when decodable, else hand the quantum back. This lets
+# the right-inverse law be stated for every quantum, canonical or not.
+def reencode_or_self_m(+q: Quantum, m: Maybe<Chunk>) -> Quantum:
+  match m:
+    case None{}:
+      q
+    case Some{c}:
+      encode_chunk(c)
+
+def reencode_or_self(+q: Quantum) -> Quantum:
+  reencode_or_self_m(q, decode_quad(q))
+
+def is_none(m: Maybe<Chunk>) -> Bool:
+  match m:
+    case None{}:
+      True{}
+    case Some{c}:
+      False{}
+
+def sym_pad(s: Symbol) -> Nat:  match s:
     case SData{s}:
       0n
     case Pad{}:
@@ -303,16 +321,31 @@ def ident_ok(i: Ident) -> Bool:
     case NonBlank{first, rest}:
       True{}
 
+# Short-circuiting conjunction of the five manifest checks. Matching one
+# definite False in any position collapses the gate.
+def gate5(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool) -> Bool:
+  match a:
+    case False{}:
+      False{}
+    case True{}:
+      match b:
+        case False{}:
+          False{}
+        case True{}:
+          match c:
+            case False{}:
+              False{}
+            case True{}:
+              match d:
+                case False{}:
+                  False{}
+                case True{}:
+                  e
+
 def validate(m: Manifest) -> Bool:
   match m:
     case Manifest{id, entry, window, top_level_size}:
       match window:
         case WinCfg{width, height}:
-          Bool.and(dim_ok(width),
-            Bool.and(dim_ok(height),
-              Bool.and(ident_ok(id),
-                Bool.and(ident_ok(entry), Bool.not(top_level_size)))))
-
-def good_manifest() -> Manifest:
-  Manifest{NonBlank{'a', Nil{}}, NonBlank{'e', Nil{}},
-           WinCfg{DPositive{1}, DPositive{1}}, False{}}
+          gate5(dim_ok(width), dim_ok(height), ident_ok(id),
+                ident_ok(entry), Bool.not(top_level_size))

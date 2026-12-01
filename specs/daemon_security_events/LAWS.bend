@@ -285,7 +285,7 @@ law import_atomic_oversized:
   for tail: M.Entries
   {M.import_writes(M.ECons{M.Entry{M.PSafe{}, (1n + l : Nat)}, tail}, l) == 0n : Nat}
 
-# Proof-relevant order helpers for the length bound.
+# Proof-relevant order and accumulator helpers for coalescing.
 law le_refl:
   for n: Nat
   M.le_rel(n, n)
@@ -296,7 +296,44 @@ law le_succ:
   for ih: M.le_rel(a, n)
   M.le_rel(a, (1n + n : Nat))
 
-law go_combine:
+law le_trans:
+  for a: Nat
+  for b: Nat
+  for c: Nat
+  for h1: M.le_rel(a, b)
+  for h2: M.le_rel(b, c)
+  M.le_rel(a, c)
+
+law sum_add_assoc:
+  for a: Nat
+  for b: Nat
+  for c: Nat
+  {M.sum_add(a, M.sum_add(b, c)) == M.sum_add(M.sum_add(a, b), c) : Nat}
+
+law acc_combine_none:
+  for b: M.WAcc
+  {M.acc_combine(b, M.ANone{}) == b : M.WAcc}
+
+law acc_combine_add:
+  for b: M.WAcc
+  for a: M.WAcc
+  for d: Nat
+  {M.acc_combine(b, M.acc_add(a, d)) == M.acc_add(M.acc_combine(b, a), d) : M.WAcc}
+
+# Pass 1 (dedup_for / dedup_state) laws.
+law dedup_for_combine:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +h1: Bool
+  for +p1: Bool
+  for +r1: Bool
+  for +h2: Bool
+  for +p2: Bool
+  for +r2: Bool
+  {M.dedup_for(w, xs, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))
+     == M.dedup_for(w, M.dedup_for(w, xs, h1, p1, r1), h2, p2, r2) : M.EvList}
+
+law dedup_for_commute:
   for xs: M.EvList
   for +h1: Bool
   for +p1: Bool
@@ -304,105 +341,329 @@ law go_combine:
   for +h2: Bool
   for +p2: Bool
   for +r2: Bool
-  {M.go(xs, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))
-     == M.go(M.go(xs, h1, p1, r1), h2, p2, r2) : M.EvList}
+  {M.dedup_for(M.W1{}, M.dedup_for(M.W2{}, xs, h2, p2, r2), h1, p1, r1)
+     == M.dedup_for(M.W2{}, M.dedup_for(M.W1{}, xs, h1, p1, r1), h2, p2, r2) : M.EvList}
 
-law go_len_le:
+law dedup_state_idem:
+  for +xs: M.EvList
+  {M.dedup_state(M.dedup_state(xs)) == M.dedup_state(xs) : M.EvList}
+
+law dedup_for_len_le:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.ev_len(M.dedup_for(w, xs, sh, sp, sr)), M.ev_len(xs))
+
+law dedup_for_clicks:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  {M.clicks(M.dedup_for(w, xs, sh, sp, sr)) == M.clicks(xs) : List<M.ClickEv>}
+
+law dedup_for_no_hover:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sp: Bool
+  for +sr: Bool
+  {0n == M.count_hover(w, M.dedup_for(w, xs, True{}, sp, sr)) : Nat}
+
+law dedup_for_hover_le:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.count_hover(w, M.dedup_for(w, xs, sh, sp, sr)), 1n)
+
+law dedup_for_hover_other_w1:
   for xs: M.EvList
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  M.le_rel(M.ev_len(M.go(xs, sh, sp, sr)), M.ev_len(xs))
+  {M.count_hover(M.W2{}, M.dedup_for(M.W1{}, xs, sh, sp, sr)) == M.count_hover(M.W2{}, xs) : Nat}
 
-law go_clicks:
+law dedup_for_hover_other_w2:
   for xs: M.EvList
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  {M.clicks(xs) == M.clicks(M.go(xs, sh, sp, sr)) : List<Nat>}
+  {M.count_hover(M.W1{}, M.dedup_for(M.W2{}, xs, sh, sp, sr)) == M.count_hover(M.W1{}, xs) : Nat}
 
-law go_no_hover:
+law dedup_for_no_pointer:
   for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
+  for +sr: Bool
+  {0n == M.count_pointer(w, M.dedup_for(w, xs, sh, True{}, sr)) : Nat}
+
+law dedup_for_pointer_le:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  {0n == M.count_hover(M.go(xs, True{}, sp, sr)) : Nat}
+  M.le_rel(M.count_pointer(w, M.dedup_for(w, xs, sh, sp, sr)), 1n)
 
-law go_hover_le:
+law dedup_for_pointer_other_w1:
   for xs: M.EvList
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  M.le_rel(M.count_hover(M.go(xs, sh, sp, sr)), 1n)
+  {M.count_pointer(M.W2{}, M.dedup_for(M.W1{}, xs, sh, sp, sr)) == M.count_pointer(M.W2{}, xs) : Nat}
 
-law go_no_pointer:
-  for xs: M.EvList
-  for +sh: Bool
-  for +sr: Bool
-  {0n == M.count_pointer(M.go(xs, sh, True{}, sr)) : Nat}
-
-law go_pointer_le:
+law dedup_for_pointer_other_w2:
   for xs: M.EvList
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  M.le_rel(M.count_pointer(M.go(xs, sh, sp, sr)), 1n)
+  {M.count_pointer(M.W1{}, M.dedup_for(M.W2{}, xs, sh, sp, sr)) == M.count_pointer(M.W1{}, xs) : Nat}
 
-law go_no_inprogress:
+law dedup_for_no_inprogress:
   for xs: M.EvList
+  for +w: M.Wid
   for +sh: Bool
   for +sp: Bool
-  {0n == M.count_inprogress(M.go(xs, sh, sp, True{})) : Nat}
+  {0n == M.count_inprogress(w, M.dedup_for(w, xs, sh, sp, True{})) : Nat}
 
-law go_inprogress_le:
+law dedup_for_inprogress_le:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.count_inprogress(w, M.dedup_for(w, xs, sh, sp, sr)), 1n)
+
+law dedup_for_inprogress_other_w1:
   for xs: M.EvList
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  M.le_rel(M.count_inprogress(M.go(xs, sh, sp, sr)), 1n)
+  {M.count_inprogress(M.W2{}, M.dedup_for(M.W1{}, xs, sh, sp, sr)) == M.count_inprogress(M.W2{}, xs) : Nat}
 
-law go_finished:
+law dedup_for_inprogress_other_w2:
   for xs: M.EvList
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  {M.count_finished(M.go(xs, sh, sp, sr)) == M.count_finished(xs) : Nat}
+  {M.count_inprogress(M.W1{}, M.dedup_for(M.W2{}, xs, sh, sp, sr)) == M.count_inprogress(M.W1{}, xs) : Nat}
 
-law go_segment_sum:
+law dedup_for_finished:
   for xs: M.EvList
+  for +wd: M.Wid
+  for +wo: M.Wid
   for +sh: Bool
   for +sp: Bool
   for +sr: Bool
-  {M.segment_sum(M.go(xs, sh, sp, sr)) == M.segment_sum(xs) : Nat}
+  {M.count_finished(wo, M.dedup_for(wd, xs, sh, sp, sr)) == M.count_finished(wo, xs) : Nat}
 
+law dedup_for_wheel_segments:
+  for xs: M.EvList
+  for +wd: M.Wid
+  for +wo: M.Wid
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  for acc: Nat
+  {M.wheel_segments_acc(M.dedup_for(wd, xs, sh, sp, sr), wo, acc) == M.wheel_segments_acc(xs, wo, acc) : List<Nat>}
+
+# Pass 2 (mw2 / merge_wheels) and cross-pass commutation laws.
+law dedup_for_mw2_commute:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.dedup_for(w, M.mw2(xs, a1, a2), sh, sp, sr) == M.mw2(M.dedup_for(w, xs, sh, sp, sr), a1, a2) : M.EvList}
+
+law mw2_compose:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  for +b1: M.WAcc
+  for +b2: M.WAcc
+  {M.mw2(M.mw2(xs, a1, a2), b1, b2) == M.mw2(xs, M.acc_combine(b1, a1), M.acc_combine(b2, a2)) : M.EvList}
+
+law mw2_len_le:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  M.le_rel(M.ev_len(M.mw2(xs, a1, a2)), Nat.add(M.acc_len(a1), Nat.add(M.acc_len(a2), M.ev_len(xs))))
+
+law mw2_clicks:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.clicks(M.mw2(xs, a1, a2)) == M.clicks(xs) : List<M.ClickEv>}
+
+law mw2_count_hover:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.count_hover(w, M.mw2(xs, a1, a2)) == M.count_hover(w, xs) : Nat}
+
+law mw2_count_pointer:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.count_pointer(w, M.mw2(xs, a1, a2)) == M.count_pointer(w, xs) : Nat}
+
+law mw2_count_inprogress:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.count_inprogress(w, M.mw2(xs, a1, a2)) == M.count_inprogress(w, xs) : Nat}
+
+law mw2_count_finished:
+  for xs: M.EvList
+  for +w: M.Wid
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.count_finished(w, M.mw2(xs, a1, a2)) == M.count_finished(w, xs) : Nat}
+
+law mw2_wheel_segments_w1:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  for +acc: Nat
+  {M.wheel_segments_acc(M.mw2(xs, a1, a2), M.W1{}, acc)
+     == M.wheel_segments_acc(xs, M.W1{}, M.sum_add(acc, M.acc_val(a1))) : List<Nat>}
+
+law mw2_wheel_segments_w2:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  for +acc: Nat
+  {M.wheel_segments_acc(M.mw2(xs, a1, a2), M.W2{}, acc)
+     == M.wheel_segments_acc(xs, M.W2{}, M.sum_add(acc, M.acc_val(a2))) : List<Nat>}
+
+law mw2_wheel_counts_le_one_w1:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.all_le_one(M.wheel_counts_acc(M.mw2(xs, a1, a2), M.W1{}, 0n)) == True{} : Bool}
+
+law mw2_wheel_counts_le_one_w2:
+  for xs: M.EvList
+  for +a1: M.WAcc
+  for +a2: M.WAcc
+  {M.all_le_one(M.wheel_counts_acc(M.mw2(xs, a1, a2), M.W2{}, 0n)) == True{} : Bool}
+
+# Top-level coalescing theorems.
 law coalesce_idempotent:
-  for xs: M.EvList
+  for +xs: M.EvList
   {M.coalesce(M.coalesce(xs)) == M.coalesce(xs) : M.EvList}
 
 law coalesce_len_le:
-  for xs: M.EvList
+  for +xs: M.EvList
   M.le_rel(M.ev_len(M.coalesce(xs)), M.ev_len(xs))
 
 law coalesce_click_subsequence:
-  for xs: M.EvList
-  {M.clicks(xs) == M.clicks(M.coalesce(xs)) : List<Nat>}
+  for +xs: M.EvList
+  {M.clicks(M.coalesce(xs)) == M.clicks(xs) : List<M.ClickEv>}
 
 law coalesce_at_most_one_hover:
-  for xs: M.EvList
-  M.le_rel(M.count_hover(M.coalesce(xs)), 1n)
+  for +w: M.Wid
+  for +xs: M.EvList
+  M.le_rel(M.count_hover(w, M.coalesce(xs)), 1n)
 
 law coalesce_at_most_one_pointer:
-  for xs: M.EvList
-  M.le_rel(M.count_pointer(M.coalesce(xs)), 1n)
+  for +w: M.Wid
+  for +xs: M.EvList
+  M.le_rel(M.count_pointer(w, M.coalesce(xs)), 1n)
 
 law coalesce_at_most_one_inprogress:
-  for xs: M.EvList
-  M.le_rel(M.count_inprogress(M.coalesce(xs)), 1n)
+  for +w: M.Wid
+  for +xs: M.EvList
+  M.le_rel(M.count_inprogress(w, M.coalesce(xs)), 1n)
 
 law coalesce_preserves_finished:
-  for xs: M.EvList
-  {M.count_finished(M.coalesce(xs)) == M.count_finished(xs) : Nat}
+  for +w: M.Wid
+  for +xs: M.EvList
+  {M.count_finished(w, M.coalesce(xs)) == M.count_finished(w, xs) : Nat}
 
-# Wheel deltas are conserved between two Clicks (the first segment).
-law coalesce_segment_sum:
-  for xs: M.EvList
-  {M.segment_sum(M.coalesce(xs)) == M.segment_sum(xs) : Nat}
+# Cross-widget independence: W1 Hover/Pointer/in-progress Resize never drops W2 events (and vice versa).
+law coalesce_hover_independent_w1_w2:
+  for +n: Nat
+  for +xs: M.EvList
+  {M.count_hover(M.W2{}, M.coalesce(M.VCons{M.EHover{M.W1{}, n}, xs})) == M.count_hover(M.W2{}, M.coalesce(xs)) : Nat}
+
+law coalesce_hover_independent_w2_w1:
+  for +n: Nat
+  for +xs: M.EvList
+  {M.count_hover(M.W1{}, M.coalesce(M.VCons{M.EHover{M.W2{}, n}, xs})) == M.count_hover(M.W1{}, M.coalesce(xs)) : Nat}
+
+law coalesce_pointer_independent_w1_w2:
+  for +n: Nat
+  for +xs: M.EvList
+  {M.count_pointer(M.W2{}, M.coalesce(M.VCons{M.EPointer{M.W1{}, n}, xs})) == M.count_pointer(M.W2{}, M.coalesce(xs)) : Nat}
+
+law coalesce_pointer_independent_w2_w1:
+  for +n: Nat
+  for +xs: M.EvList
+  {M.count_pointer(M.W1{}, M.coalesce(M.VCons{M.EPointer{M.W2{}, n}, xs})) == M.count_pointer(M.W1{}, M.coalesce(xs)) : Nat}
+
+law coalesce_inprogress_independent_w1_w2:
+  for +rw: Nat
+  for +xs: M.EvList
+  {M.count_inprogress(M.W2{}, M.coalesce(M.VCons{M.EResize{M.W1{}, rw, False{}}, xs})) == M.count_inprogress(M.W2{}, M.coalesce(xs)) : Nat}
+
+law coalesce_inprogress_independent_w2_w1:
+  for +rw: Nat
+  for +xs: M.EvList
+  {M.count_inprogress(M.W1{}, M.coalesce(M.VCons{M.EResize{M.W2{}, rw, False{}}, xs})) == M.count_inprogress(M.W1{}, M.coalesce(xs)) : Nat}
+
+# Non-vacuity: present per-widget Hover/Pointer/in-progress Resize always survives once.
+law coalesce_keeps_hover:
+  for +w: M.Wid
+  for +n: Nat
+  for +xs: M.EvList
+  {M.count_hover(w, M.coalesce(M.VCons{M.EHover{w, n}, xs})) == 1n : Nat}
+
+law coalesce_keeps_pointer:
+  for +w: M.Wid
+  for +n: Nat
+  for +xs: M.EvList
+  {M.count_pointer(w, M.coalesce(M.VCons{M.EPointer{w, n}, xs})) == 1n : Nat}
+
+law coalesce_keeps_inprogress:
+  for +w: M.Wid
+  for +rw: Nat
+  for +xs: M.EvList
+  {M.count_inprogress(w, M.coalesce(M.VCons{M.EResize{w, rw, False{}}, xs})) == 1n : Nat}
+
+# Full multi-segment per-widget wheel conservation and at-most-one wheel per segment.
+law coalesce_wheel_segments:
+  for +w: M.Wid
+  for +xs: M.EvList
+  {M.wheel_segments(w, M.coalesce(xs)) == M.wheel_segments(w, xs) : List<Nat>}
+
+law coalesce_at_most_one_wheel_per_segment:
+  for +w: M.Wid
+  for +xs: M.EvList
+  {M.all_le_one(M.wheel_counts(w, M.coalesce(xs))) == True{} : Bool}
+
+# Concrete multi-segment witness: W1 wheels merge across two segments around a W1 Click
+# while W2 wheels merge across the W1 Click without flushing prematurely.
+law coalesce_merges_multi_segment_wheels:
+  {M.coalesce(
+    M.VCons{M.EWheel{M.W1{}, 2n},
+    M.VCons{M.EWheel{M.W2{}, 5n},
+    M.VCons{M.EWheel{M.W1{}, 3n},
+    M.VCons{M.EClick{M.W1{}, 1n},
+    M.VCons{M.EWheel{M.W1{}, 4n},
+    M.VCons{M.EWheel{M.W2{}, 6n},
+    M.VCons{M.EWheel{M.W1{}, 1n}, M.VNil{}}}}}}}}
+  ) ==
+    M.VCons{M.EWheel{M.W1{}, 5n},
+    M.VCons{M.EClick{M.W1{}, 1n},
+    M.VCons{M.EWheel{M.W1{}, 5n},
+    M.VCons{M.EWheel{M.W2{}, 11n}, M.VNil{}}}}} : M.EvList}

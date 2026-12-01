@@ -402,49 +402,15 @@ type EvList is Data:
   VNil{}
   VCons{head: Ev, tail: EvList}
 
-# Coalescing state: seen the first Hover/Pointer/Resize/wheel of the run or
-# of the current Click segment.  Widget ids are carried by the events; the
-# state is deliberately coarse so the algebra below stays small and provable.
-type St is Data:
-  St{sh: Bool, sp: Bool, sr: Bool, sw: Bool}
+type ClickEv is Data:
+  ClickEv{i: Wid, n: Nat}
 
-def fresh() -> St:
-  St{False{}, False{}, False{}, False{}}
-
-def combine(a: St, b: St) -> St:
-  match a:
-    case St{ah, ap, ar, aw}:
-      match b:
-        case St{bh, bp, br, bw}:
-          St{Bool.or(ah, bh), Bool.or(ap, bp), Bool.or(ar, br), Bool.or(aw, bw)}
-
-def mark_h(st: St) -> St:
-  match st:
-    case St{sh, sp, sr, sw}:
-      St{True{}, sp, sr, sw}
-
-def mark_p(st: St) -> St:
-  match st:
-    case St{sh, sp, sr, sw}:
-      St{sh, True{}, sr, sw}
-
-def mark_r(st: St) -> St:
-  match st:
-    case St{sh, sp, sr, sw}:
-      St{sh, sp, True{}, sw}
-
-def mark_w(st: St) -> St:
-  match st:
-    case St{sh, sp, sr, sw}:
-      St{sh, sp, sr, True{}}
-
-def reset_w(st: St) -> St:
-  match st:
-    case St{sh, sp, sr, sw}:
-      St{sh, sp, sr, False{}}
+type WAcc is Data:
+  ANone{}
+  ASome{d: Nat}
 
 # Addition that recurses on the right operand, so sum_add(x, 0) = x
-# definitionally; this keeps the coalescing algebra free of arithmetic lemmas.
+# definitionally and associativity is a one-line induction on the 3rd arg.
 def sum_add(a: Nat, b: Nat) -> Nat:
   match b:
     case 0n:
@@ -452,63 +418,122 @@ def sum_add(a: Nat, b: Nat) -> Nat:
     case 1n+bp:
       (1n + sum_add(a, bp) : Nat)
 
-# Sum of wheel deltas up to the first Click (one coalescing segment).
-def segment_sum(xs: EvList) -> Nat:
-  match xs:
-    case VNil{}:
-      0n
-    case VCons{h, t}:
-      match h:
-        case EClick{i, n}:
-          0n
-        case EWheel{i, d}:
-          sum_add(d, segment_sum(t))
-        case EHover{i, n}:
-          segment_sum(t)
-        case EPointer{i, n}:
-          segment_sum(t)
-        case EResize{i, w, finished}:
-          segment_sum(t)
-        case EOther{n}:
-          segment_sum(t)
+def acc_add(a: WAcc, d: Nat) -> WAcc:
+  match a:
+    case ANone{}:
+      ASome{d}
+    case ASome{ad}:
+      ASome{sum_add(ad, d)}
 
-def go(+xs: EvList, sh: Bool, sp: Bool, sr: Bool) -> EvList:
+def acc_combine(b: WAcc, a: WAcc) -> WAcc:
+  match b:
+    case ANone{}:
+      a
+    case ASome{bd}:
+      match a:
+        case ANone{}:
+          ASome{bd}
+        case ASome{ad}:
+          ASome{sum_add(bd, ad)}
+
+def acc_len(a: WAcc) -> Nat:
+  match a:
+    case ANone{}:
+      0n
+    case ASome{d}:
+      1n
+
+def acc_val(a: WAcc) -> Nat:
+  match a:
+    case ANone{}:
+      0n
+    case ASome{d}:
+      d
+
+# Pass 1: per-widget deduplication of Hover, Pointer, and in-progress Resize.
+# Events for the other widget pass through untouched; finished Resizes are
+# always preserved.
+def keep_if(eq: Bool, seen: Bool, ev: Ev, rest: EvList) -> EvList:
+  match eq:
+    case True{}:
+      match seen:
+        case True{}:
+          rest
+        case False{}:
+          VCons{ev, rest}
+    case False{}:
+      VCons{ev, rest}
+
+def dedup_for(+w: Wid, +xs: EvList, +sh: Bool, +sp: Bool, +sr: Bool) -> EvList:
   match xs:
     case VNil{}:
       VNil{}
     case VCons{h, t}:
       match h:
         case EClick{i, n}:
-          VCons{EClick{i, n}, go(t, sh, sp, sr)}
+          VCons{EClick{i, n}, dedup_for(w, t, sh, sp, sr)}
         case EWheel{i, d}:
-          VCons{h, go(t, sh, sp, sr)}
-        case EHover{i, n}:
-          match sh:
-            case True{}:
-              go(t, True{}, sp, sr)
-            case False{}:
-              VCons{h, go(t, True{}, sp, sr)}
-        case EPointer{i, n}:
-          match sp:
-            case True{}:
-              go(t, sh, True{}, sr)
-            case False{}:
-              VCons{h, go(t, sh, True{}, sr)}
-        case EResize{i, w, finished}:
+          VCons{EWheel{i, d}, dedup_for(w, t, sh, sp, sr)}
+        case EHover{+i, n}:
+          keep_if(wid_eq(i, w), sh, EHover{i, n}, dedup_for(w, t, Bool.or(wid_eq(i, w), sh), sp, sr))
+        case EPointer{+i, n}:
+          keep_if(wid_eq(i, w), sp, EPointer{i, n}, dedup_for(w, t, sh, Bool.or(wid_eq(i, w), sp), sr))
+        case EResize{+i, rw, finished}:
           match finished:
             case True{}:
-              VCons{h, go(t, sh, sp, True{})}
+              VCons{EResize{i, rw, True{}}, dedup_for(w, t, sh, sp, Bool.or(wid_eq(i, w), sr))}
             case False{}:
-              match sr:
-                case True{}:
-                  go(t, sh, sp, True{})
-                case False{}:
-                  VCons{h, go(t, sh, sp, True{})}
+              keep_if(wid_eq(i, w), sr, EResize{i, rw, False{}}, dedup_for(w, t, sh, sp, Bool.or(wid_eq(i, w), sr)))
         case EOther{n}:
-          VCons{h, go(t, sh, sp, sr)}
+          VCons{EOther{n}, dedup_for(w, t, sh, sp, sr)}
+
+def dedup_state(xs: EvList) -> EvList:
+  dedup_for(W2{}, dedup_for(W1{}, xs, False{}, False{}, False{}), False{}, False{}, False{})
+
+# Pass 2: per-widget Wheel merging between same-widget Clicks, flushing pending
+# per-widget sums immediately before same-widget EClick and at VNil.
+def emit_wheel(w: Wid, a: WAcc, rest: EvList) -> EvList:
+  match a:
+    case ANone{}:
+      rest
+    case ASome{d}:
+      VCons{EWheel{w, d}, rest}
+
+def flush_end(a1: WAcc, a2: WAcc) -> EvList:
+  emit_wheel(W1{}, a1, emit_wheel(W2{}, a2, VNil{}))
+
+def mw2(+xs: EvList, a1: WAcc, a2: WAcc) -> EvList:
+  match xs:
+    case VNil{}:
+      flush_end(a1, a2)
+    case VCons{h, t}:
+      match h:
+        case EWheel{i, d}:
+          match i:
+            case W1{}:
+              mw2(t, acc_add(a1, d), a2)
+            case W2{}:
+              mw2(t, a1, acc_add(a2, d))
+        case EClick{i, n}:
+          match i:
+            case W1{}:
+              emit_wheel(W1{}, a1, VCons{EClick{W1{}, n}, mw2(t, ANone{}, a2)})
+            case W2{}:
+              emit_wheel(W2{}, a2, VCons{EClick{W2{}, n}, mw2(t, a1, ANone{})})
+        case EHover{i, n}:
+          VCons{EHover{i, n}, mw2(t, a1, a2)}
+        case EPointer{i, n}:
+          VCons{EPointer{i, n}, mw2(t, a1, a2)}
+        case EResize{i, rw, finished}:
+          VCons{EResize{i, rw, finished}, mw2(t, a1, a2)}
+        case EOther{n}:
+          VCons{EOther{n}, mw2(t, a1, a2)}
+
+def merge_wheels(xs: EvList) -> EvList:
+  mw2(xs, ANone{}, ANone{})
 
 def coalesce(xs: EvList) -> EvList:
-  go(xs, False{}, False{}, False{})
+  merge_wheels(dedup_state(xs))
 
 def ev_len(xs: EvList) -> Nat:
   match xs:
@@ -517,105 +542,199 @@ def ev_len(xs: EvList) -> Nat:
     case VCons{h, t}:
       (1n + ev_len(t) : Nat)
 
-def count_hover(xs: EvList) -> Nat:
+def count_if(eq: Bool, rest: Nat) -> Nat:
+  match eq:
+    case True{}:
+      (1n + rest : Nat)
+    case False{}:
+      rest
+
+def count_hover(+w: Wid, xs: EvList) -> Nat:
   match xs:
     case VNil{}:
       0n
     case VCons{h, t}:
       match h:
         case EHover{i, n}:
-          (1n + count_hover(t) : Nat)
+          count_if(wid_eq(i, w), count_hover(w, t))
         case EClick{i, n}:
-          count_hover(t)
+          count_hover(w, t)
         case EWheel{i, d}:
-          count_hover(t)
+          count_hover(w, t)
         case EPointer{i, n}:
-          count_hover(t)
-        case EResize{i, w, finished}:
-          count_hover(t)
+          count_hover(w, t)
+        case EResize{i, rw, finished}:
+          count_hover(w, t)
         case EOther{n}:
-          count_hover(t)
+          count_hover(w, t)
 
-def count_pointer(xs: EvList) -> Nat:
+def count_pointer(+w: Wid, xs: EvList) -> Nat:
   match xs:
     case VNil{}:
       0n
     case VCons{h, t}:
       match h:
         case EPointer{i, n}:
-          (1n + count_pointer(t) : Nat)
+          count_if(wid_eq(i, w), count_pointer(w, t))
         case EClick{i, n}:
-          count_pointer(t)
+          count_pointer(w, t)
         case EWheel{i, d}:
-          count_pointer(t)
+          count_pointer(w, t)
         case EHover{i, n}:
-          count_pointer(t)
-        case EResize{i, w, finished}:
-          count_pointer(t)
+          count_pointer(w, t)
+        case EResize{i, rw, finished}:
+          count_pointer(w, t)
         case EOther{n}:
-          count_pointer(t)
+          count_pointer(w, t)
 
-def count_inprogress(xs: EvList) -> Nat:
+def count_inprogress(+w: Wid, xs: EvList) -> Nat:
   match xs:
     case VNil{}:
       0n
     case VCons{h, t}:
       match h:
-        case EResize{i, w, finished}:
+        case EResize{i, rw, finished}:
           match finished:
             case False{}:
-              (1n + count_inprogress(t) : Nat)
+              count_if(wid_eq(i, w), count_inprogress(w, t))
             case True{}:
-              count_inprogress(t)
+              count_inprogress(w, t)
         case EClick{i, n}:
-          count_inprogress(t)
+          count_inprogress(w, t)
         case EWheel{i, d}:
-          count_inprogress(t)
+          count_inprogress(w, t)
         case EHover{i, n}:
-          count_inprogress(t)
+          count_inprogress(w, t)
         case EPointer{i, n}:
-          count_inprogress(t)
+          count_inprogress(w, t)
         case EOther{n}:
-          count_inprogress(t)
+          count_inprogress(w, t)
 
-def count_finished(xs: EvList) -> Nat:
+def count_finished(+w: Wid, xs: EvList) -> Nat:
   match xs:
     case VNil{}:
       0n
     case VCons{h, t}:
       match h:
-        case EResize{i, w, finished}:
+        case EResize{i, rw, finished}:
           match finished:
             case True{}:
-              (1n + count_finished(t) : Nat)
+              count_if(wid_eq(i, w), count_finished(w, t))
             case False{}:
-              count_finished(t)
+              count_finished(w, t)
         case EClick{i, n}:
-          count_finished(t)
+          count_finished(w, t)
         case EWheel{i, d}:
-          count_finished(t)
+          count_finished(w, t)
         case EHover{i, n}:
-          count_finished(t)
+          count_finished(w, t)
         case EPointer{i, n}:
-          count_finished(t)
+          count_finished(w, t)
         case EOther{n}:
-          count_finished(t)
+          count_finished(w, t)
 
-def clicks(xs: EvList) -> List<Nat>:
+def clicks(xs: EvList) -> List<ClickEv>:
   match xs:
     case VNil{}:
       Nil{}
     case VCons{h, t}:
       match h:
         case EClick{i, n}:
-          n <> clicks(t)
+          ClickEv{i, n} <> clicks(t)
         case EWheel{i, d}:
           clicks(t)
         case EHover{i, n}:
           clicks(t)
         case EPointer{i, n}:
           clicks(t)
-        case EResize{i, w, finished}:
+        case EResize{i, rw, finished}:
           clicks(t)
         case EOther{n}:
           clicks(t)
+
+def add_if(eq: Bool, acc: Nat, d: Nat) -> Nat:
+  match eq:
+    case True{}:
+      sum_add(acc, d)
+    case False{}:
+      acc
+
+# Multi-segment per-widget wheel delta sums split at every same-widget EClick.
+def wheel_segments_acc(xs: EvList, +w: Wid, acc: Nat) -> List<Nat>:
+  match xs:
+    case VNil{}:
+      acc <> Nil{}
+    case VCons{h, t}:
+      match h:
+        case EWheel{i, d}:
+          wheel_segments_acc(t, w, add_if(wid_eq(i, w), acc, d))
+        case EClick{i, n}:
+          match i w:
+            case W1{} W1{}:
+              acc <> wheel_segments_acc(t, W1{}, 0n)
+            case W1{} W2{}:
+              wheel_segments_acc(t, W2{}, acc)
+            case W2{} W1{}:
+              wheel_segments_acc(t, W1{}, acc)
+            case W2{} W2{}:
+              acc <> wheel_segments_acc(t, W2{}, 0n)
+        case EHover{i, n}:
+          wheel_segments_acc(t, w, acc)
+        case EPointer{i, n}:
+          wheel_segments_acc(t, w, acc)
+        case EResize{i, rw, finished}:
+          wheel_segments_acc(t, w, acc)
+        case EOther{n}:
+          wheel_segments_acc(t, w, acc)
+
+def wheel_segments(w: Wid, xs: EvList) -> List<Nat>:
+  wheel_segments_acc(xs, w, 0n)
+
+# Per-segment count of EWheel events for widget w (proves genuine merging).
+def wheel_counts_acc(xs: EvList, +w: Wid, c: Nat) -> List<Nat>:
+  match xs:
+    case VNil{}:
+      c <> Nil{}
+    case VCons{h, t}:
+      match h:
+        case EWheel{i, d}:
+          wheel_counts_acc(t, w, count_if(wid_eq(i, w), c))
+        case EClick{i, n}:
+          match i w:
+            case W1{} W1{}:
+              c <> wheel_counts_acc(t, W1{}, 0n)
+            case W1{} W2{}:
+              wheel_counts_acc(t, W2{}, c)
+            case W2{} W1{}:
+              wheel_counts_acc(t, W1{}, c)
+            case W2{} W2{}:
+              c <> wheel_counts_acc(t, W2{}, 0n)
+        case EHover{i, n}:
+          wheel_counts_acc(t, w, c)
+        case EPointer{i, n}:
+          wheel_counts_acc(t, w, c)
+        case EResize{i, rw, finished}:
+          wheel_counts_acc(t, w, c)
+        case EOther{n}:
+          wheel_counts_acc(t, w, c)
+
+def wheel_counts(w: Wid, xs: EvList) -> List<Nat>:
+  wheel_counts_acc(xs, w, 0n)
+
+def is_le_one(n: Nat) -> Bool:
+  match n:
+    case 0n:
+      True{}
+    case 1n+p:
+      match p:
+        case 0n:
+          True{}
+        case 1n+pp:
+          False{}
+
+def all_le_one(ns: List<Nat>) -> Bool:
+  match ns:
+    case Nil{}:
+      True{}
+    case h <> t:
+      Bool.and(is_le_one(h), all_le_one(t))

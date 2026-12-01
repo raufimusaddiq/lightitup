@@ -310,15 +310,88 @@ impl PolicyEngine {
 }
 
 pub fn is_localhost_url(url: &str) -> bool {
-    let host = extract_url_host_port(url);
-    let host_only = if host.starts_with('[') {
-        host.split(']').next().unwrap_or("").trim_start_matches('[')
-    } else {
-        host.split(':').next().unwrap_or("")
+    let Some((scheme, rest)) = url_scheme_and_rest(url) else {
+        return false;
     };
-    host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "::1"
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    parse_loopback_authority(authority)
+}
+
+/// Strict loopback `Origin` authority check: `http`/`https` only, and no
+/// userinfo, path, query, fragment, or backslash. Used by the webhook and the
+/// showcase server for browser-supplied `Origin` headers.
+pub fn is_loopback_http_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = url_scheme_and_rest(origin) else {
+        return false;
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '\\' | '@'))
+    {
+        return false;
+    }
+    parse_loopback_authority(rest)
+}
+
+fn url_scheme_and_rest(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
+/// Accepts exactly `localhost`, `127.0.0.1`, or `[::1]`, optionally followed by
+/// one `:` and a numeric `u16` port. Rejects trailing text and backslashes.
+fn parse_loopback_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('\\') || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let Some((host, rest)) = after.split_once(']') else {
+            return false;
+        };
+        if host != "::1" {
+            return false;
+        }
+        if rest.is_empty() {
+            ("::1", None)
+        } else if let Some(p) = rest.strip_prefix(':') {
+            ("::1", Some(p))
+        } else {
+            return false;
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok()
+        }
+    }
 }
 
 fn extract_url_host_port(url: &str) -> String {
@@ -327,6 +400,9 @@ fn extract_url_host_port(url: &str) -> String {
         .map(|(_, r)| r)
         .unwrap_or(url);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('\\') {
+        return String::new();
+    }
     authority
         .rsplit_once('@')
         .map(|(_, h)| h)

@@ -77,38 +77,73 @@ def Laws.policy_balanced_le_dev(c, g):
 def Laws.policy_dev_permissive():
   {==}
 
+def Laws.bool_or_idem(a, b):
+  match a b:
+    case True{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case False{} False{}:
+      {==}
+
+def Laws.bool_or_true(a):
+  match a:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.bool_or_false(a):
+  match a:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.wid_eq_refl(w):
+  match w:
+    case M.W1{}:
+      {==}
+    case M.W2{}:
+      {==}
+
+def Laws.cap_eq_refl(c):
+  match c:
+    case M.GRead{}:
+      {==}
+    case M.GNet{}:
+      {==}
+    case M.GExec{}:
+      {==}
+
+def Laws.grant_preserves(g, w, c, w2, c2):
+  {==}
+
 def Laws.grant_monotone(g, w, c):
   match w c:
     case M.W1{} M.GRead{}:
-      {==}
+      Laws.bool_or_true(M.has(g, w, c))
     case M.W1{} M.GNet{}:
-      {==}
+      Laws.bool_or_true(M.has(g, w, c))
     case M.W1{} M.GExec{}:
-      {==}
+      Laws.bool_or_true(M.has(g, w, c))
     case M.W2{} M.GRead{}:
-      {==}
+      Laws.bool_or_true(M.has(g, w, c))
     case M.W2{} M.GNet{}:
-      {==}
+      Laws.bool_or_true(M.has(g, w, c))
     case M.W2{} M.GExec{}:
-      {==}
+      Laws.bool_or_true(M.has(g, w, c))
 
-def Laws.grant_idempotent(g, w, c):
-  match w c:
-    case M.W1{} M.GRead{}:
-      {==}
-    case M.W1{} M.GNet{}:
-      {==}
-    case M.W1{} M.GExec{}:
-      {==}
-    case M.W2{} M.GRead{}:
-      {==}
-    case M.W2{} M.GNet{}:
-      {==}
-    case M.W2{} M.GExec{}:
-      {==}
+def Laws.grant_idempotent(g, w, c, w2, c2):
+  Laws.bool_or_idem(M.has(g, w2, c2), Bool.and(M.wid_eq(w, w2), M.cap_eq(c, c2)))
 
-def Laws.grant_isolated(g, c):
-  {==}
+def Laws.grant_isolated_w1(g, c1, c2):
+  Laws.bool_or_false(M.has(g, M.W2{}, c2))
+
+def Laws.grant_isolated_w2(g, c1, c2):
+  Laws.bool_or_false(M.has(g, M.W1{}, c2))
 
 # ----- 2. Loopback origin & webhook ---------------------------------------
 
@@ -215,80 +250,137 @@ def Laws.bundle_size_over_limit(l):
   %Laws.nat_succ_not_le(l) : {Nat.is_le((1n + (1n + l) : Nat), (1n + l : Nat)) == _ : Bool}
   {==}
 
-def Laws.bundle_import_atomic_bad():
+def Laws.size_validity_succ(l):
+  match l:
+    case 0n:
+      {==}
+    case 1n+p:
+      Laws.size_validity_succ(p)
+
+def Laws.combine_validity_invalid(v):
+  match v:
+    case M.Valid{}:
+      {==}
+    case M.Invalid{}:
+      {==}
+
+def Laws.all_validity_tail_invalid(p, s, tail, limit, h):
+  %Equal.sym(M.Validity, M.all_validity(tail, limit), M.Invalid{}, h) : {M.combine_validity(M.entry_validity(p, s, limit), _) == M.Invalid{} : M.Validity}
+  Laws.combine_validity_invalid(M.entry_validity(p, s, limit))
+
+def Laws.import_atomic(xs, limit, h):
+  %Equal.sym(M.Validity, M.all_validity(xs, limit), M.Invalid{}, h) : {M.writes_if(xs, _) == 0n : Nat}
   {==}
 
-def Laws.bundle_import_atomic_bad_drive():
+def Laws.import_commits_valid(xs, limit, h):
+  %Equal.sym(M.Validity, M.all_validity(xs, limit), M.Valid{}, h) : {M.writes_if(xs, _) == M.entries_len(xs) : Nat}
   {==}
 
-def Laws.bundle_import_commits_good():
+def Laws.import_atomic_bad_parent(s, tail, limit):
+  {==}
+
+def Laws.import_atomic_bad_inner_parent(s, tail, limit):
+  {==}
+
+def Laws.import_atomic_bad_leading_slash(s, tail, limit):
+  {==}
+
+def Laws.import_atomic_bad_leading_backslash(s, tail, limit):
+  {==}
+
+def Laws.import_atomic_bad_drive(s, tail, limit):
+  {==}
+
+def Laws.import_atomic_bad_empty(s, tail, limit):
+  {==}
+
+def Laws.import_atomic_bad_dot(s, tail, limit):
+  {==}
+
+def Laws.all_validity_oversized_head(l, tail):
+  %Equal.sym(M.Validity, M.size_validity((1n + l : Nat), l), M.Invalid{}, Laws.size_validity_succ(l)) : {M.combine_validity(_, M.all_validity(tail, l)) == M.Invalid{} : M.Validity}
+  {==}
+
+def Laws.import_atomic_oversized(l, tail):
+  %Equal.sym(M.Validity, M.all_validity(M.ECons{M.Entry{M.PSafe{}, (1n + l : Nat)}, tail}, l), M.Invalid{}, Laws.all_validity_oversized_head(l, tail)) : {M.writes_if(M.ECons{M.Entry{M.PSafe{}, (1n + l : Nat)}, tail}, _) == 0n : Nat}
   {==}
 
 
 # ===== 4. Coalescing =======================================================
 
-def Laws.scan_or(xs, h1, p1, r1, h2, p2, r2):
+def Laws.go_combine(xs, h1, p1, r1, h2, p2, r2):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       {==}
-    case M.EWheel{d} <> t:
-      %Laws.scan_or(t, h1, p1, r1, h2, p2, r2) : {M.EWheel{d} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2)) == M.EWheel{d} <> _ : List<M.Ev>}
-      {==}
-    case M.EClick{n} <> t:
-      %Laws.scan_or(t, h1, p1, r1, h2, p2, r2) : {M.EClick{n} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2)) == M.EClick{n} <> _ : List<M.Ev>}
-      {==}
-    case M.EOther{n} <> t:
-      %Laws.scan_or(t, h1, p1, r1, h2, p2, r2) : {M.EOther{n} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2)) == M.EOther{n} <> _ : List<M.Ev>}
-      {==}
-    case M.EDrop{} <> t:
-      %Laws.scan_or(t, h1, p1, r1, h2, p2, r2) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
-      {==}
-    case M.EHover{n} <> t:
-      match h1 h2:
-        case True{} True{}:
-          %Laws.scan_or(t, True{}, p1, r1, True{}, p2, r2) : {M.EDrop{} <> M.scan(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          %Laws.go_combine(t, h1, p1, r1, h2, p2, r2) : {M.VCons{M.EClick{i, n}, M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))} == M.VCons{M.EClick{i, n}, _} : M.EvList}
           {==}
-        case True{} False{}:
-          %Laws.scan_or(t, True{}, p1, r1, False{}, p2, r2) : {M.EDrop{} <> M.scan(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
+        case M.EOther{n}:
+          %Laws.go_combine(t, h1, p1, r1, h2, p2, r2) : {M.VCons{M.EOther{n}, M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))} == M.VCons{M.EOther{n}, _} : M.EvList}
           {==}
-        case False{} True{}:
-          %Laws.scan_or(t, True{}, p1, r1, True{}, p2, r2) : {M.EDrop{} <> M.scan(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
+        case M.EWheel{i, d}:
+          %Laws.go_combine(t, h1, p1, r1, h2, p2, r2) : {M.VCons{M.EWheel{i, d}, M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))} == M.VCons{M.EWheel{i, d}, _} : M.EvList}
           {==}
-        case False{} False{}:
-          %Laws.scan_or(t, True{}, p1, r1, True{}, p2, r2) : {M.EHover{n} <> M.scan(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == M.EHover{n} <> _ : List<M.Ev>}
-          {==}
-    case M.EPointer{n} <> t:
-      match p1 p2:
-        case True{} True{}:
-          %Laws.scan_or(t, h1, True{}, r1, h2, True{}, r2) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
-          {==}
-        case True{} False{}:
-          %Laws.scan_or(t, h1, True{}, r1, h2, False{}, r2) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
-          {==}
-        case False{} True{}:
-          %Laws.scan_or(t, h1, True{}, r1, h2, True{}, r2) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == M.EDrop{} <> _ : List<M.Ev>}
-          {==}
-        case False{} False{}:
-          %Laws.scan_or(t, h1, True{}, r1, h2, True{}, r2) : {M.EPointer{n} <> M.scan(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == M.EPointer{n} <> _ : List<M.Ev>}
-          {==}
-    case M.EResize{w, f} <> t:
-      match r1 r2:
-        case True{} True{}:
-          %Laws.scan_or(t, h1, p1, True{}, h2, p2, True{}) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == M.EDrop{} <> _ : List<M.Ev>}
-          {==}
-        case True{} False{}:
-          %Laws.scan_or(t, h1, p1, True{}, h2, p2, False{}) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == M.EDrop{} <> _ : List<M.Ev>}
-          {==}
-        case False{} True{}:
-          %Laws.scan_or(t, h1, p1, True{}, h2, p2, True{}) : {M.EDrop{} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == M.EDrop{} <> _ : List<M.Ev>}
-          {==}
-        case False{} False{}:
-          %Laws.scan_or(t, h1, p1, True{}, h2, p2, True{}) : {M.EResize{w, f} <> M.scan(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == M.EResize{w, f} <> _ : List<M.Ev>}
-          {==}
+        case M.EHover{i, n}:
+          match h1 h2:
+            case True{} True{}:
+              %Laws.go_combine(t, True{}, p1, r1, True{}, p2, r2) : {M.go(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == _ : M.EvList}
+              {==}
+            case True{} False{}:
+              %Laws.go_combine(t, True{}, p1, r1, False{}, p2, r2) : {M.go(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == _ : M.EvList}
+              {==}
+            case False{} True{}:
+              %Laws.go_combine(t, True{}, p1, r1, True{}, p2, r2) : {M.go(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2)) == _ : M.EvList}
+              {==}
+            case False{} False{}:
+              %Laws.go_combine(t, True{}, p1, r1, True{}, p2, r2) : {M.VCons{M.EHover{i, n}, M.go(t, True{}, Bool.or(p1, p2), Bool.or(r1, r2))} == M.VCons{M.EHover{i, n}, _} : M.EvList}
+              {==}
+        case M.EPointer{i, n}:
+          match p1 p2:
+            case True{} True{}:
+              %Laws.go_combine(t, h1, True{}, r1, h2, True{}, r2) : {M.go(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == _ : M.EvList}
+              {==}
+            case True{} False{}:
+              %Laws.go_combine(t, h1, True{}, r1, h2, False{}, r2) : {M.go(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == _ : M.EvList}
+              {==}
+            case False{} True{}:
+              %Laws.go_combine(t, h1, True{}, r1, h2, True{}, r2) : {M.go(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2)) == _ : M.EvList}
+              {==}
+            case False{} False{}:
+              %Laws.go_combine(t, h1, True{}, r1, h2, True{}, r2) : {M.VCons{M.EPointer{i, n}, M.go(t, Bool.or(h1, h2), True{}, Bool.or(r1, r2))} == M.VCons{M.EPointer{i, n}, _} : M.EvList}
+              {==}
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              %Laws.go_combine(t, h1, p1, True{}, h2, p2, True{}) : {M.VCons{M.EResize{i, w, True{}}, M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), True{})} == M.VCons{M.EResize{i, w, True{}}, _} : M.EvList}
+              {==}
+            case False{}:
+              match r1 r2:
+                case True{} True{}:
+                  %Laws.go_combine(t, h1, p1, True{}, h2, p2, True{}) : {M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == _ : M.EvList}
+                  {==}
+                case True{} False{}:
+                  %Laws.go_combine(t, h1, p1, True{}, h2, p2, False{}) : {M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == _ : M.EvList}
+                  {==}
+                case False{} True{}:
+                  %Laws.go_combine(t, h1, p1, True{}, h2, p2, True{}) : {M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), True{}) == _ : M.EvList}
+                  {==}
+                case False{} False{}:
+                  %Laws.go_combine(t, h1, p1, True{}, h2, p2, True{}) : {M.VCons{M.EResize{i, w, False{}}, M.go(t, Bool.or(h1, h2), Bool.or(p1, p2), True{})} == M.VCons{M.EResize{i, w, False{}}, _} : M.EvList}
+                  {==}
 
 def Laws.coalesce_idempotent(xs):
-  %Laws.scan_or(xs, False{}, False{}, False{}, False{}, False{}, False{}) : {_ == M.scan(xs, False{}, False{}, False{}) : List<M.Ev>}
+  %Laws.go_combine(xs, False{}, False{}, False{}, False{}, False{}, False{}) : {_ == M.go(xs, False{}, False{}, False{}) : M.EvList}
   {==}
+
+def Laws.le_refl(n):
+  match n:
+    case 0n:
+      Unit{}
+    case 1n+p:
+      Laws.le_refl(p)
 
 def Laws.le_succ(a, n, ih):
   match a n:
@@ -299,294 +391,371 @@ def Laws.le_succ(a, n, ih):
     case 1n+ap 1n+np:
       Laws.le_succ(ap, np, ih)
 
-def Laws.scan_len_le(xs, hb, pb, rb):
+def Laws.go_len_le(xs, sh, sp, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       Unit{}
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_len_le(t, True{}, pb, rb)
-        case False{}:
-          Laws.scan_len_le(t, True{}, pb, rb)
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_len_le(t, hb, True{}, rb)
-        case False{}:
-          Laws.scan_len_le(t, hb, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_len_le(t, hb, pb, True{})
-        case False{}:
-          Laws.scan_len_le(t, hb, pb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_len_le(t, hb, pb, rb)
-    case M.EClick{n} <> t:
-      Laws.scan_len_le(t, hb, pb, rb)
-    case M.EOther{n} <> t:
-      Laws.scan_len_le(t, hb, pb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_len_le(t, hb, pb, rb)
-
-def Laws.le_refl(n):
-  match n:
-    case 0n:
-      Unit{}
-    case 1n+p:
-      Laws.le_refl(p)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_len_le(t, sh, sp, sr)
+        case M.EWheel{i, d}:
+          Laws.go_len_le(t, sh, sp, sr)
+        case M.EOther{n}:
+          Laws.go_len_le(t, sh, sp, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.le_succ(M.ev_len(M.go(t, True{}, sp, sr)), M.ev_len(t), Laws.go_len_le(t, True{}, sp, sr))
+            case False{}:
+              Laws.go_len_le(t, True{}, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.le_succ(M.ev_len(M.go(t, sh, True{}, sr)), M.ev_len(t), Laws.go_len_le(t, sh, True{}, sr))
+            case False{}:
+              Laws.go_len_le(t, sh, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_len_le(t, sh, sp, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.le_succ(M.ev_len(M.go(t, sh, sp, True{})), M.ev_len(t), Laws.go_len_le(t, sh, sp, True{}))
+                case False{}:
+                  Laws.go_len_le(t, sh, sp, True{})
 
 def Laws.coalesce_len_le(xs):
-  Laws.scan_len_le(xs, False{}, False{}, False{})
+  Laws.go_len_le(xs, False{}, False{}, False{})
 
-def Laws.scan_wheel_total(xs, hb, pb, rb):
+def Laws.go_clicks(xs, sh, sp, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       {==}
-    case M.EWheel{d} <> t:
-      %Laws.scan_wheel_total(t, hb, pb, rb) : {Nat.add(d, M.wheel_total(t)) == Nat.add(d, _) : Nat}
-      {==}
-    case M.EClick{n} <> t:
-      Laws.scan_wheel_total(t, hb, pb, rb)
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_wheel_total(t, True{}, pb, rb)
-        case False{}:
-          Laws.scan_wheel_total(t, True{}, pb, rb)
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_wheel_total(t, hb, True{}, rb)
-        case False{}:
-          Laws.scan_wheel_total(t, hb, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_wheel_total(t, hb, pb, True{})
-        case False{}:
-          Laws.scan_wheel_total(t, hb, pb, True{})
-    case M.EOther{n} <> t:
-      Laws.scan_wheel_total(t, hb, pb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_wheel_total(t, hb, pb, rb)
-
-def Laws.coalesce_wheel_total(xs):
-  Laws.scan_wheel_total(xs, False{}, False{}, False{})
-
-def Laws.scan_clicks(xs, hb, pb, rb):
-  match xs:
-    case Nil{}:
-      {==}
-    case M.EClick{n} <> t:
-      %Laws.scan_clicks(t, hb, pb, rb) : {n <> M.clicks(t) == n <> _ : List<Nat>}
-      {==}
-    case M.EWheel{d} <> t:
-      Laws.scan_clicks(t, hb, pb, rb)
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_clicks(t, True{}, pb, rb)
-        case False{}:
-          Laws.scan_clicks(t, True{}, pb, rb)
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_clicks(t, hb, True{}, rb)
-        case False{}:
-          Laws.scan_clicks(t, hb, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_clicks(t, hb, pb, True{})
-        case False{}:
-          Laws.scan_clicks(t, hb, pb, True{})
-    case M.EOther{n} <> t:
-      Laws.scan_clicks(t, hb, pb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_clicks(t, hb, pb, rb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          %Laws.go_clicks(t, sh, sp, sr) : {n <> M.clicks(t) == n <> _ : List<Nat>}
+          {==}
+        case M.EWheel{i, d}:
+          Laws.go_clicks(t, sh, sp, sr)
+        case M.EOther{n}:
+          Laws.go_clicks(t, sh, sp, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_clicks(t, True{}, sp, sr)
+            case False{}:
+              Laws.go_clicks(t, True{}, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_clicks(t, sh, True{}, sr)
+            case False{}:
+              Laws.go_clicks(t, sh, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_clicks(t, sh, sp, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_clicks(t, sh, sp, True{})
+                case False{}:
+                  Laws.go_clicks(t, sh, sp, True{})
 
 def Laws.coalesce_click_subsequence(xs):
-  Laws.scan_clicks(xs, False{}, False{}, False{})
+  Laws.go_clicks(xs, False{}, False{}, False{})
 
-def Laws.scan_no_hover_when_seen(xs, pb, rb):
+def Laws.go_no_hover(xs, sp, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       {==}
-    case M.EHover{n} <> t:
-      Laws.scan_no_hover_when_seen(t, pb, rb)
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_no_hover_when_seen(t, True{}, rb)
-        case False{}:
-          Laws.scan_no_hover_when_seen(t, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_no_hover_when_seen(t, pb, True{})
-        case False{}:
-          Laws.scan_no_hover_when_seen(t, pb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_no_hover_when_seen(t, pb, rb)
-    case M.EClick{n} <> t:
-      Laws.scan_no_hover_when_seen(t, pb, rb)
-    case M.EOther{n} <> t:
-      Laws.scan_no_hover_when_seen(t, pb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_no_hover_when_seen(t, pb, rb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_no_hover(t, sp, sr)
+        case M.EWheel{i, d}:
+          Laws.go_no_hover(t, sp, sr)
+        case M.EOther{n}:
+          Laws.go_no_hover(t, sp, sr)
+        case M.EHover{i, n}:
+          Laws.go_no_hover(t, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_no_hover(t, True{}, sr)
+            case False{}:
+              Laws.go_no_hover(t, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_no_hover(t, sp, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_no_hover(t, sp, True{})
+                case False{}:
+                  Laws.go_no_hover(t, sp, True{})
 
-def Laws.scan_hover_le_one(xs, pb, rb):
+def Laws.go_hover_le(xs, sh, sp, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       Unit{}
-    case M.EHover{n} <> t:
-      %Laws.scan_no_hover_when_seen(t, pb, rb) : M.le_rel(Nat.add(1n, _), 1n)
-      Unit{}
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_hover_le_one(t, True{}, rb)
-        case False{}:
-          Laws.scan_hover_le_one(t, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_hover_le_one(t, pb, True{})
-        case False{}:
-          Laws.scan_hover_le_one(t, pb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_hover_le_one(t, pb, rb)
-    case M.EClick{n} <> t:
-      Laws.scan_hover_le_one(t, pb, rb)
-    case M.EOther{n} <> t:
-      Laws.scan_hover_le_one(t, pb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_hover_le_one(t, pb, rb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_hover_le(t, sh, sp, sr)
+        case M.EWheel{i, d}:
+          Laws.go_hover_le(t, sh, sp, sr)
+        case M.EOther{n}:
+          Laws.go_hover_le(t, sh, sp, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              %Laws.go_no_hover(t, sp, sr) : M.le_rel(_, 1n)
+              Unit{}
+            case False{}:
+              %Laws.go_no_hover(t, sp, sr) : M.le_rel(Nat.add(1n, _), 1n)
+              Unit{}
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_hover_le(t, sh, True{}, sr)
+            case False{}:
+              Laws.go_hover_le(t, sh, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_hover_le(t, sh, sp, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_hover_le(t, sh, sp, True{})
+                case False{}:
+                  Laws.go_hover_le(t, sh, sp, True{})
 
 def Laws.coalesce_at_most_one_hover(xs):
-  Laws.scan_hover_le_one(xs, False{}, False{})
+  Laws.go_hover_le(xs, False{}, False{}, False{})
 
-def Laws.scan_no_pointer_when_seen(xs, hb, rb):
+def Laws.go_no_pointer(xs, sh, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       {==}
-    case M.EPointer{n} <> t:
-      Laws.scan_no_pointer_when_seen(t, hb, rb)
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_no_pointer_when_seen(t, True{}, rb)
-        case False{}:
-          Laws.scan_no_pointer_when_seen(t, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_no_pointer_when_seen(t, hb, True{})
-        case False{}:
-          Laws.scan_no_pointer_when_seen(t, hb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_no_pointer_when_seen(t, hb, rb)
-    case M.EClick{n} <> t:
-      Laws.scan_no_pointer_when_seen(t, hb, rb)
-    case M.EOther{n} <> t:
-      Laws.scan_no_pointer_when_seen(t, hb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_no_pointer_when_seen(t, hb, rb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_no_pointer(t, sh, sr)
+        case M.EWheel{i, d}:
+          Laws.go_no_pointer(t, sh, sr)
+        case M.EOther{n}:
+          Laws.go_no_pointer(t, sh, sr)
+        case M.EPointer{i, n}:
+          Laws.go_no_pointer(t, sh, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_no_pointer(t, True{}, sr)
+            case False{}:
+              Laws.go_no_pointer(t, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_no_pointer(t, sh, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_no_pointer(t, sh, True{})
+                case False{}:
+                  Laws.go_no_pointer(t, sh, True{})
 
-def Laws.scan_pointer_le_one(xs, hb, rb):
+def Laws.go_pointer_le(xs, sh, sp, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       Unit{}
-    case M.EPointer{n} <> t:
-      %Laws.scan_no_pointer_when_seen(t, hb, rb) : M.le_rel(Nat.add(1n, _), 1n)
-      Unit{}
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_pointer_le_one(t, True{}, rb)
-        case False{}:
-          Laws.scan_pointer_le_one(t, True{}, rb)
-    case M.EResize{w, f} <> t:
-      match rb:
-        case True{}:
-          Laws.scan_pointer_le_one(t, hb, True{})
-        case False{}:
-          Laws.scan_pointer_le_one(t, hb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_pointer_le_one(t, hb, rb)
-    case M.EClick{n} <> t:
-      Laws.scan_pointer_le_one(t, hb, rb)
-    case M.EOther{n} <> t:
-      Laws.scan_pointer_le_one(t, hb, rb)
-    case M.EDrop{} <> t:
-      Laws.scan_pointer_le_one(t, hb, rb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_pointer_le(t, sh, sp, sr)
+        case M.EWheel{i, d}:
+          Laws.go_pointer_le(t, sh, sp, sr)
+        case M.EOther{n}:
+          Laws.go_pointer_le(t, sh, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              %Laws.go_no_pointer(t, sh, sr) : M.le_rel(_, 1n)
+              Unit{}
+            case False{}:
+              %Laws.go_no_pointer(t, sh, sr) : M.le_rel(Nat.add(1n, _), 1n)
+              Unit{}
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_pointer_le(t, True{}, sp, sr)
+            case False{}:
+              Laws.go_pointer_le(t, True{}, sp, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_pointer_le(t, sh, sp, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_pointer_le(t, sh, sp, True{})
+                case False{}:
+                  Laws.go_pointer_le(t, sh, sp, True{})
 
 def Laws.coalesce_at_most_one_pointer(xs):
-  Laws.scan_pointer_le_one(xs, False{}, False{})
+  Laws.go_pointer_le(xs, False{}, False{}, False{})
 
-def Laws.scan_no_inprogress_when_seen(xs, hb, pb):
+def Laws.go_no_inprogress(xs, sh, sp):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       {==}
-    case M.EResize{w, f} <> t:
-      Laws.scan_no_inprogress_when_seen(t, hb, pb)
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_no_inprogress_when_seen(t, True{}, pb)
-        case False{}:
-          Laws.scan_no_inprogress_when_seen(t, True{}, pb)
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_no_inprogress_when_seen(t, hb, True{})
-        case False{}:
-          Laws.scan_no_inprogress_when_seen(t, hb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_no_inprogress_when_seen(t, hb, pb)
-    case M.EClick{n} <> t:
-      Laws.scan_no_inprogress_when_seen(t, hb, pb)
-    case M.EOther{n} <> t:
-      Laws.scan_no_inprogress_when_seen(t, hb, pb)
-    case M.EDrop{} <> t:
-      Laws.scan_no_inprogress_when_seen(t, hb, pb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_no_inprogress(t, sh, sp)
+        case M.EWheel{i, d}:
+          Laws.go_no_inprogress(t, sh, sp)
+        case M.EOther{n}:
+          Laws.go_no_inprogress(t, sh, sp)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_no_inprogress(t, True{}, sp)
+            case False{}:
+              Laws.go_no_inprogress(t, True{}, sp)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_no_inprogress(t, sh, True{})
+            case False{}:
+              Laws.go_no_inprogress(t, sh, True{})
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_no_inprogress(t, sh, sp)
+            case False{}:
+              Laws.go_no_inprogress(t, sh, sp)
 
-def Laws.scan_inprogress_le_one(xs, hb, pb):
+def Laws.go_inprogress_le(xs, sh, sp, sr):
   match xs:
-    case Nil{}:
+    case M.VNil{}:
       Unit{}
-    case M.EResize{w, f} <> t:
-      match f:
-        case False{}:
-          %Laws.scan_no_inprogress_when_seen(t, hb, pb) : M.le_rel(Nat.add(1n, _), 1n)
-          Unit{}
-        case True{}:
-          %Laws.scan_no_inprogress_when_seen(t, hb, pb) : M.le_rel(_, 1n)
-          Unit{}
-    case M.EHover{n} <> t:
-      match hb:
-        case True{}:
-          Laws.scan_inprogress_le_one(t, True{}, pb)
-        case False{}:
-          Laws.scan_inprogress_le_one(t, True{}, pb)
-    case M.EPointer{n} <> t:
-      match pb:
-        case True{}:
-          Laws.scan_inprogress_le_one(t, hb, True{})
-        case False{}:
-          Laws.scan_inprogress_le_one(t, hb, True{})
-    case M.EWheel{d} <> t:
-      Laws.scan_inprogress_le_one(t, hb, pb)
-    case M.EClick{n} <> t:
-      Laws.scan_inprogress_le_one(t, hb, pb)
-    case M.EOther{n} <> t:
-      Laws.scan_inprogress_le_one(t, hb, pb)
-    case M.EDrop{} <> t:
-      Laws.scan_inprogress_le_one(t, hb, pb)
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_inprogress_le(t, sh, sp, sr)
+        case M.EWheel{i, d}:
+          Laws.go_inprogress_le(t, sh, sp, sr)
+        case M.EOther{n}:
+          Laws.go_inprogress_le(t, sh, sp, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_inprogress_le(t, True{}, sp, sr)
+            case False{}:
+              Laws.go_inprogress_le(t, True{}, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_inprogress_le(t, sh, True{}, sr)
+            case False{}:
+              Laws.go_inprogress_le(t, sh, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              %Laws.go_no_inprogress(t, sh, sp) : M.le_rel(_, 1n)
+              Unit{}
+            case False{}:
+              match sr:
+                case True{}:
+                  %Laws.go_no_inprogress(t, sh, sp) : M.le_rel(_, 1n)
+                  Unit{}
+                case False{}:
+                  %Laws.go_no_inprogress(t, sh, sp) : M.le_rel(Nat.add(1n, _), 1n)
+                  Unit{}
 
 def Laws.coalesce_at_most_one_inprogress(xs):
-  Laws.scan_inprogress_le_one(xs, False{}, False{})
+  Laws.go_inprogress_le(xs, False{}, False{}, False{})
 
-# ===== end
+def Laws.go_finished(xs, sh, sp, sr):
+  match xs:
+    case M.VNil{}:
+      {==}
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          Laws.go_finished(t, sh, sp, sr)
+        case M.EWheel{i, d}:
+          Laws.go_finished(t, sh, sp, sr)
+        case M.EOther{n}:
+          Laws.go_finished(t, sh, sp, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_finished(t, True{}, sp, sr)
+            case False{}:
+              Laws.go_finished(t, True{}, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_finished(t, sh, True{}, sr)
+            case False{}:
+              Laws.go_finished(t, sh, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              %Laws.go_finished(t, sh, sp, True{}) : {Nat.add(1n, M.count_finished(M.go(t, sh, sp, True{}))) == Nat.add(1n, _) : Nat}
+              {==}
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_finished(t, sh, sp, True{})
+                case False{}:
+                  Laws.go_finished(t, sh, sp, True{})
+
+def Laws.coalesce_preserves_finished(xs):
+  Laws.go_finished(xs, False{}, False{}, False{})
+
+def Laws.go_segment_sum(xs, sh, sp, sr):
+  match xs:
+    case M.VNil{}:
+      {==}
+    case M.VCons{h, +t}:
+      match h:
+        case M.EClick{i, n}:
+          {==}
+        case M.EWheel{i, d}:
+          %Laws.go_segment_sum(t, sh, sp, sr) : {M.sum_add(d, M.segment_sum(M.go(t, sh, sp, sr))) == M.sum_add(d, _) : Nat}
+          {==}
+        case M.EOther{n}:
+          Laws.go_segment_sum(t, sh, sp, sr)
+        case M.EHover{i, n}:
+          match sh:
+            case True{}:
+              Laws.go_segment_sum(t, True{}, sp, sr)
+            case False{}:
+              Laws.go_segment_sum(t, True{}, sp, sr)
+        case M.EPointer{i, n}:
+          match sp:
+            case True{}:
+              Laws.go_segment_sum(t, sh, True{}, sr)
+            case False{}:
+              Laws.go_segment_sum(t, sh, True{}, sr)
+        case M.EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              Laws.go_segment_sum(t, sh, sp, True{})
+            case False{}:
+              match sr:
+                case True{}:
+                  Laws.go_segment_sum(t, sh, sp, True{})
+                case False{}:
+                  Laws.go_segment_sum(t, sh, sp, True{})
+
+def Laws.coalesce_segment_sum(xs):
+  Laws.go_segment_sum(xs, False{}, False{}, False{})

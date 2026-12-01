@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use crate::DaemonError;
-use crate::policy::is_localhost_url;
+use crate::policy::is_loopback_http_origin;
 
 #[derive(Debug, Clone)]
 pub struct WebhookPush {
@@ -43,9 +43,7 @@ pub fn handle_webhook_http_request(
             if key == "authorization" && val == format!("Bearer {expected_token}") {
                 auth_ok = true;
             }
-            // Validate the full authority: a prefix check would accept
-            // `http://localhost.attacker.com` / `http://127.0.0.1.attacker.com`.
-            if key == "origin" && !is_localhost_url(val) {
+            if key == "origin" && !is_loopback_http_origin(val) {
                 origin_bad = true;
             }
         }

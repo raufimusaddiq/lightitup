@@ -88,33 +88,48 @@ type GCap is Data:
   GNet{}
   GExec{}
 
-def cap_tag(c: GCap) -> Nat:
-  match c:
-    case GRead{}:
-      0n
-    case GNet{}:
-      1n
-    case GExec{}:
-      2n
+def wid_eq(a: Wid, b: Wid) -> Bool:
+  match a b:
+    case W1{} W1{}:
+      True{}
+    case W1{} W2{}:
+      False{}
+    case W2{} W1{}:
+      False{}
+    case W2{} W2{}:
+      True{}
+
+def cap_eq(a: GCap, b: GCap) -> Bool:
+  match a b:
+    case GRead{} GRead{}:
+      True{}
+    case GRead{} GNet{}:
+      False{}
+    case GRead{} GExec{}:
+      False{}
+    case GNet{} GRead{}:
+      False{}
+    case GNet{} GNet{}:
+      True{}
+    case GNet{} GExec{}:
+      False{}
+    case GExec{} GRead{}:
+      False{}
+    case GExec{} GNet{}:
+      False{}
+    case GExec{} GExec{}:
+      True{}
 
 type GrantList is Data:
   GNil{}
   GCons{w: Wid, c: GCap, rest: GrantList}
 
-def has(g: GrantList, w: Wid, c: GCap) -> Bool:
+def has(g: GrantList, +w: Wid, +c: GCap) -> Bool:
   match g:
     case GNil{}:
       False{}
     case GCons{gw, gc, rest}:
-      match gw w:
-        case W1{} W1{}:
-          Nat.is_eq(cap_tag(gc), cap_tag(c))
-        case W2{} W2{}:
-          Nat.is_eq(cap_tag(gc), cap_tag(c))
-        case W1{} W2{}:
-          has(rest, w, c)
-        case W2{} W1{}:
-          has(rest, w, c)
+      Bool.or(has(rest, w, c), Bool.and(wid_eq(gw, w), cap_eq(gc, c)))
 
 # `approve` conses the grant; the entitlement set is observed through `has`.
 def approve(g: GrantList, w: Wid, c: GCap) -> GrantList:
@@ -290,203 +305,317 @@ def export_accepts(p: RelPath, size: Nat, limit: Nat) -> Bool:
 def import_accepts(p: RelPath, size: Nat, limit: Nat) -> Bool:
   entry_ok(p, size, limit)
 
-type Outcome is Data:
-  Rejected{}
-  Committed{n: Nat}
+type Entry is Data:
+  Entry{p: RelPath, size: Nat}
 
-# Validate-everything-first import: one bad entry rejects the whole archive,
-# which is why a rejected import writes nothing (writes = 0).
-def import_combine(ok: Bool, tail: Outcome) -> Outcome:
-  match ok:
-    case False{}:
-      Rejected{}
-    case True{}:
-      match tail:
-        case Rejected{}:
-          Rejected{}
-        case Committed{n}:
-          Committed{(1n + n : Nat)}
+type Entries is Data:
+  ENil{}
+  ECons{head: Entry, tail: Entries}
 
-def import_outcome(xs: List<RelPath>) -> Outcome:
+type Validity is Data:
+  Valid{}
+  Invalid{}
+
+# Constructor-driven size comparison so proofs can reduce it by case analysis.
+def size_validity(size: Nat, limit: Nat) -> Validity:
+  match size:
+    case 0n:
+      Valid{}
+    case 1n+sp:
+      match limit:
+        case 0n:
+          Invalid{}
+        case 1n+lp:
+          size_validity(sp, lp)
+
+def entry_validity(p: RelPath, size: Nat, limit: Nat) -> Validity:
+  match p:
+    case PSafe{}:
+      size_validity(size, limit)
+    case PSafeNested{}:
+      size_validity(size, limit)
+    case PParent{}:
+      Invalid{}
+    case PParentInner{}:
+      Invalid{}
+    case PLeadingSlash{}:
+      Invalid{}
+    case PLeadingBackslash{}:
+      Invalid{}
+    case PDrive{}:
+      Invalid{}
+    case PEmpty{}:
+      Invalid{}
+    case PDot{}:
+      Invalid{}
+
+def combine_validity(a: Validity, b: Validity) -> Validity:
+  match a:
+    case Invalid{}:
+      Invalid{}
+    case Valid{}:
+      match b:
+        case Invalid{}:
+          Invalid{}
+        case Valid{}:
+          Valid{}
+
+# Validate-everything-first import: one invalid entry (bad path or oversized)
+# rejects the whole archive, so a rejected import writes nothing.
+def all_validity(xs: Entries, +limit: Nat) -> Validity:
   match xs:
-    case Nil{}:
-      Committed{0n}
-    case h <> t:
-      import_combine(path_ok(h), import_outcome(t))
+    case ENil{}:
+      Valid{}
+    case ECons{h, t}:
+      match h:
+        case Entry{p, s}:
+          combine_validity(entry_validity(p, s, limit), all_validity(t, limit))
 
-def outcome_writes(o: Outcome) -> Nat:
-  match o:
-    case Rejected{}:
+def entries_len(xs: Entries) -> Nat:
+  match xs:
+    case ENil{}:
       0n
-    case Committed{n}:
-      n
+    case ECons{h, t}:
+      (1n + entries_len(t) : Nat)
 
-def bundle_writes(xs: List<RelPath>) -> Nat:
-  outcome_writes(import_outcome(xs))
+def writes_if(xs: Entries, v: Validity) -> Nat:
+  match v:
+    case Valid{}:
+      entries_len(xs)
+    case Invalid{}:
+      0n
+
+def import_writes(+xs: Entries, +limit: Nat) -> Nat:
+  writes_if(xs, all_validity(xs, limit))
 
 # ----- Window-event coalescing ---------------------------------------------
 
 type Ev is Data:
-  EClick{n: Nat}
-  EWheel{d: Nat}
-  EHover{n: Nat}
-  EPointer{n: Nat}
-  EResize{w: Nat, finished: Bool}
+  EClick{i: Wid, n: Nat}
+  EWheel{i: Wid, d: Nat}
+  EHover{i: Wid, n: Nat}
+  EPointer{i: Wid, n: Nat}
+  EResize{i: Wid, w: Nat, finished: Bool}
   EOther{n: Nat}
-  EDrop{}
 
-# Right-to-left pass: keeps the last Hover/Pointer/Resize and every other kind.
-# Flags say a coalescible kind was already seen to the right.
-def scan(xs: List<Ev>, hb: Bool, pb: Bool, rb: Bool) -> List<Ev>:
+type EvList is Data:
+  VNil{}
+  VCons{head: Ev, tail: EvList}
+
+# Coalescing state: seen the first Hover/Pointer/Resize/wheel of the run or
+# of the current Click segment.  Widget ids are carried by the events; the
+# state is deliberately coarse so the algebra below stays small and provable.
+type St is Data:
+  St{sh: Bool, sp: Bool, sr: Bool, sw: Bool}
+
+def fresh() -> St:
+  St{False{}, False{}, False{}, False{}}
+
+def combine(a: St, b: St) -> St:
+  match a:
+    case St{ah, ap, ar, aw}:
+      match b:
+        case St{bh, bp, br, bw}:
+          St{Bool.or(ah, bh), Bool.or(ap, bp), Bool.or(ar, br), Bool.or(aw, bw)}
+
+def mark_h(st: St) -> St:
+  match st:
+    case St{sh, sp, sr, sw}:
+      St{True{}, sp, sr, sw}
+
+def mark_p(st: St) -> St:
+  match st:
+    case St{sh, sp, sr, sw}:
+      St{sh, True{}, sr, sw}
+
+def mark_r(st: St) -> St:
+  match st:
+    case St{sh, sp, sr, sw}:
+      St{sh, sp, True{}, sw}
+
+def mark_w(st: St) -> St:
+  match st:
+    case St{sh, sp, sr, sw}:
+      St{sh, sp, sr, True{}}
+
+def reset_w(st: St) -> St:
+  match st:
+    case St{sh, sp, sr, sw}:
+      St{sh, sp, sr, False{}}
+
+# Addition that recurses on the right operand, so sum_add(x, 0) = x
+# definitionally; this keeps the coalescing algebra free of arithmetic lemmas.
+def sum_add(a: Nat, b: Nat) -> Nat:
+  match b:
+    case 0n:
+      a
+    case 1n+bp:
+      (1n + sum_add(a, bp) : Nat)
+
+# Sum of wheel deltas up to the first Click (one coalescing segment).
+def segment_sum(xs: EvList) -> Nat:
   match xs:
-    case Nil{}:
-      Nil{}
-    case h <> t:
-      match h:
-        case EHover{n}:
-          match hb:
-            case True{}:
-              EDrop{} <> scan(t, True{}, pb, rb)
-            case False{}:
-              EHover{n} <> scan(t, True{}, pb, rb)
-        case EPointer{n}:
-          match pb:
-            case True{}:
-              EDrop{} <> scan(t, hb, True{}, rb)
-            case False{}:
-              EPointer{n} <> scan(t, hb, True{}, rb)
-        case EResize{w, finished}:
-          match rb:
-            case True{}:
-              EDrop{} <> scan(t, hb, pb, True{})
-            case False{}:
-              EResize{w, finished} <> scan(t, hb, pb, True{})
-        case EClick{n}:
-          EClick{n} <> scan(t, hb, pb, rb)
-        case EWheel{d}:
-          EWheel{d} <> scan(t, hb, pb, rb)
-        case EOther{n}:
-          EOther{n} <> scan(t, hb, pb, rb)
-        case EDrop{}:
-          EDrop{} <> scan(t, hb, pb, rb)
-
-def coalesce(xs: List<Ev>) -> List<Ev>:
-  scan(xs, False{}, False{}, False{})
-
-def ev_len(xs: List<Ev>) -> Nat:
-  match xs:
-    case Nil{}:
+    case VNil{}:
       0n
-    case h <> t:
+    case VCons{h, t}:
+      match h:
+        case EClick{i, n}:
+          0n
+        case EWheel{i, d}:
+          sum_add(d, segment_sum(t))
+        case EHover{i, n}:
+          segment_sum(t)
+        case EPointer{i, n}:
+          segment_sum(t)
+        case EResize{i, w, finished}:
+          segment_sum(t)
+        case EOther{n}:
+          segment_sum(t)
+
+def go(+xs: EvList, sh: Bool, sp: Bool, sr: Bool) -> EvList:
+  match xs:
+    case VNil{}:
+      VNil{}
+    case VCons{h, t}:
+      match h:
+        case EClick{i, n}:
+          VCons{EClick{i, n}, go(t, sh, sp, sr)}
+        case EWheel{i, d}:
+          VCons{h, go(t, sh, sp, sr)}
+        case EHover{i, n}:
+          match sh:
+            case True{}:
+              go(t, True{}, sp, sr)
+            case False{}:
+              VCons{h, go(t, True{}, sp, sr)}
+        case EPointer{i, n}:
+          match sp:
+            case True{}:
+              go(t, sh, True{}, sr)
+            case False{}:
+              VCons{h, go(t, sh, True{}, sr)}
+        case EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              VCons{h, go(t, sh, sp, True{})}
+            case False{}:
+              match sr:
+                case True{}:
+                  go(t, sh, sp, True{})
+                case False{}:
+                  VCons{h, go(t, sh, sp, True{})}
+        case EOther{n}:
+          VCons{h, go(t, sh, sp, sr)}
+
+def coalesce(xs: EvList) -> EvList:
+  go(xs, False{}, False{}, False{})
+
+def ev_len(xs: EvList) -> Nat:
+  match xs:
+    case VNil{}:
+      0n
+    case VCons{h, t}:
       (1n + ev_len(t) : Nat)
 
-def wheel_total(xs: List<Ev>) -> Nat:
+def count_hover(xs: EvList) -> Nat:
   match xs:
-    case Nil{}:
+    case VNil{}:
       0n
-    case h <> t:
+    case VCons{h, t}:
       match h:
-        case EWheel{d}:
-          (d + wheel_total(t) : Nat)
-        case EClick{n}:
-          wheel_total(t)
-        case EHover{n}:
-          wheel_total(t)
-        case EPointer{n}:
-          wheel_total(t)
-        case EResize{w, finished}:
-          wheel_total(t)
-        case EOther{n}:
-          wheel_total(t)
-        case EDrop{}:
-          wheel_total(t)
-
-def count_hover(xs: List<Ev>) -> Nat:
-  match xs:
-    case Nil{}:
-      0n
-    case h <> t:
-      match h:
-        case EHover{n}:
+        case EHover{i, n}:
           (1n + count_hover(t) : Nat)
-        case EClick{n}:
+        case EClick{i, n}:
           count_hover(t)
-        case EWheel{d}:
+        case EWheel{i, d}:
           count_hover(t)
-        case EPointer{n}:
+        case EPointer{i, n}:
           count_hover(t)
-        case EResize{w, finished}:
+        case EResize{i, w, finished}:
           count_hover(t)
         case EOther{n}:
           count_hover(t)
-        case EDrop{}:
-          count_hover(t)
 
-def count_pointer(xs: List<Ev>) -> Nat:
+def count_pointer(xs: EvList) -> Nat:
   match xs:
-    case Nil{}:
+    case VNil{}:
       0n
-    case h <> t:
+    case VCons{h, t}:
       match h:
-        case EPointer{n}:
+        case EPointer{i, n}:
           (1n + count_pointer(t) : Nat)
-        case EClick{n}:
+        case EClick{i, n}:
           count_pointer(t)
-        case EWheel{d}:
+        case EWheel{i, d}:
           count_pointer(t)
-        case EHover{n}:
+        case EHover{i, n}:
           count_pointer(t)
-        case EResize{w, finished}:
+        case EResize{i, w, finished}:
           count_pointer(t)
         case EOther{n}:
           count_pointer(t)
-        case EDrop{}:
-          count_pointer(t)
 
-def count_inprogress(xs: List<Ev>) -> Nat:
+def count_inprogress(xs: EvList) -> Nat:
   match xs:
-    case Nil{}:
+    case VNil{}:
       0n
-    case h <> t:
+    case VCons{h, t}:
       match h:
-        case EResize{w, finished}:
+        case EResize{i, w, finished}:
           match finished:
             case False{}:
               (1n + count_inprogress(t) : Nat)
             case True{}:
               count_inprogress(t)
-        case EClick{n}:
+        case EClick{i, n}:
           count_inprogress(t)
-        case EWheel{d}:
+        case EWheel{i, d}:
           count_inprogress(t)
-        case EHover{n}:
+        case EHover{i, n}:
           count_inprogress(t)
-        case EPointer{n}:
+        case EPointer{i, n}:
           count_inprogress(t)
         case EOther{n}:
           count_inprogress(t)
-        case EDrop{}:
-          count_inprogress(t)
 
-
-# Click subsequence, used to state order preservation.
-def clicks(xs: List<Ev>) -> List<Nat>:
+def count_finished(xs: EvList) -> Nat:
   match xs:
-    case Nil{}:
-      Nil{}
-    case h <> t:
+    case VNil{}:
+      0n
+    case VCons{h, t}:
       match h:
-        case EClick{n}:
+        case EResize{i, w, finished}:
+          match finished:
+            case True{}:
+              (1n + count_finished(t) : Nat)
+            case False{}:
+              count_finished(t)
+        case EClick{i, n}:
+          count_finished(t)
+        case EWheel{i, d}:
+          count_finished(t)
+        case EHover{i, n}:
+          count_finished(t)
+        case EPointer{i, n}:
+          count_finished(t)
+        case EOther{n}:
+          count_finished(t)
+
+def clicks(xs: EvList) -> List<Nat>:
+  match xs:
+    case VNil{}:
+      Nil{}
+    case VCons{h, t}:
+      match h:
+        case EClick{i, n}:
           n <> clicks(t)
-        case EWheel{d}:
+        case EWheel{i, d}:
           clicks(t)
-        case EHover{n}:
+        case EHover{i, n}:
           clicks(t)
-        case EPointer{n}:
+        case EPointer{i, n}:
           clicks(t)
-        case EResize{w, finished}:
+        case EResize{i, w, finished}:
           clicks(t)
         case EOther{n}:
-          clicks(t)
-        case EDrop{}:
           clicks(t)

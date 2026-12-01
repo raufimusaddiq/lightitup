@@ -254,7 +254,8 @@ fn strict_loopback_host_validation_rejects_authority_suffixes() {
         "http://127.0.0.1",
         "http://127.0.0.1:7777/push/ci",
         "http://[::1]:7777/",
-        "http://user@localhost:7777",
+        "ws://127.0.0.1:7777/socket",
+        "wss://localhost:7777/",
     ] {
         assert!(is_localhost_url(good), "expected loopback authority: {good}");
     }
@@ -263,9 +264,21 @@ fn strict_loopback_host_validation_rejects_authority_suffixes() {
         "http://localhost.attacker.com:7777",
         "http://127.0.0.1.attacker.com",
         "http://127.0.0.1.nip.io:7777",
+        "http://[::1].attacker.com",
+        "http://[::1]evil.com",
+        "http://[::1",
+        "http://evil.com\\@localhost",
+        "http://localhost\\evil.com",
+        "http://localhost:evil.com",
+        "http://localhost:70000",
+        "http://localhost:",
+        "http://user@localhost:7777",
         "http://notlocalhost",
         "https://evil.example",
         "http://evil.example/?redirect=http://127.0.0.1",
+        "localhost",
+        "javascript://localhost",
+        "ftp://localhost",
     ] {
         assert!(!is_localhost_url(bad), "must reject non-loopback authority: {bad}");
     }
@@ -401,6 +414,17 @@ fn webhook_rejects_lookalike_loopback_origins() {
         "http://127.0.0.1.attacker.com",
         "http://127.0.0.1.evil:9999",
         "https://evil.example",
+        "http://[::1].attacker.com",
+        "http://[::1]evil.com",
+        "http://[::1",
+        "http://evil.com\\@localhost",
+        "http://localhost:evil.com",
+        "http://localhost:7777/path",
+        "http://localhost:7777?x=1",
+        "http://localhost:7777#frag",
+        "http://user@localhost:7777",
+        "javascript://localhost",
+        "localhost",
     ] {
         let raw = request(
             "POST",
@@ -412,7 +436,12 @@ fn webhook_rejects_lookalike_loopback_origins() {
         assert_eq!(status, "403 Forbidden", "origin {origin} must be rejected");
         assert!(push.is_none());
     }
-    for origin in ["http://localhost:7777", "http://127.0.0.1:8080", "http://[::1]:9000"] {
+    for origin in [
+        "http://localhost:7777",
+        "http://127.0.0.1:8080",
+        "http://[::1]:9000",
+        "https://localhost:7777",
+    ] {
         let raw = request(
             "POST",
             "/push/ci",
@@ -558,15 +587,22 @@ fn bundle_import_rejects_oversized_entries_and_writes_nothing() {
     fs::create_dir_all(&base).unwrap();
     let file = base.join("big.liup");
     let big = vec![0u8; 4 * 1024 * 1024 + 1];
+    // A perfectly valid entry before the oversized one must not be written:
+    // import validation is atomic across the whole archive.
     fs::write(
         &file,
-        serde_json::to_vec(&archive(vec![("big.bin", big)])).unwrap(),
+        serde_json::to_vec(&archive(vec![
+            ("ok.txt", b"safe".to_vec()),
+            ("big.bin", big),
+        ]))
+        .unwrap(),
     )
     .unwrap();
     let dest = base.join("dest");
     let err = import_liup_bundle(&file, &dest).expect_err("oversized entry must fail");
     assert!(err.to_string().contains("exceeds"), "got: {err}");
-    assert!(!dest.exists());
+    assert!(!dest.exists(), "rejected archive must write nothing");
+    assert!(!dest.join("ok.txt").exists());
     let _ = fs::remove_dir_all(&base);
 }
 

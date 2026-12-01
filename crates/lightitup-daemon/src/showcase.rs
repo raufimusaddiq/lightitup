@@ -26,7 +26,7 @@ use tracing::info;
 
 use crate::DaemonError;
 use crate::engine::EngineCore;
-use crate::policy::is_localhost_url;
+use crate::policy::is_loopback_http_origin;
 
 const EMBEDDED_SHOWCASE_HTML: &str = include_str!("../../../showcase/index.html");
 
@@ -134,8 +134,8 @@ fn origin_is_loopback(origin: Option<&str>) -> bool {
     let Some(val) = origin else {
         return true;
     };
-    // Full authority check: `http://localhost.attacker.com` must not pass.
-    is_localhost_url(val)
+    // Strict Origin header: authority only, http(s), no userinfo/path/query/fragment.
+    is_loopback_http_origin(val)
 }
 
 async fn read_http_request(
@@ -674,8 +674,20 @@ export default function ShowcaseDraft3D() {
         assert!(!origin_is_loopback(Some("http://127.0.0.1.attacker.com")));
         assert!(!origin_is_loopback(Some("http://127.0.0.1.nip.io")));
         assert!(!origin_is_loopback(Some("https://evil.example")));
+        assert!(!origin_is_loopback(Some("http://[::1].attacker.com")));
+        assert!(!origin_is_loopback(Some("http://[::1]evil.com")));
+        assert!(!origin_is_loopback(Some("http://[::1")));
+        assert!(!origin_is_loopback(Some("http://evil.com\\@localhost")));
+        assert!(!origin_is_loopback(Some("http://localhost:evil.com")));
+        assert!(!origin_is_loopback(Some("http://localhost:7777/path")));
+        assert!(!origin_is_loopback(Some("http://localhost:7777?x=1")));
+        assert!(!origin_is_loopback(Some("http://localhost:7777#frag")));
+        assert!(!origin_is_loopback(Some("http://user@localhost:7777")));
+        assert!(!origin_is_loopback(Some("javascript://localhost")));
+        assert!(!origin_is_loopback(Some("localhost")));
         assert!(origin_is_loopback(Some("http://127.0.0.1:7780")));
         assert!(origin_is_loopback(Some("http://localhost:7780")));
+        assert!(origin_is_loopback(Some("https://localhost:7780")));
         assert!(origin_is_loopback(Some("http://[::1]:7780")));
         assert!(origin_is_loopback(None));
     }

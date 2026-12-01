@@ -4647,6 +4647,31 @@ actions = ["toggle_todo"]
         totals
     }
 
+    /// Wheel totals between two Clicks of the *same* widget, in order.
+    fn per_widget_segment_wheels(events: &[WindowEvent], widget: &str) -> Vec<i64> {
+        let mut segments = Vec::new();
+        let mut acc: i64 = 0;
+        for ev in events {
+            match ev {
+                WindowEvent::Wheel { id, delta, .. } if id == widget => acc += i64::from(*delta),
+                WindowEvent::Click { id, .. } if id == widget => {
+                    segments.push(acc);
+                    acc = 0;
+                }
+                _ => {}
+            }
+        }
+        segments.push(acc);
+        segments
+    }
+
+    fn finished_resize_count(events: &[WindowEvent], widget: &str) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, WindowEvent::Resized { id, finished: true, .. } if id == widget))
+            .count()
+    }
+
     #[test]
     fn coalesce_window_events_is_idempotent_order_preserving_and_conserving() {
         for seed in 0..8u64 {
@@ -4681,6 +4706,20 @@ actions = ["toggle_todo"]
                 wheel_totals(&first),
                 "seed {seed}: wheel deltas must be conserved"
             );
+
+            // Per same-widget Click segment wheel conservation.
+            for id in ["w1", "w2"] {
+                assert_eq!(
+                    per_widget_segment_wheels(&input, id),
+                    per_widget_segment_wheels(&first, id),
+                    "seed {seed}: wheel deltas between same-widget clicks must be conserved"
+                );
+                assert_eq!(
+                    finished_resize_count(&input, id),
+                    finished_resize_count(&first, id),
+                    "seed {seed}: finished resizes must be preserved"
+                );
+            }
 
             // At most one HoverChanged / PointerMove / in-progress Resized per widget.
             for id in ["w1", "w2"] {

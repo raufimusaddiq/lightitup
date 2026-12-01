@@ -23,6 +23,16 @@ law policy_balanced_le_dev:
 law policy_dev_permissive:
   {Bool.and(M.permits(M.Dev{}, M.UndeclaredAction{}, False{}), M.permits(M.Dev{}, M.CommandRun{}, False{})) == True{} : Bool}
 
+# Adding a grant can only add entitlements; every existing grant is preserved.
+law grant_preserves:
+  for g: M.GrantList
+  for w: M.Wid
+  for c: M.GCap
+  for w2: M.Wid
+  for c2: M.GCap
+  {M.has(M.GCons{w, c, g}, w2, c2)
+     == Bool.or(M.has(g, w2, c2), Bool.and(M.wid_eq(w, w2), M.cap_eq(c, c2))) : Bool}
+
 # Approving a capability makes it granted (grant monotonicity).
 law grant_monotone:
   for g: M.GrantList
@@ -30,18 +40,49 @@ law grant_monotone:
   for c: M.GCap
   {M.has(M.GCons{w, c, g}, w, c) == True{} : Bool}
 
-# Approving the same capability twice == approving it once (idempotence).
+# Approving the same capability twice == approving it once, for every query.
 law grant_idempotent:
   for g: M.GrantList
   for w: M.Wid
   for c: M.GCap
-  {M.has(M.GCons{w, c, M.GCons{w, c, g}}, w, c) == M.has(M.GCons{w, c, g}, w, c) : Bool}
+  for +w2: M.Wid
+  for +c2: M.GCap
+  {M.has(M.GCons{w, c, M.GCons{w, c, g}}, w2, c2) == M.has(M.GCons{w, c, g}, w2, c2) : Bool}
 
-# Grants are isolated per widget: approving W1 does not grant W2.
-law grant_isolated:
+# Grants are isolated per widget: approving W1 does not grant W2, at any cap.
+law grant_isolated_w1:
   for g: M.GrantList
+  for c1: M.GCap
+  for c2: M.GCap
+  {M.has(M.GCons{M.W1{}, c1, g}, M.W2{}, c2) == M.has(g, M.W2{}, c2) : Bool}
+
+law grant_isolated_w2:
+  for g: M.GrantList
+  for c1: M.GCap
+  for c2: M.GCap
+  {M.has(M.GCons{M.W2{}, c1, g}, M.W1{}, c2) == M.has(g, M.W1{}, c2) : Bool}
+
+# Helper algebra for the grant proofs.
+law bool_or_idem:
+  for a: Bool
+  for b: Bool
+  {Bool.or(Bool.or(a, b), b) == Bool.or(a, b) : Bool}
+
+law bool_or_true:
+  for a: Bool
+  {Bool.or(a, True{}) == True{} : Bool}
+
+law bool_or_false:
+  for a: Bool
+  {Bool.or(a, False{}) == a : Bool}
+
+law wid_eq_refl:
+  for w: M.Wid
+  {M.wid_eq(w, w) == True{} : Bool}
+
+law cap_eq_refl:
   for c: M.GCap
-  {M.has(M.GCons{M.W1{}, c, g}, M.W2{}, c) == M.has(g, M.W2{}, c) : Bool}
+  {M.cap_eq(c, c) == True{} : Bool}
 
 # ----- 2. Loopback Origin & webhook state machine --------------------------
 
@@ -162,122 +203,206 @@ law nat_succ_not_le:
   for n: Nat
   {Nat.is_le((1n + n : Nat), n) == False{} : Bool}
 
-law bundle_import_atomic_bad:
-  {M.bundle_writes([M.PSafe{}, M.PParent{}, M.PSafe{}]) == 0n : Nat}
+# Import validation is atomic: any invalid path or oversized entry means zero
+# writes, wherever it appears in the archive.
+law import_atomic:
+  for xs: M.Entries
+  for +limit: Nat
+  for h: {M.all_validity(xs, limit) == M.Invalid{} : M.Validity}
+  {M.import_writes(xs, limit) == 0n : Nat}
 
-law bundle_import_atomic_bad_drive:
-  {M.bundle_writes([M.PSafeNested{}, M.PDrive{}]) == 0n : Nat}
+law import_commits_valid:
+  for xs: M.Entries
+  for +limit: Nat
+  for h: {M.all_validity(xs, limit) == M.Valid{} : M.Validity}
+  {M.import_writes(xs, limit) == M.entries_len(xs) : Nat}
 
-law bundle_import_commits_good:
-  {M.bundle_writes([M.PSafe{}, M.PSafeNested{}]) == 2n : Nat}
+law combine_validity_invalid:
+  for v: M.Validity
+  {M.combine_validity(v, M.Invalid{}) == M.Invalid{} : M.Validity}
 
-# ----- 4. Window-event coalescing algebra ----------------------------------
+law all_validity_tail_invalid:
+  for p: M.RelPath
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  for h: {M.all_validity(tail, limit) == M.Invalid{} : M.Validity}
+  {M.all_validity(M.ECons{M.Entry{p, s}, tail}, limit) == M.Invalid{} : M.Validity}
 
-# Two right-to-left scans equal one scan with the saved flags OR-ed together.
-law scan_or:
-  for xs: List<M.Ev>
-  for h1: Bool
-  for p1: Bool
-  for r1: Bool
-  for h2: Bool
-  for p2: Bool
-  for r2: Bool
-  {M.scan(xs, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))
-     == M.scan(M.scan(xs, h1, p1, r1), h2, p2, r2) : List<M.Ev>}
+law size_validity_succ:
+  for l: Nat
+  {M.size_validity((1n + l : Nat), l) == M.Invalid{} : M.Validity}
 
-law scan_len_le:
-  for xs: List<M.Ev>
-  for h: Bool
-  for p: Bool
-  for r: Bool
-  M.le_rel(M.ev_len(M.scan(xs, h, p, r)), M.ev_len(xs))
+law import_atomic_bad_parent:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PParent{}, s}, tail}, limit) == 0n : Nat}
 
+law import_atomic_bad_inner_parent:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PParentInner{}, s}, tail}, limit) == 0n : Nat}
+
+law import_atomic_bad_leading_slash:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PLeadingSlash{}, s}, tail}, limit) == 0n : Nat}
+
+law import_atomic_bad_leading_backslash:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PLeadingBackslash{}, s}, tail}, limit) == 0n : Nat}
+
+law import_atomic_bad_drive:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PDrive{}, s}, tail}, limit) == 0n : Nat}
+
+law import_atomic_bad_empty:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PEmpty{}, s}, tail}, limit) == 0n : Nat}
+
+law import_atomic_bad_dot:
+  for s: Nat
+  for tail: M.Entries
+  for +limit: Nat
+  {M.import_writes(M.ECons{M.Entry{M.PDot{}, s}, tail}, limit) == 0n : Nat}
+
+law all_validity_oversized_head:
+  for l: Nat
+  for tail: M.Entries
+  {M.all_validity(M.ECons{M.Entry{M.PSafe{}, (1n + l : Nat)}, tail}, l) == M.Invalid{} : M.Validity}
+
+law import_atomic_oversized:
+  for l: Nat
+  for tail: M.Entries
+  {M.import_writes(M.ECons{M.Entry{M.PSafe{}, (1n + l : Nat)}, tail}, l) == 0n : Nat}
+
+# Proof-relevant order helpers for the length bound.
 law le_refl:
   for n: Nat
   M.le_rel(n, n)
 
-# Helper: le_rel is preserved by a successor on the bound.
 law le_succ:
   for a: Nat
   for n: Nat
   for ih: M.le_rel(a, n)
   M.le_rel(a, (1n + n : Nat))
 
-law scan_wheel_total:
-  for xs: List<M.Ev>
-  for h: Bool
-  for p: Bool
-  for r: Bool
-  {M.wheel_total(xs) == M.wheel_total(M.scan(xs, h, p, r)) : Nat}
+law go_combine:
+  for xs: M.EvList
+  for +h1: Bool
+  for +p1: Bool
+  for +r1: Bool
+  for +h2: Bool
+  for +p2: Bool
+  for +r2: Bool
+  {M.go(xs, Bool.or(h1, h2), Bool.or(p1, p2), Bool.or(r1, r2))
+     == M.go(M.go(xs, h1, p1, r1), h2, p2, r2) : M.EvList}
 
-law scan_clicks:
-  for xs: List<M.Ev>
-  for h: Bool
-  for p: Bool
-  for r: Bool
-  {M.clicks(xs) == M.clicks(M.scan(xs, h, p, r)) : List<Nat>}
+law go_len_le:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.ev_len(M.go(xs, sh, sp, sr)), M.ev_len(xs))
 
-law scan_no_hover_when_seen:
-  for xs: List<M.Ev>
-  for p: Bool
-  for r: Bool
-  {0n == M.count_hover(M.scan(xs, True{}, p, r)) : Nat}
+law go_clicks:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  {M.clicks(xs) == M.clicks(M.go(xs, sh, sp, sr)) : List<Nat>}
 
-law scan_hover_le_one:
-  for xs: List<M.Ev>
-  for p: Bool
-  for r: Bool
-  M.le_rel(M.count_hover(M.scan(xs, False{}, p, r)), 1n)
+law go_no_hover:
+  for xs: M.EvList
+  for +sp: Bool
+  for +sr: Bool
+  {0n == M.count_hover(M.go(xs, True{}, sp, sr)) : Nat}
 
-law scan_no_pointer_when_seen:
-  for xs: List<M.Ev>
-  for h: Bool
-  for r: Bool
-  {0n == M.count_pointer(M.scan(xs, h, True{}, r)) : Nat}
+law go_hover_le:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.count_hover(M.go(xs, sh, sp, sr)), 1n)
 
-law scan_pointer_le_one:
-  for xs: List<M.Ev>
-  for h: Bool
-  for r: Bool
-  M.le_rel(M.count_pointer(M.scan(xs, h, False{}, r)), 1n)
+law go_no_pointer:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sr: Bool
+  {0n == M.count_pointer(M.go(xs, sh, True{}, sr)) : Nat}
 
-law scan_no_inprogress_when_seen:
-  for xs: List<M.Ev>
-  for h: Bool
-  for p: Bool
-  {0n == M.count_inprogress(M.scan(xs, h, p, True{})) : Nat}
+law go_pointer_le:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.count_pointer(M.go(xs, sh, sp, sr)), 1n)
 
-law scan_inprogress_le_one:
-  for xs: List<M.Ev>
-  for h: Bool
-  for p: Bool
-  M.le_rel(M.count_inprogress(M.scan(xs, h, p, False{})), 1n)
+law go_no_inprogress:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  {0n == M.count_inprogress(M.go(xs, sh, sp, True{})) : Nat}
 
+law go_inprogress_le:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  M.le_rel(M.count_inprogress(M.go(xs, sh, sp, sr)), 1n)
+
+law go_finished:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  {M.count_finished(M.go(xs, sh, sp, sr)) == M.count_finished(xs) : Nat}
+
+law go_segment_sum:
+  for xs: M.EvList
+  for +sh: Bool
+  for +sp: Bool
+  for +sr: Bool
+  {M.segment_sum(M.go(xs, sh, sp, sr)) == M.segment_sum(xs) : Nat}
 
 law coalesce_idempotent:
-  for xs: List<M.Ev>
-  {M.coalesce(M.coalesce(xs)) == M.coalesce(xs) : List<M.Ev>}
+  for xs: M.EvList
+  {M.coalesce(M.coalesce(xs)) == M.coalesce(xs) : M.EvList}
 
 law coalesce_len_le:
-  for xs: List<M.Ev>
+  for xs: M.EvList
   M.le_rel(M.ev_len(M.coalesce(xs)), M.ev_len(xs))
 
-law coalesce_wheel_total:
-  for xs: List<M.Ev>
-  {M.wheel_total(xs) == M.wheel_total(M.coalesce(xs)) : Nat}
-
 law coalesce_click_subsequence:
-  for xs: List<M.Ev>
+  for xs: M.EvList
   {M.clicks(xs) == M.clicks(M.coalesce(xs)) : List<Nat>}
 
 law coalesce_at_most_one_hover:
-  for xs: List<M.Ev>
+  for xs: M.EvList
   M.le_rel(M.count_hover(M.coalesce(xs)), 1n)
 
 law coalesce_at_most_one_pointer:
-  for xs: List<M.Ev>
+  for xs: M.EvList
   M.le_rel(M.count_pointer(M.coalesce(xs)), 1n)
 
 law coalesce_at_most_one_inprogress:
-  for xs: List<M.Ev>
+  for xs: M.EvList
   M.le_rel(M.count_inprogress(M.coalesce(xs)), 1n)
+
+law coalesce_preserves_finished:
+  for xs: M.EvList
+  {M.count_finished(M.coalesce(xs)) == M.count_finished(xs) : Nat}
+
+# Wheel deltas are conserved between two Clicks (the first segment).
+law coalesce_segment_sum:
+  for xs: M.EvList
+  {M.segment_sum(M.coalesce(xs)) == M.segment_sum(xs) : Nat}

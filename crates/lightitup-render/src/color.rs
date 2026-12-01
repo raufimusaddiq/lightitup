@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
     pub r: f32,
@@ -29,10 +27,16 @@ impl Rgba {
     };
 
     pub fn with_alpha(self, alpha: f32) -> Self {
-        Self {
-            a: (self.a * alpha).clamp(0.0, 1.0),
-            ..self
-        }
+        // A non-finite product (NaN/Inf from a non-finite factor) cannot be
+        // clamped meaningfully; collapse it to fully transparent so the result
+        // is always finite and inside [0, 1].
+        let prod = self.a * alpha;
+        let a = if prod.is_finite() {
+            prod.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self { a, ..self }
     }
 }
 
@@ -93,13 +97,10 @@ fn parse_linear_gradient(inner: &str) -> Option<PaintFill> {
         let p = part.trim();
         let (color_str, pos_str) = split_stop_token(p);
         let color = parse_color(color_str)?;
-        let pos = pos_str.and_then(|s| {
-            if let Some(pct) = s.strip_suffix('%') {
-                f32::from_str(pct.trim()).ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
-            } else {
-                f32::from_str(s.trim()).ok().map(|v| v.clamp(0.0, 1.0))
-            }
-        });
+        let pos = match pos_str {
+            Some(s) => Some(parse_stop_position(s)?),
+            None => None,
+        };
         raw_stops.push((pos, color));
     }
 
@@ -119,16 +120,32 @@ fn parse_linear_gradient(inner: &str) -> Option<PaintFill> {
     Some(PaintFill::LinearGradient { angle_deg, stops })
 }
 
+fn parse_stop_position(token: &str) -> Option<f32> {
+    if let Some(pct) = token.strip_suffix('%') {
+        let v = pct.trim().parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        Some((v / 100.0).clamp(0.0, 1.0))
+    } else {
+        let v = token.trim().parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        Some(v.clamp(0.0, 1.0))
+    }
+}
+
 fn parse_gradient_angle(token: &str) -> Option<f32> {
     let t = token.trim().to_ascii_lowercase();
     if let Some(d) = t.strip_suffix("deg") {
-        return d.trim().parse::<f32>().ok();
+        return finite(d.trim().parse::<f32>().ok()?);
     }
     if let Some(turn) = t.strip_suffix("turn") {
-        return turn.trim().parse::<f32>().ok().map(|v| v * 360.0);
+        return finite(turn.trim().parse::<f32>().ok()? * 360.0);
     }
     if let Some(rad) = t.strip_suffix("rad") {
-        return rad.trim().parse::<f32>().ok().map(|v| v.to_degrees());
+        return finite(rad.trim().parse::<f32>().ok()?.to_degrees());
     }
     match t.as_str() {
         "to top" => Some(0.0),
@@ -141,6 +158,10 @@ fn parse_gradient_angle(token: &str) -> Option<f32> {
         "to top left" | "to left top" => Some(315.0),
         _ => None,
     }
+}
+
+fn finite(v: f32) -> Option<f32> {
+    if v.is_finite() { Some(v) } else { None }
 }
 
 fn split_stop_token(token: &str) -> (&str, Option<&str>) {
@@ -157,7 +178,11 @@ fn split_stop_token(token: &str) -> (&str, Option<&str>) {
     if let Some(idx) = last_space {
         let left = token[..idx].trim();
         let right = token[idx..].trim();
-        if right.ends_with('%') || right.parse::<f32>().is_ok() {
+        let is_number = right
+            .parse::<f32>()
+            .map(|v| v.is_finite())
+            .unwrap_or(false);
+        if right.ends_with('%') || is_number {
             return (left, Some(right));
         }
     }
@@ -254,16 +279,24 @@ fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
 
 fn parse_channel(s: &str) -> Option<f32> {
     if let Some(pct) = s.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0));
+        return clamp_unit(pct.trim().parse::<f32>().ok()? / 100.0);
     }
-    s.parse::<f32>().ok().map(|v| (v / 255.0).clamp(0.0, 1.0))
+    clamp_unit(s.parse::<f32>().ok()? / 255.0)
 }
 
 fn parse_alpha(s: &str) -> Option<f32> {
     if let Some(pct) = s.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0));
+        return clamp_unit(pct.trim().parse::<f32>().ok()? / 100.0);
     }
-    s.parse::<f32>().ok().map(|v| v.clamp(0.0, 1.0))
+    clamp_unit(s.parse::<f32>().ok()?)
+}
+
+fn clamp_unit(v: f32) -> Option<f32> {
+    if v.is_finite() {
+        Some(v.clamp(0.0, 1.0))
+    } else {
+        None
+    }
 }
 
 fn parse_hex_color(hex: &str) -> Option<Rgba> {
@@ -283,20 +316,27 @@ fn parse_hex_color(hex: &str) -> Option<Rgba> {
             Some(rgba_u8(r, g, b, a))
         }
         6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let r = hex_pair(hex, 0)?;
+            let g = hex_pair(hex, 2)?;
+            let b = hex_pair(hex, 4)?;
             Some(rgba_u8(r, g, b, 255))
         }
         8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            let r = hex_pair(hex, 0)?;
+            let g = hex_pair(hex, 2)?;
+            let b = hex_pair(hex, 4)?;
+            let a = hex_pair(hex, 6)?;
             Some(rgba_u8(r, g, b, a))
         }
         _ => None,
     }
+}
+
+fn hex_pair(hex: &str, index: usize) -> Option<u8> {
+    let bytes = hex.as_bytes();
+    let hi = hex_nibble(*bytes.get(index)?)?;
+    let lo = hex_nibble(*bytes.get(index + 1)?)?;
+    Some(hi * 16 + lo)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -310,15 +350,26 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 pub fn parse_box_shadow(input: &str) -> Option<ShadowSpec> {
     let tokens = split_space_outside_parens(input.trim());
-    if tokens.len() < 3 {
+    if tokens.is_empty() {
         return None;
     }
-    let mut numbers = Vec::new();
+    let mut numbers: Vec<f32> = Vec::new();
     let mut color = None;
     for tok in tokens {
         if let Some(c) = parse_color(tok) {
+            if color.is_some() {
+                return None;
+            }
             color = Some(c);
-        } else if let Some(px) = tok.strip_suffix("px").unwrap_or(tok).parse::<f32>().ok() {
+        } else {
+            let raw = tok.strip_suffix("px").unwrap_or(tok);
+            let px = match raw.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                Some(v) => v,
+                None => return None, // trailing garbage or NaN/Inf offset
+            };
+            if numbers.len() == 4 {
+                return None; // more than dx, dy, blur, spread is unsupported
+            }
             numbers.push(px);
         }
     }

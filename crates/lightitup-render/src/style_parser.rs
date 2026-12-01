@@ -282,7 +282,11 @@ fn apply_parametric_utility(s: &mut StyleProps, tok: &str) {
         s.border_radius = Some(r);
     } else if let Some(t) = tok.strip_prefix("tracking-").and_then(parse_bracket_px) {
         s.letter_spacing = Some(t);
-    } else if let Some(op) = tok.strip_prefix("opacity-").and_then(|v| v.parse::<f32>().ok()) {
+    } else if let Some(op) = tok
+        .strip_prefix("opacity-")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+    {
         s.opacity = Some((op / 100.0).clamp(0.0, 1.0));
     } else if let Some(c) = tok.strip_prefix("bg-").and_then(parse_utility_color) {
         s.background = Some(c);
@@ -293,7 +297,9 @@ fn apply_parametric_utility(s: &mut StyleProps, tok: &str) {
             s.color = Some(c);
         }
     } else if let Some(rest) = tok.strip_prefix("border-") {
-        if let Some(w) = parse_bracket_px(rest).or_else(|| rest.parse::<f32>().ok()) {
+        if let Some(w) = parse_bracket_px(rest).or_else(|| {
+            rest.parse::<f32>().ok().filter(|v| v.is_finite())
+        }) {
             s.border_width = Some(w);
         } else if let Some(c) = parse_utility_color(rest) {
             s.border_color = Some(c);
@@ -305,7 +311,10 @@ fn parse_spacing_token(raw: &str) -> Option<f32> {
     if let Some(px) = parse_bracket_px(raw) {
         return Some(px);
     }
-    raw.parse::<f32>().ok().map(|n| n * 4.0)
+    raw.parse::<f32>()
+        .ok()
+        .map(|n| n * 4.0)
+        .filter(|n| n.is_finite())
 }
 
 fn parse_size_token(raw: &str) -> Option<ScalarOrPx> {
@@ -318,19 +327,32 @@ fn parse_size_token(raw: &str) -> Option<ScalarOrPx> {
             .unwrap_or(inner)
             .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
             .map(ScalarOrPx::Px);
     }
-    raw.parse::<f32>().ok().map(|n| ScalarOrPx::Px(n * 4.0))
+    raw.parse::<f32>()
+        .ok()
+        .map(|n| n * 4.0)
+        .filter(|n| n.is_finite())
+        .map(ScalarOrPx::Px)
 }
 
 fn parse_bracket_px(raw: &str) -> Option<f32> {
     let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
-    inner.strip_suffix("px").unwrap_or(inner).parse::<f32>().ok()
+    inner
+        .strip_suffix("px")
+        .unwrap_or(inner)
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 fn parse_utility_color(raw: &str) -> Option<String> {
     let (base, alpha) = match raw.split_once('/') {
-        Some((b, a)) => (b, a.parse::<f32>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))),
+        Some((b, a)) => match a.parse::<f32>() {
+            Ok(v) if v.is_finite() => (b, Some((v / 100.0).clamp(0.0, 1.0))),
+            _ => return None, // malformed or NaN/Inf alpha slash
+        },
         None => (raw, None),
     };
 

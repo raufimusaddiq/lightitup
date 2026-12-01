@@ -4572,4 +4572,176 @@ actions = ["toggle_todo"]
         }
         assert_eq!(layout.nodes[layout.root_idx].node.scene3d.as_ref().unwrap().time, Some(0.5));
     }
+
+    fn coalesce_probe_batch(seed: u64) -> Vec<WindowEvent> {
+        let ids = ["w1", "w2"];
+        let nodes = [Some("a".to_string()), Some("b".to_string()), None];
+        let mut out = Vec::new();
+        for i in 0..240u64 {
+            let id = ids[((seed + i) % 2) as usize].to_string();
+            let node = nodes[((i / 5) % 3) as usize].clone();
+            match (seed * 3 + i * 7) % 7 {
+                0 => out.push(WindowEvent::Click {
+                    id,
+                    node_key: node,
+                    x: i as f32,
+                    y: 1.0,
+                }),
+                1 => out.push(WindowEvent::Wheel {
+                    id,
+                    node_key: node,
+                    delta: (i % 7) as i16 - 3,
+                }),
+                2 => out.push(WindowEvent::HoverChanged { id, node_key: node }),
+                3 => out.push(WindowEvent::PointerMove {
+                    id,
+                    node_key: node,
+                    x: i as f32,
+                    y: i as f32,
+                }),
+                4 => out.push(WindowEvent::Resized {
+                    id,
+                    x: 0,
+                    y: 0,
+                    width: i as i32,
+                    height: i as i32,
+                    finished: i % 3 == 0,
+                }),
+                5 => out.push(WindowEvent::ActiveChanged { id, node_key: node }),
+                _ => out.push(WindowEvent::Drag {
+                    id,
+                    node_key: node,
+                    x: i as f32,
+                    y: i as f32,
+                    value_ratio: 0.5,
+                }),
+            }
+        }
+        out
+    }
+
+    fn coalesce_key(ev: &WindowEvent) -> String {
+        match ev {
+            WindowEvent::Click { id, node_key, x, y } => format!("click|{id}|{node_key:?}|{x}|{y}"),
+            WindowEvent::Wheel { id, node_key, delta } => format!("wheel|{id}|{node_key:?}|{delta}"),
+            WindowEvent::HoverChanged { id, node_key } => format!("hover|{id}|{node_key:?}"),
+            WindowEvent::PointerMove { id, node_key, x, y } => format!("pointer|{id}|{node_key:?}|{x}|{y}"),
+            WindowEvent::Resized { id, width, height, finished, .. } => {
+                format!("resize|{id}|{width}|{height}|{finished}")
+            }
+            WindowEvent::ActiveChanged { id, node_key } => format!("active|{id}|{node_key:?}"),
+            WindowEvent::Drag { id, node_key, value_ratio, .. } => {
+                format!("drag|{id}|{node_key:?}|{value_ratio}")
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn wheel_totals(events: &[WindowEvent]) -> std::collections::BTreeMap<(String, String), i32> {
+        let mut totals = std::collections::BTreeMap::new();
+        for ev in events {
+            if let WindowEvent::Wheel { id, node_key, delta } = ev {
+                *totals.entry((id.clone(), format!("{node_key:?}"))).or_default() += i32::from(*delta);
+            }
+        }
+        totals
+    }
+
+    /// Wheel totals between two Clicks of the *same* widget, in order.
+    fn per_widget_segment_wheels(events: &[WindowEvent], widget: &str) -> Vec<i64> {
+        let mut segments = Vec::new();
+        let mut acc: i64 = 0;
+        for ev in events {
+            match ev {
+                WindowEvent::Wheel { id, delta, .. } if id == widget => acc += i64::from(*delta),
+                WindowEvent::Click { id, .. } if id == widget => {
+                    segments.push(acc);
+                    acc = 0;
+                }
+                _ => {}
+            }
+        }
+        segments.push(acc);
+        segments
+    }
+
+    fn finished_resize_count(events: &[WindowEvent], widget: &str) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, WindowEvent::Resized { id, finished: true, .. } if id == widget))
+            .count()
+    }
+
+    #[test]
+    fn coalesce_window_events_is_idempotent_order_preserving_and_conserving() {
+        for seed in 0..8u64 {
+            let input = coalesce_probe_batch(seed);
+            let first = coalesce_window_events(input.clone());
+            let second = coalesce_window_events(first.clone());
+
+            // Idempotence.
+            let k1: Vec<String> = first.iter().map(coalesce_key).collect();
+            let k2: Vec<String> = second.iter().map(coalesce_key).collect();
+            assert_eq!(k1, k2, "seed {seed}: coalesce must be idempotent");
+
+            // Length bound.
+            assert!(first.len() <= input.len(), "seed {seed}: output cannot grow");
+
+            // Exact Click subsequence preservation.
+            let clicks_in: Vec<String> = input
+                .iter()
+                .filter(|e| matches!(e, WindowEvent::Click { .. }))
+                .map(coalesce_key)
+                .collect();
+            let clicks_out: Vec<String> = first
+                .iter()
+                .filter(|e| matches!(e, WindowEvent::Click { .. }))
+                .map(coalesce_key)
+                .collect();
+            assert_eq!(clicks_in, clicks_out, "seed {seed}: clicks must be preserved in order");
+
+            // Wheel delta conservation between Clicks (equivalently, overall).
+            assert_eq!(
+                wheel_totals(&input),
+                wheel_totals(&first),
+                "seed {seed}: wheel deltas must be conserved"
+            );
+
+            // Per same-widget Click segment wheel conservation.
+            for id in ["w1", "w2"] {
+                assert_eq!(
+                    per_widget_segment_wheels(&input, id),
+                    per_widget_segment_wheels(&first, id),
+                    "seed {seed}: wheel deltas between same-widget clicks must be conserved"
+                );
+                assert_eq!(
+                    finished_resize_count(&input, id),
+                    finished_resize_count(&first, id),
+                    "seed {seed}: finished resizes must be preserved"
+                );
+            }
+
+            // At most one HoverChanged / PointerMove / in-progress Resized per widget.
+            for id in ["w1", "w2"] {
+                let hover = first
+                    .iter()
+                    .filter(|e| matches!(e, WindowEvent::HoverChanged { id: wid, .. } if wid == id))
+                    .count();
+                assert!(hover <= 1, "seed {seed}: at most one hover per widget, got {hover}");
+                let pointer = first
+                    .iter()
+                    .filter(|e| matches!(e, WindowEvent::PointerMove { id: wid, .. } if wid == id))
+                    .count();
+                assert!(pointer <= 1, "seed {seed}: at most one pointer move per widget, got {pointer}");
+                let resizing = first
+                    .iter()
+                    .filter(|e| matches!(e, WindowEvent::Resized { id: wid, finished: false, .. } if wid == id))
+                    .count();
+                assert!(
+                    resizing <= 1,
+                    "seed {seed}: at most one in-progress resize per widget, got {resizing}"
+                );
+            }
+        }
+    }
 }

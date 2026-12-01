@@ -27,12 +27,14 @@ impl Rgba {
     };
 
     pub fn with_alpha(self, alpha: f32) -> Self {
-        // NaN cannot be clamped; collapse it to fully transparent. Infinities
-        // clamp normally. The result is always finite and in [0, 1].
-        let a = if alpha.is_nan() {
-            0.0
+        // A non-finite product (NaN/Inf from a non-finite factor) cannot be
+        // clamped meaningfully; collapse it to fully transparent so the result
+        // is always finite and inside [0, 1].
+        let prod = self.a * alpha;
+        let a = if prod.is_finite() {
+            prod.clamp(0.0, 1.0)
         } else {
-            (self.a * alpha).clamp(0.0, 1.0)
+            0.0
         };
         Self { a, ..self }
     }
@@ -314,20 +316,27 @@ fn parse_hex_color(hex: &str) -> Option<Rgba> {
             Some(rgba_u8(r, g, b, a))
         }
         6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let r = hex_pair(hex, 0)?;
+            let g = hex_pair(hex, 2)?;
+            let b = hex_pair(hex, 4)?;
             Some(rgba_u8(r, g, b, 255))
         }
         8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            let r = hex_pair(hex, 0)?;
+            let g = hex_pair(hex, 2)?;
+            let b = hex_pair(hex, 4)?;
+            let a = hex_pair(hex, 6)?;
             Some(rgba_u8(r, g, b, a))
         }
         _ => None,
     }
+}
+
+fn hex_pair(hex: &str, index: usize) -> Option<u8> {
+    let bytes = hex.as_bytes();
+    let hi = hex_nibble(*bytes.get(index)?)?;
+    let lo = hex_nibble(*bytes.get(index + 1)?)?;
+    Some(hi * 16 + lo)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -358,8 +367,8 @@ pub fn parse_box_shadow(input: &str) -> Option<ShadowSpec> {
                 Some(v) => v,
                 None => return None, // trailing garbage or NaN/Inf offset
             };
-            if numbers.len() == 3 {
-                return None; // more than dx, dy, blur is unsupported
+            if numbers.len() == 4 {
+                return None; // more than dx, dy, blur, spread is unsupported
             }
             numbers.push(px);
         }

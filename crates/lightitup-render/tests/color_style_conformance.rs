@@ -27,6 +27,9 @@ fn hex_shorthand_equals_expanded_and_is_case_insensitive() {
     assert!(parse_color("#ggg").is_none());
     assert!(parse_color("#12345").is_none());
     assert!(parse_color("#").is_none());
+    // Non-ASCII bytes and non-hex signs must not panic or slip through.
+    assert!(parse_color("#a\u{1F600}b").is_none());
+    assert!(parse_color("#+1+2+3").is_none());
 }
 
 // --- rgb == rgba(_, _, _, 1.0) ------------------------------------------
@@ -68,6 +71,13 @@ fn with_alpha_clamps_and_stays_finite() {
     assert!(nan.a.is_finite() && (0.0..=1.0).contains(&nan.a));
     let inf = c.with_alpha(f32::INFINITY);
     assert!(inf.a.is_finite() && (0.0..=1.0).contains(&inf.a));
+
+    // 0.0 * inf is NaN; the product check must still yield a finite alpha.
+    for alpha in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let a = Rgba::TRANSPARENT.with_alpha(alpha);
+        assert!(a.a.is_finite(), "alpha {:?} produced {}", alpha, a.a);
+        assert!((0.0..=1.0).contains(&a.a));
+    }
 }
 
 // --- gradients ----------------------------------------------------------
@@ -130,6 +140,11 @@ fn box_shadow_accepts_two_token_offsets_and_optional_blur() {
 
     let s = parse_box_shadow("#000 2px 4px").expect("color-first shadow");
     assert!(approx(s.offset_x, 2.0) && approx(s.offset_y, 4.0));
+
+    // 4-length shadows (offset-x, offset-y, blur, spread) are valid CSS.
+    let s = parse_box_shadow("0 0 9px 3px rgba(255,150,50,0.55)").expect("4-length shadow");
+    assert!(approx(s.blur, 9.0));
+    assert!(approx(s.color.a, 0.55));
 }
 
 #[test]
@@ -140,7 +155,7 @@ fn box_shadow_rejects_garbage_and_non_finite_offsets() {
         "nan 2px",
         "0px inf",
         "1px",
-        "0px 2px 4px 6px",
+        "0px 2px 4px 6px 8px",
     ] {
         assert!(parse_box_shadow(s).is_none(), "expected rejection for {s:?}");
     }
@@ -233,6 +248,13 @@ fn utility_values_reject_nan_and_inf() {
     assert_eq!(s.width, None);
     assert_eq!(s.border_width, None);
     assert_eq!(s.background, None);
+
+    // Multiplication by the 4px scale must not overflow into Infinity.
+    let s = parse_class_list("p-1e38 w-1e38 h-1e38 m-1e38");
+    assert_eq!(s.padding_top, None);
+    assert_eq!(s.width, None);
+    assert_eq!(s.height, None);
+    assert_eq!(s.margin_top, None);
 }
 
 #[test]

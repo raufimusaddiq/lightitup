@@ -313,8 +313,8 @@ fn parse_spacing_token(raw: &str) -> Option<f32> {
     }
     raw.parse::<f32>()
         .ok()
-        .filter(|n| n.is_finite())
         .map(|n| n * 4.0)
+        .filter(|n| n.is_finite())
 }
 
 fn parse_size_token(raw: &str) -> Option<ScalarOrPx> {
@@ -332,8 +332,9 @@ fn parse_size_token(raw: &str) -> Option<ScalarOrPx> {
     }
     raw.parse::<f32>()
         .ok()
+        .map(|n| n * 4.0)
         .filter(|n| n.is_finite())
-        .map(|n| ScalarOrPx::Px(n * 4.0))
+        .map(ScalarOrPx::Px)
 }
 
 fn parse_bracket_px(raw: &str) -> Option<f32> {

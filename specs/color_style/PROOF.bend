@@ -187,6 +187,12 @@ def LAWS.gradient_default_stops():
 def LAWS.shadow_valid_2token(dx, dy):
   {==}
 
+def LAWS.shadow_valid_3token(dx, dy, b):
+  {==}
+
+def LAWS.shadow_valid_4token(dx, dy, b, s):
+  {==}
+
 def LAWS.shadow_rejects_nan():
   {==}
 
@@ -194,4 +200,7 @@ def LAWS.shadow_rejects_inf():
   {==}
 
 def LAWS.shadow_rejects_garbage():
+  {==}
+
+def LAWS.shadow_rejects_5token():
   {==}

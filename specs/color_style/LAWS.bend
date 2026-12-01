@@ -121,13 +121,29 @@ law gradient_default_stops:
 law shadow_valid_2token:
   for dx: Nat
   for dy: Nat
-  {model.parse_shadow(model.ShadowIn{model.NFin{dx}, model.NFin{dy}, False{}}) == model.SomeShadow{dx, dy} : model.ShadowOut}
+  {model.parse_shadow(model.ShadowIn{model.NFin{dx}, model.NFin{dy}, model.NFin{0n}, model.NFin{0n}, 2n, False{}}) == model.SomeShadow{dx, dy} : model.ShadowOut}
+
+law shadow_valid_3token:
+  for dx: Nat
+  for dy: Nat
+  for b: Nat
+  {model.parse_shadow(model.ShadowIn{model.NFin{dx}, model.NFin{dy}, model.NFin{b}, model.NFin{0n}, 3n, False{}}) == model.SomeShadow{dx, dy} : model.ShadowOut}
+
+law shadow_valid_4token:
+  for dx: Nat
+  for dy: Nat
+  for b: Nat
+  for s: Nat
+  {model.parse_shadow(model.ShadowIn{model.NFin{dx}, model.NFin{dy}, model.NFin{b}, model.NFin{s}, 4n, False{}}) == model.SomeShadow{dx, dy} : model.ShadowOut}
 
 law shadow_rejects_nan:
-  {model.parse_shadow(model.ShadowIn{model.NNaN{}, model.NFin{1n}, False{}}) == model.NoShadow{} : model.ShadowOut}
+  {model.parse_shadow(model.ShadowIn{model.NNaN{}, model.NFin{1n}, model.NFin{0n}, model.NFin{0n}, 2n, False{}}) == model.NoShadow{} : model.ShadowOut}
 
 law shadow_rejects_inf:
-  {model.parse_shadow(model.ShadowIn{model.NInf{}, model.NFin{1n}, False{}}) == model.NoShadow{} : model.ShadowOut}
+  {model.parse_shadow(model.ShadowIn{model.NInf{}, model.NFin{1n}, model.NFin{0n}, model.NFin{0n}, 2n, False{}}) == model.NoShadow{} : model.ShadowOut}
 
 law shadow_rejects_garbage:
-  {model.parse_shadow(model.ShadowIn{model.NFin{1n}, model.NFin{1n}, True{}}) == model.NoShadow{} : model.ShadowOut}
+  {model.parse_shadow(model.ShadowIn{model.NFin{1n}, model.NFin{1n}, model.NFin{0n}, model.NFin{0n}, 2n, True{}}) == model.NoShadow{} : model.ShadowOut}
+
+law shadow_rejects_5token:
+  {model.parse_shadow(model.ShadowIn{model.NFin{1n}, model.NFin{1n}, model.NFin{1n}, model.NFin{1n}, 5n, False{}}) == model.NoShadow{} : model.ShadowOut}

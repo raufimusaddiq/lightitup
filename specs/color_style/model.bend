@@ -222,9 +222,10 @@ def norm_second(p: Maybe<Nat>) -> Nat:
 def normalize2(p1: Maybe<Nat>, p2: Maybe<Nat>) -> GradOffsets:
   GOff{norm_first(p1), norm_second(p2)}
 
-# Box shadows: exactly two finite offset tokens; trailing garbage is rejected.
+# Box shadows: 2..=4 finite length tokens (offset-x, offset-y, optional blur,
+# optional spread); trailing garbage or a 5th length is rejected.
 type ShadowIn is Data:
-  ShadowIn{dx: Num, dy: Num, junk: Bool}
+  ShadowIn{dx: Num, dy: Num, blur: Num, spread: Num, count: Nat, junk: Bool}
 
 type ShadowOut is Data:
   NoShadow{}
@@ -232,7 +233,7 @@ type ShadowOut is Data:
 
 def parse_shadow(i: ShadowIn) -> ShadowOut:
   match i:
-    case ShadowIn{+dx, +dy, +junk}:
+    case ShadowIn{+dx, +dy, +blur, +spread, +count, +junk}:
       match dx:
         case NNaN{}:
           NoShadow{}
@@ -245,8 +246,40 @@ def parse_shadow(i: ShadowIn) -> ShadowOut:
             case NInf{}:
               NoShadow{}
             case NFin{+y}:
-              match junk:
-                case True{}:
+              match blur:
+                case NNaN{}:
                   NoShadow{}
-                case False{}:
-                  SomeShadow{x, y}
+                case NInf{}:
+                  NoShadow{}
+                case NFin{+b}:
+                  match spread:
+                    case NNaN{}:
+                      NoShadow{}
+                    case NInf{}:
+                      NoShadow{}
+                    case NFin{+s}:
+                      match count:
+                        case 0n:
+                          NoShadow{}
+                        case 1n:
+                          NoShadow{}
+                        case 2n:
+                          match junk:
+                            case True{}:
+                              NoShadow{}
+                            case False{}:
+                              SomeShadow{x, y}
+                        case 3n:
+                          match junk:
+                            case True{}:
+                              NoShadow{}
+                            case False{}:
+                              SomeShadow{x, y}
+                        case 4n:
+                          match junk:
+                            case True{}:
+                              NoShadow{}
+                            case False{}:
+                              SomeShadow{x, y}
+                        case 1n+p:
+                          NoShadow{}

@@ -57,6 +57,12 @@ impl WidgetManifest {
                 reason: "entry path cannot be empty".into(),
             });
         }
+        if !self.window.width.is_finite() || !self.window.height.is_finite() {
+            return Err(ProtocolError::InvalidManifest {
+                field: "window".into(),
+                reason: "window width and height must be finite".into(),
+            });
+        }
         if self.window.width <= 0.0 || self.window.height <= 0.0 {
             return Err(ProtocolError::InvalidManifest {
                 field: "window".into(),

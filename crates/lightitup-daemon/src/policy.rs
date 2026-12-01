@@ -220,6 +220,11 @@ impl PolicyEngine {
         spec: &ActionSpec,
         interactive: bool,
     ) -> Result<(), String> {
+        // Dev is fully permissive: it bypasses manifest action declarations too.
+        if self.mode == SecurityPolicyMode::Dev {
+            return Ok(());
+        }
+
         if !manifest.permissions.actions.is_empty()
             && !manifest.permissions.actions.iter().any(|a| a == &spec.id)
         {
@@ -227,10 +232,6 @@ impl PolicyEngine {
                 "action `{}` not permitted by [permissions].actions on `{widget_id}`",
                 spec.id
             ));
-        }
-
-        if self.mode == SecurityPolicyMode::Dev {
-            return Ok(());
         }
 
         match &spec.kind {

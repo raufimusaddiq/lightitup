@@ -88,6 +88,13 @@ pub fn import_liup_bundle(liup_file: &Path, dest_dir: &Path) -> Result<BundleRep
         let rel = validate_relative_bundle_path(&entry.path)?;
         let bytes = decode_b64(&entry.content_base64)
             .map_err(|e| DaemonError::Runtime(format!("invalid base64 for `{}`: {e}", entry.path)))?;
+        if bytes.len() as u64 > MAX_BUNDLE_FILE_BYTES {
+            return Err(DaemonError::Runtime(format!(
+                "bundle file `{}` exceeds {} MB limit",
+                entry.path,
+                MAX_BUNDLE_FILE_BYTES / (1024 * 1024)
+            )));
+        }
         validated.push((dest_dir.join(rel), bytes));
     }
 

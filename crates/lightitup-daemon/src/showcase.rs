@@ -26,6 +26,7 @@ use tracing::info;
 
 use crate::DaemonError;
 use crate::engine::EngineCore;
+use crate::policy::is_localhost_url;
 
 const EMBEDDED_SHOWCASE_HTML: &str = include_str!("../../../showcase/index.html");
 
@@ -133,7 +134,8 @@ fn origin_is_loopback(origin: Option<&str>) -> bool {
     let Some(val) = origin else {
         return true;
     };
-    val.starts_with("http://127.0.0.1") || val.starts_with("http://localhost")
+    // Full authority check: `http://localhost.attacker.com` must not pass.
+    is_localhost_url(val)
 }
 
 async fn read_http_request(
@@ -664,6 +666,18 @@ export default function ShowcaseDraft3D() {
         assert_eq!(out["height"], 120);
         assert!(out["pngBase64"].as_str().unwrap_or("").len() > 200);
         assert_eq!(out["clippedNodes"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn origin_is_loopback_rejects_lookalike_authorities() {
+        assert!(!origin_is_loopback(Some("http://localhost.attacker.com")));
+        assert!(!origin_is_loopback(Some("http://127.0.0.1.attacker.com")));
+        assert!(!origin_is_loopback(Some("http://127.0.0.1.nip.io")));
+        assert!(!origin_is_loopback(Some("https://evil.example")));
+        assert!(origin_is_loopback(Some("http://127.0.0.1:7780")));
+        assert!(origin_is_loopback(Some("http://localhost:7780")));
+        assert!(origin_is_loopback(Some("http://[::1]:7780")));
+        assert!(origin_is_loopback(None));
     }
 
     #[test]

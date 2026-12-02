@@ -128,15 +128,18 @@ impl LazyWebView2Loader {
     pub fn load() -> Result<Self, String> {
         let wide: Vec<u16> = "WebView2Loader.dll\0".encode_utf16().collect();
         // SAFETY: Standard Win32 dynamic DLL probe freed on `Drop`.
-        let hmod = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-            .map_err(|e| format!("optional `WebView2Loader.dll` not present beside binary/PATH: {e}"))?;
+        let hmod = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|e| {
+            format!("optional `WebView2Loader.dll` not present beside binary/PATH: {e}")
+        })?;
         let proc_name = b"CreateCoreWebView2EnvironmentWithOptions\0";
         let sym = unsafe { GetProcAddress(hmod, PCSTR(proc_name.as_ptr())) };
         if sym.is_none() {
             unsafe {
                 let _ = FreeLibrary(hmod);
             }
-            return Err("WebView2Loader.dll missing CreateCoreWebView2EnvironmentWithOptions".into());
+            return Err(
+                "WebView2Loader.dll missing CreateCoreWebView2EnvironmentWithOptions".into(),
+            );
         }
         Ok(Self { hmod })
     }
@@ -267,9 +270,7 @@ fn tag_insertion_point(html: &str, tag: &str) -> Option<usize> {
             None => true,
             Some(&b) => b == b'>' || b == b'/' || b.is_ascii_whitespace(),
         };
-        if boundary
-            && let Some(gt) = lower[pos..].find('>')
-        {
+        if boundary && let Some(gt) = lower[pos..].find('>') {
             return Some(pos + gt + 1);
         }
         start = pos + tag.len();
@@ -307,10 +308,15 @@ mod tests {
     fn probes_webview2_and_injects_html_bridge() {
         let probe = detect_webview2_runtime();
         // Should return a clean struct whether or not Evergreen WebView2 is installed on CI.
-        let _ = (probe.available, probe.runtime_version, probe.loader_dll_found);
+        let _ = (
+            probe.available,
+            probe.runtime_version,
+            probe.loader_dll_found,
+        );
 
         let html = "<html><head><title>Test</title></head><body>Hi</body></html>";
-        let out = build_webview_bridge_html(html, &json!({"cpu": 42}), &json!({"accent": "#f97316"}));
+        let out =
+            build_webview_bridge_html(html, &json!({"cpu": 42}), &json!({"accent": "#f97316"}));
         assert!(out.contains("window.lightitup="));
         assert!(out.contains("\"cpu\":42"));
         assert!(out.contains("#f97316"));

@@ -101,8 +101,14 @@ text = "Hello {{config.user | World}}"
 kind = "Text"
 text = "{{config.user}}"
 "##;
-    let node = render_declarative_widget(tpl, "view.toml", &src, &json!({}), &json!({ "user": "LightItUp" }))
-        .expect("TOML declarative render should pass");
+    let node = render_declarative_widget(
+        tpl,
+        "view.toml",
+        &src,
+        &json!({}),
+        &json!({ "user": "LightItUp" }),
+    )
+    .expect("TOML declarative render should pass");
     let node = serde_json::to_value(node).expect("rendered node should serialize");
     assert_eq!(node["style"]["width"], json!(160.0));
     assert_eq!(node["children"].as_array().unwrap().len(), 2);
@@ -118,20 +124,32 @@ fn tsx_default_export_rewrites_to_global_binding() {
         js.contains("globalThis.__widget_default = function Demo"),
         "missing default-export rewrite:\n{js}"
     );
-    assert!(!js.contains("export default"), "raw default export remained:\n{js}");
+    assert!(
+        !js.contains("export default"),
+        "raw default export remained:\n{js}"
+    );
 }
 
 #[test]
 fn tsx_named_export_strips_keyword_and_preserves_non_export_lines() {
     let src = "const answer = 42;\nexport const doubled = answer * 2;\nexport default doubled;\n";
     let js = transpile_tsx(src, "widget.tsx").expect("transpile should succeed");
-    assert!(js.contains("const answer = 42;"), "non-export line changed:\n{js}");
-    assert!(js.contains("const doubled = answer * 2;"), "named export not stripped:\n{js}");
+    assert!(
+        js.contains("const answer = 42;"),
+        "non-export line changed:\n{js}"
+    );
+    assert!(
+        js.contains("const doubled = answer * 2;"),
+        "named export not stripped:\n{js}"
+    );
     assert!(
         js.contains("globalThis.__widget_default = doubled;"),
         "default export not rewritten:\n{js}"
     );
-    assert!(!js.contains("export "), "raw export keyword remained:\n{js}");
+    assert!(
+        !js.contains("export "),
+        "raw export keyword remained:\n{js}"
+    );
     assert_eq!(
         js.lines().count(),
         src.lines().count(),
@@ -150,7 +168,10 @@ fn assert_no_script_breakout(out: &str) {
         closings, 1,
         "payload closed the injected script block:\n{out}"
     );
-    assert!(!out.contains("<!--"), "HTML comment opener escaped the JSON:\n{out}");
+    assert!(
+        !out.contains("<!--"),
+        "HTML comment opener escaped the JSON:\n{out}"
+    );
     // The payload must still round-trip as data, merely escaped.
     assert!(out.contains("window.lightitup="));
 }
@@ -205,19 +226,29 @@ fn bridge_placement_prefers_head_then_body_then_prepend() {
     assert!(shim > body, "bridge not placed at the body boundary");
 
     let bare = bridge("<div>hi</div>", json!({}), json!({}));
-    assert!(bare.starts_with("<script>window.lightitup="), "bridge not prepended");
+    assert!(
+        bare.starts_with("<script>window.lightitup="),
+        "bridge not prepended"
+    );
 }
 
 #[test]
 fn session_rejects_path_traversal_widget_ids() {
-    let root: PathBuf = std::env::temp_dir().join(format!(
-        "lightitup-t7-webview-{}",
-        std::process::id()
-    ));
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("lightitup-t7-webview-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 
-    for bad in ["../escape", "a/b", "a\\b", "C:\\evil", "..", ".", "", "a/../../b"] {
+    for bad in [
+        "../escape",
+        "a/b",
+        "a\\b",
+        "C:\\evil",
+        "..",
+        ".",
+        "",
+        "a/../../b",
+    ] {
         let result = prepare_webview_session(&root, bad, "<html></html>", &json!({}), &json!({}));
         assert!(result.is_err(), "widget_id {bad:?} escaped confinement");
     }

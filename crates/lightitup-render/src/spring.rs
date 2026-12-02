@@ -44,6 +44,13 @@ pub struct SpringState {
     pub spec: SpringSpec,
 }
 
+/// Position/velocity tolerances at which `SpringState::step` declares a channel
+/// at rest. They are the strictest of the per-channel tolerances used by
+/// `WidgetSpringAnimator::is_active`, so a settled step can never leave
+/// `is_active()` reporting motion (the two contracts agree).
+pub const SETTLE_POS_EPS: f32 = 0.005;
+pub const SETTLE_VEL_EPS: f32 = 0.02;
+
 impl SpringState {
     pub fn new(initial: f32, spec: SpringSpec) -> Self {
         Self {
@@ -65,7 +72,15 @@ impl SpringState {
             || !self.velocity.is_finite()
             || !self.target.is_finite()
         {
-            self.value = if self.target.is_finite() { self.target } else { 0.0 };
+            // Non-finite recovery: snap to the finite target, else to 0, and
+            // make the target finite too so later steps cannot leak NaN/Inf.
+            let reset = if self.target.is_finite() {
+                self.target
+            } else {
+                0.0
+            };
+            self.value = reset;
+            self.target = reset;
             self.velocity = 0.0;
             return false;
         }
@@ -75,7 +90,9 @@ impl SpringState {
         self.velocity += force * dt;
         self.value += self.velocity * dt;
 
-        if (self.value - self.target).abs() < 0.01 && self.velocity.abs() < 0.05 {
+        if (self.value - self.target).abs() < SETTLE_POS_EPS
+            && self.velocity.abs() < SETTLE_VEL_EPS
+        {
             self.value = self.target;
             self.velocity = 0.0;
             return false;
@@ -204,19 +221,19 @@ impl WidgetSpringAnimator {
     }
 
     pub fn is_active(&self) -> bool {
-        let ch_moving = |s: &SpringState, tol: f32, vtol: f32| {
-            (s.value - s.target).abs() >= tol || s.velocity.abs() >= vtol
+        // Must match `SpringState::step`'s settle predicate exactly, otherwise
+        // the animator can keep ticking (or stop early) against the stepper.
+        let ch_moving = |s: &SpringState| {
+            (s.value - s.target).abs() >= SETTLE_POS_EPS || s.velocity.abs() >= SETTLE_VEL_EPS
         };
         self.nodes.values().any(|s| {
-            ch_moving(&s.opacity, 0.005, 0.02)
-                || ch_moving(&s.scale, 0.005, 0.02)
-                || ch_moving(&s.translate_x, 0.02, 0.05)
-                || ch_moving(&s.translate_y, 0.02, 0.05)
-                || ch_moving(&s.width, 0.25, 0.5)
-                || ch_moving(&s.height, 0.25, 0.5)
-                || s.bg
-                    .as_ref()
-                    .is_some_and(|bg| bg.iter().any(|c| ch_moving(c, 0.005, 0.02)))
+            ch_moving(&s.opacity)
+                || ch_moving(&s.scale)
+                || ch_moving(&s.translate_x)
+                || ch_moving(&s.translate_y)
+                || ch_moving(&s.width)
+                || ch_moving(&s.height)
+                || s.bg.as_ref().is_some_and(|bg| bg.iter().any(ch_moving))
         })
     }
 

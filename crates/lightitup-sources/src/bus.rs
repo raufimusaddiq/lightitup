@@ -29,8 +29,17 @@ impl TopicBus {
         self.live.insert(topic.clone(), env);
         match ttl_ms {
             Some(ms) if ms > 0 => {
-                self.ttl_deadlines
-                    .insert(topic, Instant::now() + Duration::from_millis(ms));
+                // A huge TTL (e.g. u64::MAX ms) can overflow `Instant`; treating an
+                // unrepresentable deadline as "no deadline" keeps it live forever
+                // instead of panicking.
+                match Instant::now().checked_add(Duration::from_millis(ms)) {
+                    Some(deadline) => {
+                        self.ttl_deadlines.insert(topic, deadline);
+                    }
+                    None => {
+                        self.ttl_deadlines.remove(&topic);
+                    }
+                }
             }
             _ => {
                 self.ttl_deadlines.remove(&topic);

@@ -137,7 +137,7 @@ type Edge is Data:
 
 type Edges is Data:
   ENil{}
-  ECons{e: Edge, dup: Bool, rest: Edges}
+  ECons{e: Edge, rest: Edges}
 
 # Undirected canonical edge: (min(a, b), max(a, b)).
 def canon_edge(+a: Nat, +b: Nat) -> Edge:
@@ -154,7 +154,7 @@ def edge_elem(+e: Edge, es: Edges) -> Bool:
   match es:
     case ENil{}:
       False{}
-    case ECons{f, dup, rest}:
+    case ECons{f, rest}:
       Bool.or(edge_eq(e, f), edge_elem(e, rest))
 
 def edge_insert_if(found: Bool, e: Edge, es: Edges) -> Edges:
@@ -162,7 +162,7 @@ def edge_insert_if(found: Bool, e: Edge, es: Edges) -> Edges:
     case True{}:
       es
     case False{}:
-      ECons{e, False{}, es}
+      ECons{e, es}
 
 def edge_insert(+e: Edge, +es: Edges) -> Edges:
   edge_insert_if(edge_elem(e, es), e, es)
@@ -171,15 +171,15 @@ def edges_of_tri(t: Tri) -> Edges:
   match t:
     case Tri{+a, +b, +c}:
       ECons{
-        canon_edge(a, b), False{},
-        ECons{canon_edge(b, c), False{}, ECons{canon_edge(c, a), False{}, ENil{}}}
+        canon_edge(a, b),
+        ECons{canon_edge(b, c), ECons{canon_edge(c, a), ENil{}}}
       }
 
 def edge_insert_all(src: Edges, acc: Edges) -> Edges:
   match src:
     case ENil{}:
       acc
-    case ECons{e, dup, rest}:
+    case ECons{e, rest}:
       edge_insert_all(rest, edge_insert(e, acc))
 
 def wire_edges(ts: Tris) -> Edges:
@@ -193,15 +193,15 @@ def edge_count(es: Edges) -> Nat:
   match es:
     case ENil{}:
       0n
-    case ECons{e, dup, rest}:
+    case ECons{e, rest}:
       Nat.add(1n, edge_count(rest))
 
 def nodup(es: Edges) -> Bool:
   match es:
     case ENil{}:
       True{}
-    case ECons{e, dup, +rest}:
-      Bool.and(Bool.not(dup), nodup(rest))
+    case ECons{e, +rest}:
+      Bool.and(Bool.not(edge_elem(e, rest)), nodup(rest))
 
 # Two indices per undirected edge.
 def wire_len(ts: Tris) -> Nat:
@@ -282,6 +282,15 @@ def last_idx(ts: TimeList) -> Nat:
         case TimesMore{h2, r2}:
           Nat.add(1n, last_idx(tail))
 
+def last_time(ts: TimeList) -> Nat:
+  match ts:
+    case TimesNil{}:
+      0n
+    case TimesOne{n}:
+      n
+    case TimesMore{head, tail}:
+      last_time(tail)
+
 def time_nth(ts: TimeList, i: Nat) -> Nat:
   match ts:
     case TimesNil{}:
@@ -293,25 +302,11 @@ def time_nth(ts: TimeList, i: Nat) -> Nat:
         case 1n+p:
           0n
     case TimesMore{head, tail}:
-      match tail:
-        case TimesNil{}:
-          match i:
-            case 0n:
-              head
-            case 1n+p:
-              0n
-        case TimesOne{n2}:
-          match i:
-            case 0n:
-              head
-            case 1n+p:
-              0n
-        case TimesMore{h2, r2}:
-          match i:
-            case 0n:
-              head
-            case 1n+p:
-              time_nth(tail, p)
+      match i:
+        case 0n:
+          head
+        case 1n+p:
+          time_nth(tail, p)
 
 # Indicator: 1 when `a <= b`, else 0, computed without a Bool match.
 def le_indicator(a: Nat, b: Nat) -> Nat:
@@ -392,7 +387,7 @@ def keyframe_interval(+ts: TimeList, +t: Nat) -> Kf:
     case TimesOne{n}:
       Kf{0n, 0n, 0n, 1n}
     case TimesMore{first, tail}:
-      kf_select(Nat.is_le(t, first), Nat.is_ge(t, last_idx(ts)), ts, t)
+      kf_select(Nat.is_le(t, first), Nat.is_ge(t, last_time(ts)), ts, t)
 
 # ----- Hermite basis -------------------------------------------------------
 
@@ -460,7 +455,7 @@ def iadd2(b: Int, a: Int) -> Int:
         case IPos{an}:
           IPos{Nat.add(an, bn)}
         case INeg{an}:
-          sub_mag(an, bn)
+          sub_mag(bn, an)
     case INeg{bn}:
       match a:
         case IZero{}:
@@ -482,19 +477,86 @@ def imul(a: Int, b: Int) -> Int:
     case IZero{}:
       IZero{}
     case IPos{an}:
-      iscale(an, b)
+      match b:
+        case IZero{}:
+          IZero{}
+        case IPos{bn}:
+          ipos(Nat.mul(an, bn))
+        case INeg{bn}:
+          ineg(ipos(Nat.mul(an, bn)))
     case INeg{an}:
-      ineg(iscale(an, b))
+      match b:
+        case IZero{}:
+          IZero{}
+        case IPos{bn}:
+          ineg(ipos(Nat.mul(an, bn)))
+        case INeg{bn}:
+          ipos(Nat.mul(an, bn))
 
 def isub(a: Int, b: Int) -> Int:
   iadd(a, ineg(b))
 
 def pow3(+n: Nat) -> Nat:
-  Nat.mul(n, Nat.mul(n, n))
+  Nat.mul(Nat.mul(n, n), n)
 
-# Hermite interpolation scaled by `den^3`: the returned integer is
-# `den^3 * H(num/den)`.  Terms that vanish at the endpoints are still present
-# so the formula matches the Rust cubic basis.
+def equal_nat(a: Nat, b: Nat) -> Bool:
+  match a:
+    case 0n:
+      match b:
+        case 0n:
+          True{}
+        case 1n+bp:
+          False{}
+    case 1n+ap:
+      match b:
+        case 0n:
+          False{}
+        case 1n+bp:
+          equal_nat(ap, bp)
+
+# Cubic Hermite basis with `u = num/den`, scaled by `den^3`.  The factors are
+# written so the endpoint limits are explicit in the algebra:
+#   h00 = (den-num)^2 (den+2num)
+#   h01 = num (den-num)^2
+#   h10 = num^2 (den + 2(den-num))
+#   h11 = - num^2 (den-num)
+def hermite_poly(
+  +num: Nat,
+  +den: Nat,
+  +p0: Int,
+  +m0: Int,
+  +p1: Int,
+  +m1: Int,
+  +dt: Nat
+) -> Int:
+  +dm = Nat.sub(den, num)
+  +dm2 = Nat.mul(dm, dm)
+  +u2 = Nat.mul(num, num)
+  +n00 = Nat.mul(dm2, Nat.add(den, Nat.mul(2n, num)))
+  +n01 = Nat.mul(num, dm2)
+  +n10 = Nat.mul(u2, Nat.add(Nat.mul(2n, dm), den))
+  +n11 = Nat.mul(u2, dm)
+  iadd2(
+    iadd2(imul(ineg(ipos(n11)), iscale(dt, m1)), imul(ipos(n10), p1)),
+    iadd2(imul(ipos(n01), iscale(dt, m0)), imul(ipos(n00), p0))
+  )
+
+def hermite_core(
+  same: Bool,
+  +num: Nat,
+  +den: Nat,
+  +p0: Int,
+  +m0: Int,
+  +p1: Int,
+  +m1: Int,
+  +dt: Nat
+) -> Int:
+  match same:
+    case True{}:
+      iscale(pow3(den), p1)
+    case False{}:
+      hermite_poly(num, den, p0, m0, p1, m1, dt)
+
 def hermite_scaled(
   +num: Nat,
   +den: Nat,
@@ -504,71 +566,107 @@ def hermite_scaled(
   +m1: Int,
   +dt: Nat
 ) -> Int:
-  +u2 = Nat.mul(num, num)
-  +u3 = Nat.mul(num, u2)
-  +d2 = Nat.mul(den, den)
-  +d3 = pow3(den)
-  +c00 = iadd(
-    isub(ipos(Nat.mul(2n, u3)), ipos(Nat.mul(3n, Nat.mul(u2, den)))),
-    ipos(d3)
-  )
-  +c01 = iadd(
-    isub(ipos(u3), ipos(Nat.mul(2n, Nat.mul(u2, den)))),
-    ipos(Nat.mul(num, d2))
-  )
-  +c10 = isub(ipos(Nat.mul(3n, Nat.mul(u2, den))), ipos(Nat.mul(2n, u3)))
-  +c11 = isub(ipos(u3), ipos(Nat.mul(u2, den)))
-  iadd2(
-    iadd2(imul(c11, iscale(dt, m1)), imul(c10, p1)),
-    iadd2(imul(c01, iscale(dt, m0)), imul(c00, p0))
-  )
-
-def hermite_at_end(den: Nat, p1: Int) -> Int:
-  iscale(pow3(den), p1)
+  match num:
+    case 0n:
+      iscale(pow3(den), p0)
+    case 1n+np:
+      hermite_core(equal_nat(num, den), num, den, p0, m0, p1, m1, dt)
 
 # ----- Quaternions ---------------------------------------------------------
 
-# A quaternion stores a magnitude per component plus the sign *relative* to a
-# global `flip` tag.  `flip` is the model of the global sign: `q` and `-q`
-# differ only in `flip`, and every rotation quantity below ignores it.
 type Quat is Data:
-  Quat{mx: Nat, my: Nat, mz: Nat, mw: Nat, flip: Bool}
+  Quat{x: Int, y: Int, z: Int, w: Int}
 
 def qneg(q: Quat) -> Quat:
   match q:
-    case Quat{mx, my, mz, mw, flip}:
-      match flip:
-        case True{}:
-          Quat{mx, my, mz, mw, False{}}
-        case False{}:
-          Quat{mx, my, mz, mw, True{}}
+    case Quat{x, y, z, w}:
+      Quat{ineg(x), ineg(y), ineg(z), ineg(w)}
 
-def qabs_eq(a: Quat, b: Quat) -> Bool:
+def ieq(a: Int, b: Int) -> Bool:
+  match a b:
+    case IZero{} IZero{}:
+      True{}
+    case IPos{an} IPos{bn}:
+      Nat.is_eq(an, bn)
+    case INeg{an} INeg{bn}:
+      Nat.is_eq(an, bn)
+    case _ _:
+      False{}
+
+def quat_eq(a: Quat, b: Quat) -> Bool:
   match a:
-    case Quat{ax, ay, az, aw, af}:
+    case Quat{ax, ay, az, aw}:
       match b:
-        case Quat{bx, by, bz, bw, bf}:
+        case Quat{bx, by, bz, bw}:
           Bool.and(
-            Nat.is_eq(ax, bx),
-            Bool.and(
-              Nat.is_eq(ay, by),
-              Bool.and(Nat.is_eq(az, bz), Nat.is_eq(aw, bw))
-            )
+            ieq(ax, bx),
+            Bool.and(ieq(ay, by), Bool.and(ieq(az, bz), ieq(aw, bw)))
           )
 
-# Rotations identify a unit quaternion with its negative.
-def same_rotation(a: Quat, b: Quat) -> Bool:
-  qabs_eq(a, b)
+# A rotation is unchanged by negating the whole quaternion.
+def same_rotation(+a: Quat, +b: Quat) -> Bool:
+  Bool.or(quat_eq(a, b), quat_eq(a, qneg(b)))
 
 def qdot(a: Quat, b: Quat) -> Int:
   match a:
-    case Quat{ax, ay, az, aw, af}:
+    case Quat{ax, ay, az, aw}:
       match b:
-        case Quat{bx, by, bz, bw, bf}:
+        case Quat{bx, by, bz, bw}:
           iadd(
-            iadd(imul(ipos(ax), ipos(bx)), imul(ipos(ay), ipos(by))),
-            iadd(imul(ipos(az), ipos(bz)), imul(ipos(aw), ipos(bw)))
+            iadd(imul(ax, bx), imul(ay, by)),
+            iadd(imul(az, bz), imul(aw, bw))
           )
+
+def neg_first_x(x: Int) -> Bool:
+  match x:
+    case IZero{}:
+      False{}
+    case IPos{n}:
+      False{}
+    case INeg{n}:
+      True{}
+
+def neg_first_y(y: Int, x: Int) -> Bool:
+  match y:
+    case IZero{}:
+      neg_first_x(x)
+    case IPos{n}:
+      False{}
+    case INeg{n}:
+      True{}
+
+def neg_first_z(z: Int, y: Int, x: Int) -> Bool:
+  match z:
+    case IZero{}:
+      neg_first_y(y, x)
+    case IPos{n}:
+      False{}
+    case INeg{n}:
+      True{}
+
+def neg_first_w(w: Int, z: Int, y: Int, x: Int) -> Bool:
+  match w:
+    case IZero{}:
+      neg_first_z(z, y, x)
+    case IPos{n}:
+      False{}
+    case INeg{n}:
+      True{}
+
+def neg_first(q: Quat) -> Bool:
+  match q:
+    case Quat{x, y, z, w}:
+      neg_first_w(w, z, y, x)
+
+def canon_by(neg: Bool, q: Quat) -> Quat:
+  match neg:
+    case True{}:
+      qneg(q)
+    case False{}:
+      q
+
+def qcanon(+q: Quat) -> Quat:
+  canon_by(neg_first(q), q)
 
 # Interpolation parameter: endpoints are separate constructors so that the
 # endpoint laws are exact; the interior carries a rational position.
@@ -582,15 +680,12 @@ def pick_by_dot(d: Int, b: Quat) -> Quat:
     case INeg{n}:
       qneg(b)
     case IZero{}:
-      match b:
-        case Quat{mx, my, mz, mw, flip}:
-          Quat{mx, my, mz, mw, False{}}
+      qcanon(b)
     case IPos{n}:
       b
 
-# Shortest-path endpoint selection: choose `b`, `-b`, or a canonical sign of
-# `b` when the quaternions are orthogonal.  The choice is invariant under
-# `b -> -b`.
+# Shortest-path endpoint selection: choose `b` or `-b` by the sign of the dot
+# product.  At `d = 0` either sign is a valid shortest path.
 def pick_short(+a: Quat, +b: Quat) -> Quat:
   pick_by_dot(qdot(a, b), b)
 
@@ -598,14 +693,26 @@ type SlerpOut is Data:
   SPoint{q: Quat}
   SRat{q: Quat, den: Nat}
 
-def slerp_quat(a: Quat, b: Quat, t: TParam) -> SlerpOut:
+def qblend(a: Quat, b: Quat, +num: Nat, +den: Nat) -> Quat:
+  match a:
+    case Quat{+ax, +ay, +az, +aw}:
+      match b:
+        case Quat{+bx, +by, +bz, +bw}:
+          Quat{
+            iadd(iscale(den, ax), iscale(num, isub(bx, ax))),
+            iadd(iscale(den, ay), iscale(num, isub(by, ay))),
+            iadd(iscale(den, az), iscale(num, isub(bz, az))),
+            iadd(iscale(den, aw), iscale(num, isub(bw, aw)))
+          }
+
+def slerp_quat(+a: Quat, b: Quat, t: TParam) -> SlerpOut:
   match t:
     case TStart{}:
       SPoint{a}
     case TEnd{}:
       SPoint{pick_short(a, b)}
-    case TMid{num, den}:
-      SRat{pick_short(a, b), Nat.max(den, 1n)}
+    case TMid{num, +den}:
+      SRat{qblend(a, pick_short(a, b), num, den), Nat.max(den, 1n)}
 
 def out_point(o: SlerpOut) -> Quat:
   match o:
@@ -616,10 +723,9 @@ def out_point(o: SlerpOut) -> Quat:
 
 # ----- Model-view matrix ------------------------------------------------
 
-# The rotation block is quadratic in the quaternion components, so the global
-# sign (`flip`) never contributes; `q` and `-q` therefore build the same
-# matrix.  Magnitudes are used directly: the model tracks that even-degree
-# invariant, not the signed f32 values.
+# Real quadratic rotation block.  `mat4_trs` canonicalizes the global sign
+# first; the entries themselves are the standard signed quaternion products,
+# so `q` and `-q` build identical matrices.
 type Mat4 is Data:
   Mat4{
     r00: Int,
@@ -636,35 +742,68 @@ type Mat4 is Data:
     tz: Int
   }
 
+def mat4_from(
+  tx: Nat,
+  ty: Nat,
+  tz: Nat,
+  +xx: Int,
+  +yy: Int,
+  +zz: Int,
+  +ww: Int,
+  +xy: Int,
+  +xz: Int,
+  +yz: Int,
+  +wx: Int,
+  +wy: Int,
+  +wz: Int,
+  +sx: Nat,
+  +sy: Nat,
+  +sz: Nat
+) -> Mat4:
+  Mat4{
+    imul(iadd(iadd(ww, xx), ineg(iadd(yy, zz))), ipos(sx)),
+    imul(iscale(2n, isub(xy, wz)), ipos(sy)),
+    imul(iscale(2n, iadd(xz, wy)), ipos(sz)),
+    imul(iscale(2n, iadd(xy, wz)), ipos(sx)),
+    imul(iadd(iadd(ww, yy), ineg(iadd(xx, zz))), ipos(sy)),
+    imul(iscale(2n, isub(yz, wx)), ipos(sz)),
+    imul(iscale(2n, isub(xz, wy)), ipos(sx)),
+    imul(iscale(2n, iadd(yz, wx)), ipos(sy)),
+    imul(iadd(iadd(ww, zz), ineg(iadd(xx, yy))), ipos(sz)),
+    ipos(tx),
+    ipos(ty),
+    ipos(tz)
+  }
+
 def mat4_trs(
   tx: Nat,
   ty: Nat,
   tz: Nat,
   q: Quat,
-  +sx: Nat,
-  +sy: Nat,
-  +sz: Nat
+  sx: Nat,
+  sy: Nat,
+  sz: Nat
 ) -> Mat4:
   match q:
-    case Quat{+mx, +my, +mz, +mw, flip}:
-      +xx = Nat.mul(mx, mx)
-      +yy = Nat.mul(my, my)
-      +zz = Nat.mul(mz, mz)
-      +ww = Nat.mul(mw, mw)
-      Mat4{
-        imul(ipos(Nat.add(ww, xx)), ipos(sx)),
-        imul(ipos(Nat.mul(2n, Nat.mul(mx, my))), ipos(sy)),
-        imul(ipos(Nat.mul(2n, Nat.mul(mx, mz))), ipos(sz)),
-        imul(ipos(Nat.mul(2n, Nat.mul(mx, my))), ipos(sx)),
-        imul(ipos(Nat.add(ww, yy)), ipos(sy)),
-        imul(ipos(Nat.mul(2n, Nat.mul(my, mz))), ipos(sz)),
-        imul(ipos(Nat.mul(2n, Nat.mul(mx, mz))), ipos(sx)),
-        imul(ipos(Nat.mul(2n, Nat.mul(my, mz))), ipos(sy)),
-        imul(ipos(Nat.add(ww, zz)), ipos(sz)),
-        ipos(tx),
-        ipos(ty),
-        ipos(tz)
-      }
+    case Quat{+x, +y, +z, +w}:
+      mat4_from(
+        tx,
+        ty,
+        tz,
+        imul(x, x),
+        imul(y, y),
+        imul(z, z),
+        imul(w, w),
+        imul(x, y),
+        imul(x, z),
+        imul(y, z),
+        imul(w, x),
+        imul(w, y),
+        imul(w, z),
+        sx,
+        sy,
+        sz
+      )
 
 # ----- Rig pose finiteness ------------------------------------------------
 
@@ -743,37 +882,17 @@ type DecodeOut is Data:
   DOk{scan: Bytes}
   DErr{}
 
-def finish_run(over: Nat, inner: DecodeOut, v: Nat, n: Nat) -> DecodeOut:
-  match over:
-    case 0n:
+def finish_run(fits: Bool, inner: DecodeOut, v: Nat, n: Nat) -> DecodeOut:
+  match fits:
+    case True{}:
       match inner:
         case DErr{}:
           DErr{}
         case DOk{scan}:
           DOk{byte_append(repeat_byte(v, n), scan)}
-    case 1n+ep:
+    case False{}:
       DErr{}
 
-# Decodes one channel scanline, tracking the number of pixels still needed.
-def decode_runs(runs: Runs, +remaining: Nat) -> DecodeOut:
-  match runs:
-    case RNil{}:
-      match remaining:
-        case 0n:
-          DOk{BNil{}}
-        case 1n+rp:
-          DErr{}
-    case RCons{run, rest}:
-      match run:
-        case Run{+n, v}:
-          finish_run(
-            Nat.sub(n, remaining),
-            decode_runs(rest, Nat.sub(remaining, n)),
-            v,
-            n
-          )
-
-# Whether a run of `n` pixels fits in `remaining` scanline pixels.
 def run_fits(remaining: Nat, n: Nat) -> Bool:
   match remaining:
     case 0n:
@@ -788,6 +907,25 @@ def run_fits(remaining: Nat, n: Nat) -> Bool:
           True{}
         case 1n+np:
           run_fits(rp, np)
+
+# Decodes one channel scanline, tracking the number of pixels still needed.
+def decode_runs(runs: Runs, +remaining: Nat) -> DecodeOut:
+  match runs:
+    case RNil{}:
+      match remaining:
+        case 0n:
+          DOk{BNil{}}
+        case 1n+rp:
+          DErr{}
+    case RCons{run, rest}:
+      match run:
+        case Run{+n, v}:
+          finish_run(
+            run_fits(remaining, n),
+            decode_runs(rest, Nat.sub(remaining, n)),
+            v,
+            n
+          )
 
 # Pure RLE flattening (width/truncation checks are modelled separately).
 def rle_decode(runs: Runs) -> Bytes:
@@ -815,19 +953,14 @@ def dims_ok(+w: Nat, +h: Nat) -> Bool:
 # sRGB round-trip and mip chains
 # ===========================================================================
 
-# Quantised sRGB transfer.  An 8-bit linear colour is stored in both halves of
-# a 16-bit linear word (0..65535); decoding takes the high byte, so the
-# round-trip is exact for every byte value.
-type SrgbWord is Data:
-  SrgbWord{hi: Nat, lo: Nat}
-
-def srgb_to_lin(+b: Nat) -> SrgbWord:
-  SrgbWord{b, b}
-
-def lin_to_srgb(x: SrgbWord) -> Nat:
-  match x:
-    case SrgbWord{hi, lo}:
-      hi
+# Quantised sRGB transfer: linear light keeps one extra bit, so the 8-bit
+# encode round-trips exactly for every byte value.
+def double(n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      Nat.add(1n, Nat.add(1n, double(p)))
 
 def half(n: Nat) -> Nat:
   match n:
@@ -840,8 +973,24 @@ def half(n: Nat) -> Nat:
         case 1n+q:
           Nat.add(1n, half(q))
 
+def srgb_to_lin(b: Nat) -> Nat:
+  double(b)
+
+def lin_to_srgb(x: Nat) -> Nat:
+  half(x)
+
+# Integer box filter: this is the 2x2 average used for each mip texel.
 def avg2(a: Nat, b: Nat) -> Nat:
-  half(Nat.add(a, b))
+  match a b:
+    case 0n 0n:
+      0n
+    case 0n 1n+bp:
+      0n
+    case 1n+ap 0n:
+      0n
+    case 1n+ap 1n+bp:
+      Nat.add(1n, avg2(ap, bp))
+
 def avg4(a: Nat, b: Nat, c: Nat, d: Nat) -> Nat:
   avg2(avg2(a, b), avg2(c, d))
 
@@ -872,9 +1021,21 @@ def dim_lg(d: Dim) -> Nat:
 def mip_lg2(w: Dim, h: Dim) -> Nat:
   Nat.max(dim_lg(w), dim_lg(h))
 
-# Chain length = floor(log2(max(w, h))) + 1.
+# Chain length: one entry per halving, ending at 1x1.
 def mip_len(w: Dim, h: Dim) -> Nat:
-  Nat.add(1n, mip_lg2(w, h))
+  match w:
+    case DEnd{}:
+      match h:
+        case DEnd{}:
+          1n
+        case DExt{bit, hr}:
+          Nat.add(1n, mip_len(DEnd{}, hr))
+    case DExt{bit, wr}:
+      match h:
+        case DEnd{}:
+          Nat.add(1n, mip_len(wr, DEnd{}))
+        case DExt{bit2, hr}:
+          Nat.add(1n, mip_len(wr, hr))
 
 def mip_last(w: Dim, h: Dim) -> DimPair:
   match w:
@@ -891,16 +1052,10 @@ def mip_last(w: Dim, h: Dim) -> DimPair:
         case DExt{bit2, hr}:
           mip_last(wr, hr)
 
-# Constant-image model: the mip pyramid's constant-preserving branch.
-type ConstImg is Data:
-  ConstImg{c: Nat}
-
-def downsample_const(img: ConstImg) -> ConstImg:
-  img
-
-def const_levels(levels: Nat, img: ConstImg) -> ConstImg:
+# Constant-image model: every level applies the same 2x2 box filter.
+def const_levels(levels: Nat, +c: Nat) -> Nat:
   match levels:
     case 0n:
-      img
+      c
     case 1n+p:
-      const_levels(p, downsample_const(img))
+      const_levels(p, avg4(c, c, c, c))

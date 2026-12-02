@@ -42,6 +42,13 @@ def le_refl(n: Nat) -> model.le(n, n):
     case 1n+np:
       le_refl(np)
 
+def max_zero_r(n: Nat) -> {Nat.max(n, 0n) == n : Nat}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      {==}
+
 def le_trans(a: Nat, b: Nat, c: Nat, h1: model.le(a, b), h2: model.le(b, c)) -> model.le(a, c):
   match a:
     case 0n:
@@ -157,21 +164,21 @@ def even_double(n: Nat) -> {model.even(Nat.double(n)) == True{} : Bool}:
 def LAWS.wireframe_index_count_even(ts):
   even_double(model.edge_count(model.wire_edges(ts)))
 
-def insert_nodup_if(found: Bool, e: model.Edge, es: model.Edges, h: {model.nodup(es) == True{} : Bool}) -> {model.nodup(model.edge_insert_if(found, e, es)) == True{} : Bool}:
+def insert_nodup_if(found: Bool, e: model.Edge, es: model.Edges, h: {model.nodup(es) == True{} : Bool}, hlink: {model.edge_elem(e, es) == found : Bool}) -> {model.nodup(model.edge_insert_if(found, e, es)) == True{} : Bool}:
   match found:
     case True{}:
       h
     case False{}:
-      h
+      %(Equal.sym(Bool, model.edge_elem(e, es), False{}, hlink)) : {Bool.and(Bool.not(_), model.nodup(es)) == True{} : Bool}; h
 
 def insert_nodup(+e: model.Edge, +es: model.Edges, h: {model.nodup(es) == True{} : Bool}) -> {model.nodup(model.edge_insert(e, es)) == True{} : Bool}:
-  insert_nodup_if(model.edge_elem(e, es), e, es, h)
+  insert_nodup_if(model.edge_elem(e, es), e, es, h, {==})
 
 def insert_all_nodup(src: model.Edges, +acc: model.Edges, h: {model.nodup(acc) == True{} : Bool}) -> {model.nodup(model.edge_insert_all(src, acc)) == True{} : Bool}:
   match src:
     case model.ENil{}:
       h
-    case model.ECons{+e, dup, rest}:
+    case model.ECons{+e, rest}:
       insert_all_nodup(rest, model.edge_insert(e, acc), insert_nodup(e, acc, h))
 
 def wire_nodup(ts: model.Tris) -> {model.nodup(model.wire_edges(ts)) == True{} : Bool}:
@@ -326,8 +333,25 @@ def kf_ordered_proof(low: Bool, high: Bool, +ts: model.TimeList, +t: Nat) -> mod
             )
           )
 
-def LAWS.keyframe_interval_indices_ordered(low, high, ts, t):
-  kf_ordered_proof(low, high, ts, t)
+def kf_ordered_direct(+ts: model.TimeList, +t: Nat) -> model.le(
+  model.kf_i0(model.keyframe_interval(ts, t)),
+  model.kf_i1(model.keyframe_interval(ts, t))
+):
+  match ts:
+    case model.TimesNil{}:
+      Unit{}
+    case model.TimesOne{n}:
+      Unit{}
+    case model.TimesMore{first, tail}:
+      kf_ordered_proof(
+        Nat.is_le(t, first),
+        Nat.is_ge(t, model.last_time(ts)),
+        ts,
+        t
+      )
+
+def LAWS.keyframe_interval_indices_ordered(ts, t):
+  kf_ordered_direct(ts, t)
 
 def kf_upper_proof(low: Bool, high: Bool, +ts: model.TimeList, t: Nat) -> model.le(
   model.kf_i1(model.kf_select(low, high, ts, t)),
@@ -346,8 +370,25 @@ def kf_upper_proof(low: Bool, high: Bool, +ts: model.TimeList, t: Nat) -> model.
             model.last_idx(ts)
           )
 
-def LAWS.keyframe_interval_upper_within_last(low, high, ts, t):
-  kf_upper_proof(low, high, ts, t)
+def kf_upper_direct(+ts: model.TimeList, +t: Nat) -> model.le(
+  model.kf_i1(model.keyframe_interval(ts, t)),
+  model.last_idx(ts)
+):
+  match ts:
+    case model.TimesNil{}:
+      Unit{}
+    case model.TimesOne{n}:
+      Unit{}
+    case model.TimesMore{first, tail}:
+      kf_upper_proof(
+        Nat.is_le(t, first),
+        Nat.is_ge(t, model.last_time(ts)),
+        ts,
+        t
+      )
+
+def LAWS.keyframe_interval_upper_within_last(ts, t):
+  kf_upper_direct(ts, t)
 
 def last_lt_len(tail: model.TimeList, first: Nat) -> model.lt(model.last_idx(model.TimesMore{first, tail}), model.time_len(model.TimesMore{first, tail})):
   match tail:
@@ -393,8 +434,20 @@ def kf_strict_proof(low: Bool, high: Bool, +first: Nat, +tail: model.TimeList, +
             last_lt_len(tail, first)
           )
 
-def LAWS.keyframe_interval_strictly_below_length(low, high, first, tail, t):
-  kf_strict_proof(low, high, first, tail, t)
+def kf_strict_direct(+first: Nat, +tail: model.TimeList, +t: Nat) -> model.lt(
+  model.kf_i1(model.keyframe_interval(model.TimesMore{first, tail}, t)),
+  model.time_len(model.TimesMore{first, tail})
+):
+  kf_strict_proof(
+    Nat.is_le(t, first),
+    Nat.is_ge(t, model.last_time(model.TimesMore{first, tail})),
+    first,
+    tail,
+    t
+  )
+
+def LAWS.keyframe_interval_strictly_below_length(first, tail, t):
+  kf_strict_direct(first, tail, t)
 
 def kf_unit_proof(low: Bool, high: Bool, +ts: model.TimeList, +t: Nat) -> model.le(
   model.kf_num(model.kf_select(low, high, ts, t)),
@@ -422,71 +475,299 @@ def kf_unit_proof(low: Bool, high: Bool, +ts: model.TimeList, +t: Nat) -> model.
             )
           )
 
-def LAWS.keyframe_fraction_is_unit(low, high, ts, t):
-  kf_unit_proof(low, high, ts, t)
+def kf_unit_direct(+ts: model.TimeList, +t: Nat) -> model.le(
+  model.kf_num(model.keyframe_interval(ts, t)),
+  model.kf_den(model.keyframe_interval(ts, t))
+):
+  match ts:
+    case model.TimesNil{}:
+      Unit{}
+    case model.TimesOne{n}:
+      Unit{}
+    case model.TimesMore{first, tail}:
+      kf_unit_proof(
+        Nat.is_le(t, first),
+        Nat.is_ge(t, model.last_time(ts)),
+        ts,
+        t
+      )
 
-def LAWS.keyframe_clamps_at_or_before_first(first, tail, t, high):
-  {==}
+def LAWS.keyframe_fraction_is_unit(ts, t):
+  kf_unit_direct(ts, t)
 
-def LAWS.keyframe_clamps_at_or_after_last(first, tail, t):
-  {==}
+def le_false_of_lt(a: Nat, b: Nat, h: model.lt(a, b)) -> {Nat.is_le(b, a) == False{} : Bool}:
+  match a:
+    case 0n:
+      match b:
+        case 0n:
+          match h:
+        case 1n+bp:
+          {==}
+    case 1n+ap:
+      match b:
+        case 0n:
+          match h:
+        case 1n+bp:
+          le_false_of_lt(ap, bp, h)
+
+def ge_bool(a: Nat, b: Nat, h: model.le(b, a)) -> {Nat.is_ge(a, b) == True{} : Bool}:
+  match a:
+    case 0n:
+      match b:
+        case 0n:
+          {==}
+        case 1n+bp:
+          match h:
+    case 1n+ap:
+      match b:
+        case 0n:
+          {==}
+        case 1n+bp:
+          ge_bool(ap, bp, h)
+
+def kf_clamp_low_proof(+first: Nat, +tail: model.TimeList, +t: Nat, h: model.le(t, first)) -> {model.keyframe_interval(model.TimesMore{first, tail}, t) == model.Kf{0n, 0n, 0n, 1n} : model.Kf}:
+  %(Equal.sym(Bool, Nat.is_le(t, first), True{}, le_bool(t, first, h))) : {model.kf_select(_, Nat.is_ge(t, model.last_time(model.TimesMore{first, tail})), model.TimesMore{first, tail}, t) == model.Kf{0n, 0n, 0n, 1n} : model.Kf}; {==}
+
+def LAWS.keyframe_clamps_at_or_before_first(first, tail, t, h):
+  kf_clamp_low_proof(first, tail, t, h)
+
+def kf_clamp_high_proof(+first: Nat, +tail: model.TimeList, +t: Nat, hlast: model.le(model.last_time(model.TimesMore{first, tail}), t), hgt: model.lt(first, t)) -> {model.keyframe_interval(model.TimesMore{first, tail}, t) == model.Kf{model.last_idx(model.TimesMore{first, tail}), model.last_idx(model.TimesMore{first, tail}), 0n, 1n} : model.Kf}:
+  %(Equal.sym(Bool, Nat.is_le(t, first), False{}, le_false_of_lt(first, t, hgt))) : {model.kf_select(_, Nat.is_ge(t, model.last_time(model.TimesMore{first, tail})), model.TimesMore{first, tail}, t) == model.Kf{model.last_idx(model.TimesMore{first, tail}), model.last_idx(model.TimesMore{first, tail}), 0n, 1n} : model.Kf}; %(Equal.sym(Bool, Nat.is_ge(t, model.last_time(model.TimesMore{first, tail})), True{}, ge_bool(t, model.last_time(model.TimesMore{first, tail}), hlast))) : {model.kf_select(False{}, _, model.TimesMore{first, tail}, t) == model.Kf{model.last_idx(model.TimesMore{first, tail}), model.last_idx(model.TimesMore{first, tail}), 0n, 1n} : model.Kf}; {==}
+
+def LAWS.keyframe_clamps_at_or_after_last(first, tail, t, hlast, hgt):
+  kf_clamp_high_proof(first, tail, t, hlast, hgt)
 
 # ===========================================================================
 # glTF: Hermite and quaternions
 # ===========================================================================
 
-def imul_ipos(n: Nat, p: model.Int) -> {model.imul(model.ipos(n), p) == model.iscale(n, p) : model.Int}:
+def LAWS.hermite_left_endpoint(den, p0, m0, p1, m1, dt):
+  {==}
+
+def equal_nat_self(n: Nat) -> {model.equal_nat(n, n) == True{} : Bool}:
   match n:
     case 0n:
       {==}
     case 1n+np:
+      equal_nat_self(np)
+
+def LAWS.hermite_right_endpoint(dn, p0, m0, p1, m1, dt):
+  %(Equal.sym(Bool, model.equal_nat(dn, dn), True{}, equal_nat_self(dn))) : {model.hermite_core(_, Nat.add(1n, dn), Nat.add(1n, dn), p0, m0, p1, m1, dt) == model.iscale(model.pow3(Nat.add(1n, dn)), p1) : model.Int}; {==}
+
+def ineg_invol(a: model.Int) -> {model.ineg(model.ineg(a)) == a : model.Int}:
+  match a:
+    case model.IZero{}:
+      {==}
+    case model.IPos{n}:
+      {==}
+    case model.INeg{n}:
       {==}
 
-def LAWS.hermite_left_endpoint(den, p0, m0, p1, m1, dt):
-  imul_ipos(model.pow3(den), p0)
-
-def LAWS.hermite_right_endpoint(den, p0, m0, p1, m1, dt):
-  {==}
-
-def qabs_self(q: model.Quat) -> {model.qabs_eq(q, q) == True{} : Bool}:
+def qneg_qneg(q: model.Quat) -> {model.qneg(model.qneg(q)) == q : model.Quat}:
   match q:
-    case model.Quat{+mx, +my, +mz, +mw, flip}:
+    case model.Quat{x, y, z, w}:
+      %(Equal.sym(model.Int, model.ineg(model.ineg(x)), x, ineg_invol(x))) : {model.Quat{_, model.ineg(model.ineg(y)), model.ineg(model.ineg(z)), model.ineg(model.ineg(w))} == model.Quat{x, y, z, w} : model.Quat};
+      %(Equal.sym(model.Int, model.ineg(model.ineg(y)), y, ineg_invol(y))) : {model.Quat{x, _, model.ineg(model.ineg(z)), model.ineg(model.ineg(w))} == model.Quat{x, y, z, w} : model.Quat};
+      %(Equal.sym(model.Int, model.ineg(model.ineg(z)), z, ineg_invol(z))) : {model.Quat{x, y, _, model.ineg(model.ineg(w))} == model.Quat{x, y, z, w} : model.Quat};
+      %(Equal.sym(model.Int, model.ineg(model.ineg(w)), w, ineg_invol(w))) : {model.Quat{x, y, z, _} == model.Quat{x, y, z, w} : model.Quat};
+      {==}
+
+def imul_neg_r(a: model.Int, b: model.Int) -> {model.imul(a, model.ineg(b)) == model.ineg(model.imul(a, b)) : model.Int}:
+  match a b:
+    case model.IZero{} model.IZero{}:
+      {==}
+    case model.IZero{} model.IPos{bn}:
+      {==}
+    case model.IZero{} model.INeg{bn}:
+      {==}
+    case model.IPos{an} model.IZero{}:
+      {==}
+    case model.IPos{an} model.IPos{bn}:
+      {==}
+    case model.IPos{an} model.INeg{bn}:
+      %(Equal.sym(model.Int, model.ineg(model.ineg(model.ipos(Nat.mul(an, bn)))), model.ipos(Nat.mul(an, bn)), ineg_invol(model.ipos(Nat.mul(an, bn))))) : {model.ipos(Nat.mul(an, bn)) == _ : model.Int};
+      {==}
+    case model.INeg{an} model.IZero{}:
+      {==}
+    case model.INeg{an} model.IPos{bn}:
+      %(Equal.sym(model.Int, model.ineg(model.ineg(model.ipos(Nat.mul(an, bn)))), model.ipos(Nat.mul(an, bn)), ineg_invol(model.ipos(Nat.mul(an, bn))))) : {model.ipos(Nat.mul(an, bn)) == _ : model.Int};
+      {==}
+    case model.INeg{an} model.INeg{bn}:
+      {==}
+
+def imul_neg_neg(a: model.Int, b: model.Int) -> {model.imul(model.ineg(a), model.ineg(b)) == model.imul(a, b) : model.Int}:
+  match a b:
+    case model.IZero{} model.IZero{}:
+      {==}
+    case model.IZero{} model.IPos{bn}:
+      {==}
+    case model.IZero{} model.INeg{bn}:
+      {==}
+    case model.IPos{an} model.IZero{}:
+      {==}
+    case model.IPos{an} model.IPos{bn}:
+      {==}
+    case model.IPos{an} model.INeg{bn}:
+      {==}
+    case model.INeg{an} model.IZero{}:
+      {==}
+    case model.INeg{an} model.IPos{bn}:
+      {==}
+    case model.INeg{an} model.INeg{bn}:
+      {==}
+
+def iadd_neg(a: model.Int, b: model.Int) -> {model.ineg(model.iadd(a, b)) == model.iadd(model.ineg(a), model.ineg(b)) : model.Int}:
+  match a b:
+    case model.IZero{} model.IZero{}:
+      {==}
+    case model.IZero{} model.IPos{bn}:
+      {==}
+    case model.IZero{} model.INeg{bn}:
+      {==}
+    case model.IPos{an} model.IZero{}:
+      {==}
+    case model.IPos{an} model.IPos{bn}:
+      {==}
+    case model.IPos{an} model.INeg{bn}:
+      {==}
+    case model.INeg{an} model.IZero{}:
+      {==}
+    case model.INeg{an} model.IPos{bn}:
+      %(Equal.sym(model.Int, model.ineg(model.ineg(model.sub_mag(an, bn))), model.sub_mag(an, bn), ineg_invol(model.sub_mag(an, bn)))) : {_ == model.sub_mag(an, bn) : model.Int};
+      {==}
+    case model.INeg{an} model.INeg{bn}:
+      {==}
+
+def ieq_refl(a: model.Int) -> {model.ieq(a, a) == True{} : Bool}:
+  match a:
+    case model.IZero{}:
+      {==}
+    case model.IPos{n}:
+      nat_eq_refl(n)
+    case model.INeg{n}:
+      nat_eq_refl(n)
+
+def quat_eq_refl(q: model.Quat) -> {model.quat_eq(q, q) == True{} : Bool}:
+  match q:
+    case model.Quat{+x, +y, +z, +w}:
       bool_both_true(
-        Nat.is_eq(mx, mx),
+        model.ieq(x, x),
         Bool.and(
-          Nat.is_eq(my, my),
-          Bool.and(Nat.is_eq(mz, mz), Nat.is_eq(mw, mw))
+          model.ieq(y, y),
+          Bool.and(model.ieq(z, z), model.ieq(w, w))
         ),
-        nat_eq_refl(mx),
+        ieq_refl(x),
         bool_both_true(
-          Nat.is_eq(my, my),
-          Bool.and(Nat.is_eq(mz, mz), Nat.is_eq(mw, mw)),
-          nat_eq_refl(my),
+          model.ieq(y, y),
+          Bool.and(model.ieq(z, z), model.ieq(w, w)),
+          ieq_refl(y),
           bool_both_true(
-            Nat.is_eq(mz, mz),
-            Nat.is_eq(mw, mw),
-            nat_eq_refl(mz),
-            nat_eq_refl(mw)
+            model.ieq(z, z),
+            model.ieq(w, w),
+            ieq_refl(z),
+            ieq_refl(w)
           )
         )
       )
 
+def bool_or_true(x: Bool) -> {Bool.or(x, True{}) == True{} : Bool}:
+  match x:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+def same_rotation_refl(+q: model.Quat) -> {model.same_rotation(q, q) == True{} : Bool}:
+  %(Equal.sym(Bool, model.quat_eq(q, q), True{}, quat_eq_refl(q))) : {Bool.or(_, model.quat_eq(q, model.qneg(q))) == True{} : Bool}; {==}
+
+def same_rotation_neg(+q: model.Quat) -> {model.same_rotation(model.qneg(q), q) == True{} : Bool}:
+  %(Equal.sym(Bool, model.quat_eq(model.qneg(q), model.qneg(q)), True{}, quat_eq_refl(model.qneg(q)))) : {Bool.or(model.quat_eq(model.qneg(q), q), _) == True{} : Bool};
+  bool_or_true(model.quat_eq(model.qneg(q), q))
+
+def qcanon_neg4(w: model.Int, z: model.Int, y: model.Int, x: model.Int) -> {model.qcanon(model.qneg(model.Quat{x, y, z, w})) == model.qcanon(model.Quat{x, y, z, w}) : model.Quat}:
+  match w:
+    case model.IZero{}:
+      match z:
+        case model.IZero{}:
+          match y:
+            case model.IZero{}:
+              match x:
+                case model.IZero{}:
+                  {==}
+                case model.IPos{n}:
+                  qneg_qneg(model.Quat{x, y, z, w})
+                case model.INeg{n}:
+                  {==}
+            case model.IPos{n}:
+              qneg_qneg(model.Quat{x, y, z, w})
+            case model.INeg{n}:
+              {==}
+        case model.IPos{n}:
+          qneg_qneg(model.Quat{x, y, z, w})
+        case model.INeg{n}:
+          {==}
+    case model.IPos{n}:
+      qneg_qneg(model.Quat{x, y, z, w})
+    case model.INeg{n}:
+      {==}
+
+def qcanon_same4(w: model.Int, z: model.Int, y: model.Int, x: model.Int) -> {model.same_rotation(model.qcanon(model.Quat{x, y, z, w}), model.Quat{x, y, z, w}) == True{} : Bool}:
+  match w:
+    case model.IZero{}:
+      match z:
+        case model.IZero{}:
+          match y:
+            case model.IZero{}:
+              match x:
+                case model.IZero{}:
+                  same_rotation_refl(model.Quat{x, y, z, w})
+                case model.IPos{n}:
+                  same_rotation_refl(model.Quat{x, y, z, w})
+                case model.INeg{n}:
+                  same_rotation_neg(model.Quat{x, y, z, w})
+            case model.IPos{n}:
+              same_rotation_refl(model.Quat{x, y, z, w})
+            case model.INeg{n}:
+              same_rotation_neg(model.Quat{x, y, z, w})
+        case model.IPos{n}:
+          same_rotation_refl(model.Quat{x, y, z, w})
+        case model.INeg{n}:
+          same_rotation_neg(model.Quat{x, y, z, w})
+    case model.IPos{n}:
+      same_rotation_refl(model.Quat{x, y, z, w})
+    case model.INeg{n}:
+      same_rotation_neg(model.Quat{x, y, z, w})
+
+def qcanon_neg(q: model.Quat) -> {model.qcanon(model.qneg(q)) == model.qcanon(q) : model.Quat}:
+  match q:
+    case model.Quat{x, y, z, w}:
+      qcanon_neg4(w, z, y, x)
+
+def qcanon_same(q: model.Quat) -> {model.same_rotation(model.qcanon(q), q) == True{} : Bool}:
+  match q:
+    case model.Quat{x, y, z, w}:
+      qcanon_same4(w, z, y, x)
+
 def pick_by_dot_rotation(d: model.Int, +b: model.Quat) -> {model.same_rotation(model.pick_by_dot(d, b), b) == True{} : Bool}:
   match d:
     case model.INeg{n}:
-      match b:
-        case model.Quat{mx, my, mz, mw, flip}:
-          match flip:
-            case True{}:
-              qabs_self(b)
-            case False{}:
-              qabs_self(b)
+      %(Equal.sym(Bool, model.quat_eq(model.qneg(b), model.qneg(b)), True{}, quat_eq_refl(model.qneg(b)))) : {Bool.or(model.quat_eq(model.qneg(b), b), _) == True{} : Bool};
+      bool_or_true(model.quat_eq(model.qneg(b), b))
     case model.IZero{}:
-      match b:
-        case model.Quat{mx, my, mz, mw, flip}:
-          qabs_self(b)
+      qcanon_same(b)
     case model.IPos{n}:
-      qabs_self(b)
+      same_rotation_refl(b)
+
+def pick_pair_eq(d: model.Int, +b: model.Quat) -> {model.pick_by_dot(d, b) == model.pick_by_dot(model.ineg(d), model.qneg(b)) : model.Quat}:
+  match d:
+    case model.INeg{n}:
+      {==}
+    case model.IZero{}:
+      %(Equal.sym(model.Quat, model.qcanon(model.qneg(b)), model.qcanon(b), qcanon_neg(b))) : {model.qcanon(b) == _ : model.Quat};
+      {==}
+    case model.IPos{n}:
+      %(Equal.sym(model.Quat, model.qneg(model.qneg(b)), b, qneg_qneg(b))) : {b == _ : model.Quat};
+      {==}
 
 def LAWS.slerp_left_endpoint(a, b):
   {==}
@@ -500,70 +781,50 @@ def slerp_right_proof(+a: model.Quat, +b: model.Quat) -> {model.same_rotation(
 def LAWS.slerp_right_endpoint_is_same_rotation(a, b):
   slerp_right_proof(a, b)
 
-def pick_by_dot_antipodal(d: model.Int, +b: model.Quat) -> {model.same_rotation(model.pick_by_dot(d, b), model.pick_by_dot(d, model.qneg(b))) == True{} : Bool}:
-  match d:
-    case model.INeg{n}:
-      match b:
-        case model.Quat{mx, my, mz, mw, flip}:
-          match flip:
-            case True{}:
-              qabs_self(b)
-            case False{}:
-              qabs_self(b)
-    case model.IZero{}:
-      match b:
-        case model.Quat{mx, my, mz, mw, flip}:
-          match flip:
-            case True{}:
-              qabs_self(b)
-            case False{}:
-              qabs_self(b)
-    case model.IPos{n}:
-      match b:
-        case model.Quat{mx, my, mz, mw, flip}:
-          match flip:
-            case True{}:
-              qabs_self(b)
-            case False{}:
-              qabs_self(b)
-
-def slerp_antipodal_proof(+a: model.Quat, +b: model.Quat, t: model.TParam) -> {model.same_rotation(
-    model.out_point(model.slerp_quat(a, b, t)),
-    model.out_point(model.slerp_quat(a, model.qneg(b), t))
-  ) == True{} : Bool}:
+def qdot_neg_r(a: model.Quat, b: model.Quat) -> {model.qdot(a, model.qneg(b)) == model.ineg(model.qdot(a, b)) : model.Int}:
   match a:
-    case model.Quat{ax, ay, az, aw, aflip}:
+    case model.Quat{+ax, +ay, +az, +aw}:
       match b:
-        case model.Quat{mx, my, mz, mw, flip}:
-          match flip:
-            case True{}:
-              match t:
-                case model.TStart{}:
-                  qabs_self(a)
-                case model.TEnd{}:
-                  pick_by_dot_antipodal(model.qdot(a, b), b)
-                case model.TMid{num, den}:
-                  pick_by_dot_antipodal(model.qdot(a, b), b)
-            case False{}:
-              match t:
-                case model.TStart{}:
-                  qabs_self(a)
-                case model.TEnd{}:
-                  pick_by_dot_antipodal(model.qdot(a, b), b)
-                case model.TMid{num, den}:
-                  pick_by_dot_antipodal(model.qdot(a, b), b)
+        case model.Quat{+bx, +by, +bz, +bw}:
+          %(Equal.sym(model.Int, model.imul(ax, model.ineg(bx)), model.ineg(model.imul(ax, bx)), imul_neg_r(ax, bx))) : {model.iadd(model.iadd(_, model.imul(ay, model.ineg(by))), model.iadd(model.imul(az, model.ineg(bz)), model.imul(aw, model.ineg(bw)))) == model.ineg(model.iadd(model.iadd(model.imul(ax, bx), model.imul(ay, by)), model.iadd(model.imul(az, bz), model.imul(aw, bw)))) : model.Int};
+          %(Equal.sym(model.Int, model.imul(ay, model.ineg(by)), model.ineg(model.imul(ay, by)), imul_neg_r(ay, by))) : {model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), _), model.iadd(model.imul(az, model.ineg(bz)), model.imul(aw, model.ineg(bw)))) == model.ineg(model.iadd(model.iadd(model.imul(ax, bx), model.imul(ay, by)), model.iadd(model.imul(az, bz), model.imul(aw, bw)))) : model.Int};
+          %(Equal.sym(model.Int, model.imul(az, model.ineg(bz)), model.ineg(model.imul(az, bz)), imul_neg_r(az, bz))) : {model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), model.iadd(_, model.imul(aw, model.ineg(bw)))) == model.ineg(model.iadd(model.iadd(model.imul(ax, bx), model.imul(ay, by)), model.iadd(model.imul(az, bz), model.imul(aw, bw)))) : model.Int};
+          %(Equal.sym(model.Int, model.imul(aw, model.ineg(bw)), model.ineg(model.imul(aw, bw)), imul_neg_r(aw, bw))) : {model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), model.iadd(model.ineg(model.imul(az, bz)), _)) == model.ineg(model.iadd(model.iadd(model.imul(ax, bx), model.imul(ay, by)), model.iadd(model.imul(az, bz), model.imul(aw, bw)))) : model.Int};
+          %(Equal.sym(model.Int, model.ineg(model.iadd(model.iadd(model.imul(ax, bx), model.imul(ay, by)), model.iadd(model.imul(az, bz), model.imul(aw, bw)))), model.iadd(model.ineg(model.iadd(model.imul(ax, bx), model.imul(ay, by))), model.ineg(model.iadd(model.imul(az, bz), model.imul(aw, bw)))), iadd_neg(model.iadd(model.imul(ax, bx), model.imul(ay, by)), model.iadd(model.imul(az, bz), model.imul(aw, bw))))) : {model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), model.iadd(model.ineg(model.imul(az, bz)), model.ineg(model.imul(aw, bw)))) == _ : model.Int};
+          %(Equal.sym(model.Int, model.ineg(model.iadd(model.imul(ax, bx), model.imul(ay, by))), model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), iadd_neg(model.imul(ax, bx), model.imul(ay, by)))) : {model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), model.iadd(model.ineg(model.imul(az, bz)), model.ineg(model.imul(aw, bw)))) == model.iadd(_, model.ineg(model.iadd(model.imul(az, bz), model.imul(aw, bw)))) : model.Int};
+          %(Equal.sym(model.Int, model.ineg(model.iadd(model.imul(az, bz), model.imul(aw, bw))), model.iadd(model.ineg(model.imul(az, bz)), model.ineg(model.imul(aw, bw))), iadd_neg(model.imul(az, bz), model.imul(aw, bw)))) : {model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), model.iadd(model.ineg(model.imul(az, bz)), model.ineg(model.imul(aw, bw)))) == model.iadd(model.iadd(model.ineg(model.imul(ax, bx)), model.ineg(model.imul(ay, by))), _) : model.Int};
+          {==}
+
+def slerp_antipodal_proof(+a: model.Quat, +b: model.Quat, t: model.TParam) -> {model.slerp_quat(a, b, t) == model.slerp_quat(a, model.qneg(b), t) : model.SlerpOut}:
+  match t:
+    case model.TStart{}:
+      {==}
+    case model.TEnd{}:
+      %(Equal.sym(model.Int, model.qdot(a, model.qneg(b)), model.ineg(model.qdot(a, b)), qdot_neg_r(a, b))) : {model.SPoint{model.pick_by_dot(model.qdot(a, b), b)} == model.SPoint{model.pick_by_dot(_, model.qneg(b))} : model.SlerpOut};
+      %(pick_pair_eq(model.qdot(a, b), b)) : {model.SPoint{model.pick_by_dot(model.qdot(a, b), b)} == model.SPoint{_} : model.SlerpOut};
+      {==}
+    case model.TMid{num, +den}:
+      %(Equal.sym(model.Int, model.qdot(a, model.qneg(b)), model.ineg(model.qdot(a, b)), qdot_neg_r(a, b))) : {model.SRat{model.qblend(a, model.pick_by_dot(model.qdot(a, b), b), num, den), Nat.max(den, 1n)} == model.SRat{model.qblend(a, model.pick_by_dot(_, model.qneg(b)), num, den), Nat.max(den, 1n)} : model.SlerpOut};
+      %(pick_pair_eq(model.qdot(a, b), b)) : {model.SRat{model.qblend(a, model.pick_by_dot(model.qdot(a, b), b), num, den), Nat.max(den, 1n)} == model.SRat{model.qblend(a, _, num, den), Nat.max(den, 1n)} : model.SlerpOut};
+      {==}
 
 def LAWS.slerp_antipodal_same_rotation(a, b, t):
   slerp_antipodal_proof(a, b, t)
 
 def LAWS.mat4_trs_antipodal_invariant(tx, ty, tz, q, sx, sy, sz):
   match q:
-    case model.Quat{mx, my, mz, mw, flip}:
-      match flip:
-        case True{}:
-          {==}
-        case False{}:
-          {==}
+    case model.Quat{+x, +y, +z, +w}:
+      %(Equal.sym(model.Int, model.imul(model.ineg(x), model.ineg(x)), model.imul(x, x), imul_neg_neg(x, x))) : {model.mat4_from(tx, ty, tz, _, model.imul(model.ineg(y), model.ineg(y)), model.imul(model.ineg(z), model.ineg(z)), model.imul(model.ineg(w), model.ineg(w)), model.imul(model.ineg(x), model.ineg(y)), model.imul(model.ineg(x), model.ineg(z)), model.imul(model.ineg(y), model.ineg(z)), model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(y), model.ineg(y)), model.imul(y, y), imul_neg_neg(y, y))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), _, model.imul(model.ineg(z), model.ineg(z)), model.imul(model.ineg(w), model.ineg(w)), model.imul(model.ineg(x), model.ineg(y)), model.imul(model.ineg(x), model.ineg(z)), model.imul(model.ineg(y), model.ineg(z)), model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(z), model.ineg(z)), model.imul(z, z), imul_neg_neg(z, z))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), _, model.imul(model.ineg(w), model.ineg(w)), model.imul(model.ineg(x), model.ineg(y)), model.imul(model.ineg(x), model.ineg(z)), model.imul(model.ineg(y), model.ineg(z)), model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(w), model.ineg(w)), model.imul(w, w), imul_neg_neg(w, w))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), _, model.imul(model.ineg(x), model.ineg(y)), model.imul(model.ineg(x), model.ineg(z)), model.imul(model.ineg(y), model.ineg(z)), model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(x), model.ineg(y)), model.imul(x, y), imul_neg_neg(x, y))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), _, model.imul(model.ineg(x), model.ineg(z)), model.imul(model.ineg(y), model.ineg(z)), model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(x), model.ineg(z)), model.imul(x, z), imul_neg_neg(x, z))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), _, model.imul(model.ineg(y), model.ineg(z)), model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(y), model.ineg(z)), model.imul(y, z), imul_neg_neg(y, z))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), _, model.imul(model.ineg(w), model.ineg(x)), model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(w), model.ineg(x)), model.imul(w, x), imul_neg_neg(w, x))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), _, model.imul(model.ineg(w), model.ineg(y)), model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(w), model.ineg(y)), model.imul(w, y), imul_neg_neg(w, y))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), _, model.imul(model.ineg(w), model.ineg(z)), sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      %(Equal.sym(model.Int, model.imul(model.ineg(w), model.ineg(z)), model.imul(w, z), imul_neg_neg(w, z))) : {model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), _, sx, sy, sz) == model.mat4_from(tx, ty, tz, model.imul(x, x), model.imul(y, y), model.imul(z, z), model.imul(w, w), model.imul(x, y), model.imul(x, z), model.imul(y, z), model.imul(w, x), model.imul(w, y), model.imul(w, z), sx, sy, sz) : model.Mat4};
+      {==}
 
 # ----- rig pose -------------------------------------------------------------
 
@@ -607,11 +868,23 @@ def LAWS.hdr_zero_height_rejected(w):
 def LAWS.hdr_zero_width_rejected(h):
   {==}
 
-def LAWS.hdr_too_wide_rejected(hok):
+def valid_dim_false(w: Nat, max: Nat, hbad: {Nat.is_le(w, max) == False{} : Bool}) -> {model.valid_dim(w, max) == False{} : Bool}:
+  %(Equal.sym(Bool, Nat.is_le(w, max), False{}, hbad)) : {Bool.and(_, Nat.is_gt(w, 0n)) == False{} : Bool};
   {==}
 
-def LAWS.hdr_too_tall_rejected(wok):
-  and_false(wok)
+def hdr_wide_proof(+w: Nat, +h: Nat, hw: model.lt(8192n, w)) -> {model.dims_ok(w, h) == False{} : Bool}:
+  %(Equal.sym(Bool, model.valid_dim(w, 8192n), False{}, valid_dim_false(w, 8192n, le_false_of_lt(8192n, w, hw)))) : {model.dims_ok_flags(_, model.valid_dim(h, 4096n)) == False{} : Bool};
+  {==}
+
+def hdr_tall_proof(+w: Nat, +h: Nat, hh: model.lt(4096n, h)) -> {model.dims_ok(w, h) == False{} : Bool}:
+  %(Equal.sym(Bool, model.valid_dim(h, 4096n), False{}, valid_dim_false(h, 4096n, le_false_of_lt(4096n, h, hh)))) : {model.dims_ok_flags(model.valid_dim(w, 8192n), _) == False{} : Bool};
+  and_false(model.valid_dim(w, 8192n))
+
+def LAWS.hdr_too_wide_rejected(w, h, hw):
+  hdr_wide_proof(w, h, hw)
+
+def LAWS.hdr_too_tall_rejected(w, h, hh):
+  hdr_tall_proof(w, h, hh)
 
 def valid_width_true(+w: Nat, h1: model.le(w, 8192n), h2: model.lt(0n, w)) -> {model.valid_dim(w, 8192n) == True{} : Bool}:
   bool_both_true(
@@ -646,22 +919,53 @@ def dims_accepted_proof(+w: Nat, +h: Nat, hw1: model.le(w, 8192n), hw2: model.lt
 def LAWS.hdr_dims_accepted(w, h, hw1, hw2, hh1, hh2):
   dims_accepted_proof(w, h, hw1, hw2, hh1, hh2)
 
-def LAWS.hdr_overflowing_run_flagged(n, w, h):
+def run_fits_false(n: Nat, remaining: Nat, h: model.lt(remaining, n)) -> {model.run_fits(remaining, n) == False{} : Bool}:
   match n:
     case 0n:
       match h:
     case 1n+np:
-      match w:
+      match remaining:
         case 0n:
           {==}
-        case 1n+wp:
-          LAWS.hdr_overflowing_run_flagged(np, wp, h)
+        case 1n+rp:
+          run_fits_false(np, rp, h)
+
+def hdr_overflow_proof(+n: Nat, +w: Nat, v: Nat, rest: model.Runs, h: model.lt(w, n)) -> {model.decode_runs(model.RCons{model.Run{n, v}, rest}, w) == model.DErr{} : model.DecodeOut}:
+  %(Equal.sym(Bool, model.run_fits(w, n), False{}, run_fits_false(n, w, h))) : {model.finish_run(_, model.decode_runs(rest, Nat.sub(w, n)), v, n) == model.DErr{} : model.DecodeOut};
+  {==}
+
+def LAWS.hdr_overflowing_run_rejected(n, w, v, rest, h):
+  hdr_overflow_proof(n, w, v, rest, h)
 
 def LAWS.hdr_truncated_scanline_rejected(rp, rest):
   {==}
 
-def LAWS.hdr_rle_scanline_equals_flat(v, rest):
-  {==}
+def nat_sub_zero(n: Nat) -> {Nat.sub(n, 0n) == n : Nat}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      {==}
+
+def run_fits_zero(n: Nat) -> {model.run_fits(n, 0n) == True{} : Bool}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      {==}
+
+def rle_flat_proof(bs: model.Bytes) -> {model.decode_runs(model.encode_runs(bs), model.byte_len(bs)) == model.DOk{model.decode_flat(bs)} : model.DecodeOut}:
+  match bs:
+    case model.BNil{}:
+      {==}
+    case model.BCons{+v, +rest}:
+      %(Equal.sym(Bool, model.run_fits(model.byte_len(rest), 0n), True{}, run_fits_zero(model.byte_len(rest)))) : {model.finish_run(_, model.decode_runs(model.encode_runs(rest), Nat.sub(Nat.add(1n, model.byte_len(rest)), 1n)), v, 1n) == model.DOk{model.BCons{v, rest}} : model.DecodeOut};
+      %(Equal.sym(Nat, Nat.sub(model.byte_len(rest), 0n), model.byte_len(rest), nat_sub_zero(model.byte_len(rest)))) : {model.finish_run(True{}, model.decode_runs(model.encode_runs(rest), _), v, 1n) == model.DOk{model.BCons{v, rest}} : model.DecodeOut};
+      %(Equal.sym(model.DecodeOut, model.decode_runs(model.encode_runs(rest), model.byte_len(rest)), model.DOk{model.decode_flat(rest)}, rle_flat_proof(rest))) : {model.finish_run(True{}, _, v, 1n) == model.DOk{model.BCons{v, rest}} : model.DecodeOut};
+      {==}
+
+def LAWS.hdr_rle_scanline_equals_flat(bs):
+  rle_flat_proof(bs)
 
 def LAWS.hdr_rle_run_expands(n, v, rest):
   {==}
@@ -676,11 +980,63 @@ def LAWS.hdr_rle_encode_empty(n):
 # sRGB and mips
 # ===========================================================================
 
-def LAWS.srgb_8bit_roundtrip(b):
-  {==}
+def half_double(n: Nat) -> {model.half(model.double(n)) == n : Nat}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      %(half_double(np)) : {Nat.add(1n, model.half(model.double(np))) == Nat.add(1n, _) : Nat};
+      {==}
+
+def LAWS.srgb_8bit_roundtrip(b, hb):
+  half_double(b)
+
+def mip_len_formula(w: model.Dim, h: model.Dim) -> {model.mip_len(w, h) == Nat.add(1n, Nat.max(model.dim_lg(w), model.dim_lg(h))) : Nat}:
+  match w:
+    case model.DEnd{}:
+      match h:
+        case model.DEnd{}:
+          {==}
+        case model.DExt{bit, +hr}:
+          %(Equal.sym(Nat, model.mip_len(model.DEnd{}, hr), Nat.add(1n, Nat.max(model.dim_lg(model.DEnd{}), model.dim_lg(hr))), mip_len_formula(model.DEnd{}, hr))) : {Nat.add(1n, _) == Nat.add(1n, Nat.max(model.dim_lg(model.DEnd{}), model.dim_lg(model.DExt{bit, hr}))) : Nat};
+          {==}
+    case model.DExt{bit, +wr}:
+      match h:
+        case model.DEnd{}:
+          %(Equal.sym(Nat, model.mip_len(wr, model.DEnd{}), Nat.add(1n, Nat.max(model.dim_lg(wr), model.dim_lg(model.DEnd{}))), mip_len_formula(wr, model.DEnd{}))) : {Nat.add(1n, _) == Nat.add(1n, Nat.max(model.dim_lg(model.DExt{bit, wr}), model.dim_lg(model.DEnd{}))) : Nat};
+          %(Equal.sym(Nat, Nat.max(model.dim_lg(wr), 0n), model.dim_lg(wr), max_zero_r(model.dim_lg(wr)))) : {Nat.add(1n, Nat.add(1n, _)) == Nat.add(1n, Nat.max(Nat.add(1n, model.dim_lg(wr)), 0n)) : Nat};
+          %(Equal.sym(Nat, Nat.max(Nat.add(1n, model.dim_lg(wr)), 0n), Nat.add(1n, model.dim_lg(wr)), max_zero_r(Nat.add(1n, model.dim_lg(wr))))) : {Nat.add(1n, Nat.add(1n, model.dim_lg(wr))) == Nat.add(1n, _) : Nat};
+          {==}
+        case model.DExt{bit2, +hr}:
+          %(Equal.sym(Nat, model.mip_len(wr, hr), Nat.add(1n, Nat.max(model.dim_lg(wr), model.dim_lg(hr))), mip_len_formula(wr, hr))) : {Nat.add(1n, _) == Nat.add(1n, Nat.max(model.dim_lg(model.DExt{bit, wr}), model.dim_lg(model.DExt{bit2, hr}))) : Nat};
+          {==}
 
 def LAWS.mip_chain_length(w, h):
-  {==}
+  mip_len_formula(w, h)
+
+def avg2_self(c: Nat) -> {model.avg2(c, c) == c : Nat}:
+  match c:
+    case 0n:
+      {==}
+    case 1n+np:
+      %(avg2_self(np)) : {Nat.add(1n, model.avg2(np, np)) == Nat.add(1n, _) : Nat};
+      {==}
+
+def avg4_self(+c: Nat) -> {model.avg4(c, c, c, c) == c : Nat}:
+  %(Equal.sym(Nat, model.avg2(c, c), c, avg2_self(c))) : {model.avg2(_, model.avg2(c, c)) == c : Nat};
+  %(Equal.sym(Nat, model.avg2(c, c), c, avg2_self(c))) : {model.avg2(c, _) == c : Nat};
+  avg2_self(c)
+
+def mip_constant_proof(+c: Nat, levels: Nat) -> {model.const_levels(levels, c) == c : Nat}:
+  match levels:
+    case 0n:
+      {==}
+    case 1n+np:
+      %(Equal.sym(Nat, model.avg4(c, c, c, c), c, avg4_self(c))) : {model.const_levels(np, _) == c : Nat};
+      mip_constant_proof(c, np)
+
+def LAWS.mip_constant_image_stays_constant(c, levels):
+  mip_constant_proof(c, levels)
 
 def LAWS.mip_final_level_is_one_by_one(w, h):
   match w:
@@ -688,18 +1044,11 @@ def LAWS.mip_final_level_is_one_by_one(w, h):
       match h:
         case model.DEnd{}:
           {==}
-        case model.DExt{bit, hr}:
+        case model.DExt{bit, +hr}:
           LAWS.mip_final_level_is_one_by_one(model.DEnd{}, hr)
-    case model.DExt{bit, wr}:
+    case model.DExt{bit, +wr}:
       match h:
         case model.DEnd{}:
           LAWS.mip_final_level_is_one_by_one(wr, model.DEnd{})
-        case model.DExt{bit2, hr}:
+        case model.DExt{bit2, +hr}:
           LAWS.mip_final_level_is_one_by_one(wr, hr)
-
-def LAWS.mip_constant_image_stays_constant(c, levels):
-  match levels:
-    case 0n:
-      {==}
-    case 1n+np:
-      LAWS.mip_constant_image_stays_constant(c, np)

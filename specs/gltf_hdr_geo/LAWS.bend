@@ -81,22 +81,18 @@ law build_accepts_all_checks_passing:
 # ----- glTF: keyframe intervals -------------------------------------------
 
 law keyframe_interval_indices_ordered:
-  for low: Bool
-  for high: Bool
   for ts: model.TimeList
   for t: Nat
   model.le(
-    model.kf_i0(model.kf_select(low, high, ts, t)),
-    model.kf_i1(model.kf_select(low, high, ts, t))
+    model.kf_i0(model.keyframe_interval(ts, t)),
+    model.kf_i1(model.keyframe_interval(ts, t))
   )
 
 law keyframe_interval_upper_within_last:
-  for low: Bool
-  for high: Bool
   for ts: model.TimeList
   for t: Nat
   model.le(
-    model.kf_i1(model.kf_select(low, high, ts, t)),
+    model.kf_i1(model.keyframe_interval(ts, t)),
     model.last_idx(ts)
   )
 
@@ -109,38 +105,36 @@ law last_index_is_below_length:
   )
 
 law keyframe_interval_strictly_below_length:
-  for low: Bool
-  for high: Bool
   for first: Nat
   for tail: model.TimeList
   for t: Nat
   model.lt(
-    model.kf_i1(model.kf_select(low, high, model.TimesMore{first, tail}, t)),
+    model.kf_i1(model.keyframe_interval(model.TimesMore{first, tail}, t)),
     model.time_len(model.TimesMore{first, tail})
   )
 
 law keyframe_fraction_is_unit:
-  for low: Bool
-  for high: Bool
   for ts: model.TimeList
   for t: Nat
   model.le(
-    model.kf_num(model.kf_select(low, high, ts, t)),
-    model.kf_den(model.kf_select(low, high, ts, t))
+    model.kf_num(model.keyframe_interval(ts, t)),
+    model.kf_den(model.keyframe_interval(ts, t))
   )
 
 law keyframe_clamps_at_or_before_first:
   for first: Nat
   for tail: model.TimeList
   for t: Nat
-  for high: Bool
-  {model.kf_select(True{}, high, model.TimesMore{first, tail}, t) == model.Kf{0n, 0n, 0n, 1n} : model.Kf}
+  for h: model.le(t, first)
+  {model.keyframe_interval(model.TimesMore{first, tail}, t) == model.Kf{0n, 0n, 0n, 1n} : model.Kf}
 
 law keyframe_clamps_at_or_after_last:
   for first: Nat
   for tail: model.TimeList
   for t: Nat
-  {model.kf_select(False{}, True{}, model.TimesMore{first, tail}, t) == model.Kf{model.last_idx(model.TimesMore{first, tail}), model.last_idx(model.TimesMore{first, tail}), 0n, 1n} : model.Kf}
+  for hlast: model.le(model.last_time(model.TimesMore{first, tail}), t)
+  for hgt: model.lt(first, t)
+  {model.keyframe_interval(model.TimesMore{first, tail}, t) == model.Kf{model.last_idx(model.TimesMore{first, tail}), model.last_idx(model.TimesMore{first, tail}), 0n, 1n} : model.Kf}
 
 # ----- glTF: Hermite and quaternion evaluation ----------------------------
 
@@ -154,13 +148,13 @@ law hermite_left_endpoint:
   {model.hermite_scaled(0n, den, p0, m0, p1, m1, dt) == model.iscale(model.pow3(den), p0) : model.Int}
 
 law hermite_right_endpoint:
-  for den: Nat
+  for dn: Nat
   for p0: model.Int
   for m0: model.Int
   for p1: model.Int
   for m1: model.Int
   for dt: Nat
-  {model.hermite_at_end(den, p1) == model.iscale(model.pow3(den), p1) : model.Int}
+  {model.hermite_scaled(Nat.add(1n, dn), Nat.add(1n, dn), p0, m0, p1, m1, dt) == model.iscale(model.pow3(Nat.add(1n, dn)), p1) : model.Int}
 
 law slerp_left_endpoint:
   for a: model.Quat
@@ -179,10 +173,7 @@ law slerp_antipodal_same_rotation:
   for a: model.Quat
   for b: model.Quat
   for t: model.TParam
-  {model.same_rotation(
-    model.out_point(model.slerp_quat(a, b, t)),
-    model.out_point(model.slerp_quat(a, model.qneg(b), t))
-  ) == True{} : Bool}
+  {model.slerp_quat(a, b, t) == model.slerp_quat(a, model.qneg(b), t) : model.SlerpOut}
 
 law mat4_trs_antipodal_invariant:
   for tx: Nat
@@ -230,12 +221,16 @@ law hdr_zero_width_rejected:
   {model.dims_ok(0n, h) == False{} : Bool}
 
 law hdr_too_wide_rejected:
-  for hok: Bool
-  {model.dims_ok_flags(False{}, hok) == False{} : Bool}
+  for w: Nat
+  for h: Nat
+  for hw: model.lt(8192n, w)
+  {model.dims_ok(w, h) == False{} : Bool}
 
 law hdr_too_tall_rejected:
-  for wok: Bool
-  {model.dims_ok_flags(wok, False{}) == False{} : Bool}
+  for w: Nat
+  for h: Nat
+  for hh: model.lt(4096n, h)
+  {model.dims_ok(w, h) == False{} : Bool}
 
 law hdr_width_bound_accepted:
   for w: Nat
@@ -258,20 +253,21 @@ law hdr_dims_accepted:
   for hh2: model.lt(0n, h)
   {model.dims_ok(w, h) == True{} : Bool}
 
-law hdr_overflowing_run_flagged:
+law hdr_overflowing_run_rejected:
   for n: Nat
   for w: Nat
+  for v: Nat
+  for rest: model.Runs
   for h: model.lt(w, n)
-  {model.run_fits(w, n) == False{} : Bool}
+  {model.decode_runs(model.RCons{model.Run{n, v}, rest}, w) == model.DErr{} : model.DecodeOut}
 law hdr_truncated_scanline_rejected:
   for rp: Nat
   for rest: model.Runs
   {model.decode_runs(model.RNil{}, Nat.add(1n, rp)) == model.DErr{} : model.DecodeOut}
 
 law hdr_rle_scanline_equals_flat:
-  for v: Nat
-  for rest: model.Runs
-  {model.rle_decode(model.RCons{model.Run{1n, v}, rest}) == model.BCons{v, model.rle_decode(rest)} : model.Bytes}
+  for bs: model.Bytes
+  {model.decode_runs(model.encode_runs(bs), model.byte_len(bs)) == model.DOk{model.decode_flat(bs)} : model.DecodeOut}
 
 law hdr_rle_run_expands:
   for n: Nat
@@ -292,6 +288,7 @@ law hdr_rle_encode_empty:
 
 law srgb_8bit_roundtrip:
   for b: Nat
+  for hb: model.le(b, 255n)
   {model.lin_to_srgb(model.srgb_to_lin(b)) == b : Nat}
 
 law mip_chain_length:
@@ -307,4 +304,4 @@ law mip_final_level_is_one_by_one:
 law mip_constant_image_stays_constant:
   for c: Nat
   for levels: Nat
-  {model.const_levels(levels, model.ConstImg{c}) == model.ConstImg{c} : model.ConstImg}
+  {model.const_levels(levels, c) == c : Nat}

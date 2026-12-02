@@ -71,11 +71,18 @@ fn format_diagnostics(diags: &[oxc_diagnostics::OxcDiagnostic], source: &str) ->
 fn rewrite_module_exports(code: &str) -> String {
     let mut out = String::with_capacity(code.len() + 64);
     for line in code.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("export default ") {
-            out.push_str("globalThis.__widget_default = ");
-            out.push_str(rest);
+        let indent_len = line.len() - line.trim_start().len();
+        let (indent, trimmed) = line.split_at(indent_len);
+        if let Some(rest) = trimmed.strip_prefix("export default") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                out.push_str(indent);
+                out.push_str("globalThis.__widget_default =");
+                out.push_str(rest);
+            } else {
+                out.push_str(line);
+            }
         } else if let Some(rest) = trimmed.strip_prefix("export ") {
+            out.push_str(indent);
             out.push_str(rest);
         } else {
             out.push_str(line);

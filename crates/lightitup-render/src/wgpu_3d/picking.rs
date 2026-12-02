@@ -22,14 +22,21 @@ pub struct OrbitState {
 
 impl OrbitState {
     pub fn from_camera(cam: &Camera3dSpec) -> Self {
-        let dx = cam.position[0] - cam.target[0];
-        let dy = cam.position[1] - cam.target[1];
-        let dz = cam.position[2] - cam.target[2];
+        let (pos, target) = (cam.position, cam.target);
+        if !pos.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
+            return Self { target: [0.0; 3], yaw: 0.0, pitch: 0.0, distance: 5.0 };
+        }
+        let dx = pos[0] - target[0];
+        let dy = pos[1] - target[1];
+        let dz = pos[2] - target[2];
         let distance = (dx * dx + dy * dy + dz * dz).sqrt().max(0.05);
         let yaw = dx.atan2(dz);
         let pitch = (dy / distance).clamp(-1.0, 1.0).asin();
+        if !distance.is_finite() || !yaw.is_finite() || !pitch.is_finite() {
+            return Self { target: [0.0; 3], yaw: 0.0, pitch: 0.0, distance: 5.0 };
+        }
         Self {
-            target: cam.target,
+            target,
             yaw,
             pitch,
             distance,
@@ -40,14 +47,31 @@ impl OrbitState {
         if !dx.is_finite() || !dy.is_finite() {
             return;
         }
+        // Recover a previously corrupted state instead of propagating NaN.
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = 0.0;
+        }
         const SENSITIVITY: f32 = 0.008;
         self.yaw -= dx * SENSITIVITY;
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
         self.pitch = (self.pitch + dy * SENSITIVITY).clamp(-1.54, 1.54);
     }
 
     pub fn zoom(&mut self, wheel_delta: i32) {
+        // A non-finite distance would survive `.clamp`; reset it first.
+        if !self.distance.is_finite() {
+            self.distance = 5.0;
+        }
         let steps = wheel_delta as f32 / 120.0;
         self.distance = (self.distance * 0.9f32.powf(steps)).clamp(0.15, 200.0);
+        if !self.distance.is_finite() {
+            self.distance = 0.15;
+        }
     }
 
     pub fn position(&self) -> [f32; 3] {
@@ -132,7 +156,7 @@ fn ray_triangle(
     let e2 = camera::sub3(v2, v0);
     let pvec = camera::cross3(dir, e2);
     let det = camera::dot3(e1, pvec);
-    if det.abs() < 1e-7 {
+    if !det.is_finite() || det.abs() < 1e-7 {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -292,12 +316,21 @@ pub fn pick_scene_3d(
     }
 
     let cam = resolve_camera(&scene.camera, width / height, &fit_bounds, &mut dummy_diags);
+    if !camera::is_finite_m4(&cam.view_proj) {
+        return None;
+    }
     let inv_vp = mat4_inverse(&cam.view_proj);
+    if !camera::is_finite_m4(&inv_vp) {
+        return None;
+    }
 
     let nx = (x / width) * 2.0 - 1.0;
     let ny = 1.0 - (y / height) * 2.0;
     let p_near = transform_point4(&inv_vp, [nx, ny, 0.0, 1.0]);
     let p_far = transform_point4(&inv_vp, [nx, ny, 1.0, 1.0]);
+    if !p_near.iter().all(|v| v.is_finite()) || !p_far.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let ray_dir = camera::norm3(camera::sub3(p_far, p_near));
     if camera::dot3(ray_dir, ray_dir) < 0.25 {
         return None;
@@ -571,5 +604,176 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::*;
+    use lightitup_protocol::{Camera3dSpec, Instance3dSpec, Light3dSpec, Mesh3dSpec};
+
+    fn tri_scene() -> Scene3dSpec {
+        Scene3dSpec {
+            camera: Camera3dSpec { position: [0.0, 0.0, 5.0], target: [0.0; 3], fov_deg: 45.0, ..Default::default() },
+            meshes: vec![
+                Mesh3dSpec { key: Some("front".into()), primitive: "box".into(), position: [0.0, 0.0, 1.0], ..Default::default() },
+                Mesh3dSpec { key: Some("back".into()), primitive: "box".into(), position: [0.0, 0.0, -2.0], ..Default::default() },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ray_triangle_hits_forward_and_misses_reversed() {
+        let (v0, v1, v2) = ([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]);
+        let centroid = [0.5, 0.5, 0.0];
+        let orig = [0.5, 0.5, 5.0];
+        let dir = [0.0, 0.0, -1.0];
+        let (t, n) = ray_triangle(orig, dir, v0, v1, v2).expect("forward ray hits");
+        assert!((t - 5.0).abs() < 1e-4, "t={t}");
+        assert!(camera::dot3(n, n).is_finite());
+        assert!(ray_triangle(orig, [0.0, 0.0, 1.0], v0, v1, v2).is_none(), "reversed ray must miss");
+        assert!(ray_triangle(orig, dir, v0, v1, v2).is_some());
+        // Degenerate (zero-area) and non-finite triangles never produce hits.
+        assert!(ray_triangle(orig, dir, v0, v0, v0).is_none());
+        assert!(ray_triangle(orig, dir, [f32::NAN; 3], v1, v2).is_none());
+        assert!(ray_triangle([f32::NAN; 3], dir, v0, v1, v2).is_none());
+        let _ = centroid;
+    }
+
+    #[test]
+    fn ray_aabb_never_false_culls_valid_triangles() {
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 1.0, 1.0],
+            [-1.5, 0.5, 1.0],
+        ];
+        for &v0 in &verts {
+            for &v1 in &verts {
+                for &v2 in &verts {
+                    let area = camera::cross3(camera::sub3(v1, v0), camera::sub3(v2, v0));
+                    if camera::dot3(area, area) < 1e-4 {
+                        continue;
+                    }
+                    let t3 = 1.0 / 3.0;
+                    let centroid = [
+                        (v0[0] + v1[0] + v2[0]) * t3,
+                        (v0[1] + v1[1] + v2[1]) * t3,
+                        (v0[2] + v1[2] + v2[2]) * t3,
+                    ];
+                    let n = camera::norm3(area);
+                    let orig = [centroid[0] + n[0] * 4.0, centroid[1] + n[1] * 4.0, centroid[2] + n[2] * 4.0];
+                    let dir = camera::norm3(camera::sub3(centroid, orig));
+                    if let Some((t, _)) = ray_triangle(orig, dir, v0, v1, v2) {
+                        let aabb = Aabb::from_points([v0, v1, v2]).unwrap();
+                        assert!(ray_aabb(orig, dir, &aabb, t + 1e-3), "AABB culled a valid hit at t={t}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orbit_state_survives_non_finite_inputs_and_clamps() {
+        let bad = Camera3dSpec {
+            position: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            target: [f32::NAN; 3],
+            ..Default::default()
+        };
+        let mut o = OrbitState::from_camera(&bad);
+        assert!(o.distance.is_finite() && o.yaw.is_finite() && o.pitch.is_finite(), "{o:?}");
+
+        let before = o;
+        o.drag(f32::NAN, 1.0);
+        assert_eq!(o, before, "NaN drag is not a no-op");
+        o.drag(1.0, f32::INFINITY);
+        assert_eq!(o, before, "Inf drag is not a no-op");
+
+        o.drag(0.0, 1e9);
+        assert!(o.pitch >= -1.54 && o.pitch <= 1.54, "pitch {} left range", o.pitch);
+        o.drag(0.0, -1e9);
+        assert!(o.pitch >= -1.54 && o.pitch <= 1.54);
+
+        let mut far = OrbitState { distance: 1e9, ..o };
+        far.zoom(0);
+        assert!(far.distance <= 200.0 && far.distance >= 0.15);
+        let mut near = OrbitState { distance: 0.0, ..o };
+        near.zoom(0);
+        assert!(near.distance >= 0.15);
+        let mut nan = OrbitState { distance: f32::NAN, yaw: f32::NAN, pitch: f32::NAN, target: [0.0; 3] };
+        nan.drag(5.0, 5.0);
+        nan.zoom(1200);
+        assert!(nan.distance.is_finite() && nan.yaw.is_finite() && nan.pitch.is_finite(), "{nan:?}");
+    }
+
+    #[test]
+    fn orbit_round_trips_camera_position() {
+        let cases = [
+            ([0.0, 0.0, 4.0], [0.0; 3]),
+            ([3.0, -2.5, 1.5], [1.0, 0.5, -0.5]),
+            ([-6.0, 7.0, -8.0], [2.0, -1.0, 3.0]),
+        ];
+        for (position, target) in cases {
+            let cam = Camera3dSpec { position, target, ..Default::default() };
+            let o = OrbitState::from_camera(&cam);
+            let p = o.position();
+            for k in 0..3 {
+                assert!((p[k] - position[k]).abs() < 1e-2, "round-trip {p:?} vs {position:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn picks_closest_across_instances_and_skips_wireframe() {
+        let s = tri_scene();
+        let hit = pick_scene_3d(&s, 200.0, 200.0, 100.0, 100.0).expect("center hit");
+        assert_eq!(hit.key.as_deref(), Some("front"));
+        assert_eq!(hit.mesh_index, 0);
+        assert!(hit.distance.is_finite() && hit.distance > 0.0);
+
+        let inst = Scene3dSpec {
+            camera: lightitup_protocol::Camera3dSpec {
+                kind: lightitup_protocol::CameraKind::Orthographic,
+                position: [0.0, 0.0, 5.0],
+                target: [0.0; 3],
+                ortho_height: 4.0,
+                ..Default::default()
+            },
+            meshes: vec![Mesh3dSpec {
+                key: Some("cubes".into()),
+                primitive: "box".into(),
+                instances: vec![
+                    Instance3dSpec { position: [-2.0, 0.0, 0.0], ..Default::default() },
+                    Instance3dSpec { position: [1.5, 0.0, 0.0], ..Default::default() },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let hit = pick_scene_3d(&inst, 200.0, 200.0, 150.0, 100.0).expect("right instance hit");
+        assert_eq!(hit.instance_index, Some(1), "closest instance must win");
+        assert!(hit.point[0] >= 0.99);
+
+        let mut wire = tri_scene();
+        for m in &mut wire.meshes {
+            m.wireframe = true;
+        }
+        assert!(pick_scene_3d(&wire, 200.0, 200.0, 100.0, 100.0).is_none(), "wireframe meshes must be skipped");
+
+        let mut nan_cam = tri_scene();
+        nan_cam.camera.position = [f32::NAN; 3];
+        if let Some(hit) = pick_scene_3d(&nan_cam, 200.0, 200.0, 100.0, 100.0) {
+            assert!(hit.distance.is_finite() && hit.point.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn light_specs_do_not_disturb_picking() {
+        let mut s = tri_scene();
+        s.lights = vec![Light3dSpec { kind: lightitup_protocol::LightKind::Spot, angle_deg: f32::NAN, ..Default::default() }];
+        assert!(pick_scene_3d(&s, 200.0, 200.0, 100.0, 100.0).is_some());
     }
 }

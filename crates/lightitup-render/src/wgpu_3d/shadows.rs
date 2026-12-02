@@ -9,9 +9,18 @@ pub(crate) const MAX_SHADOW_CASTERS: usize = 2;
 
 /// View-projection (WebGPU depth 0..1) for a shadow-casting light covering `bounds`.
 pub(crate) fn light_view_proj(light: &Light3dSpec, bounds: Aabb) -> M4 {
+    let finite3 = |v: [f32; 3]| v.iter().all(|x| x.is_finite());
+    let bounds = if finite3(bounds.min) && finite3(bounds.max) {
+        bounds
+    } else {
+        Aabb { min: [-1.0; 3], max: [1.0; 3] }
+    };
+    let light_pos = if finite3(light.position) { light.position } else { [0.0, 5.0, 0.0] };
+    let light_target = if finite3(light.target) { light.target } else { [0.0; 3] };
+    let angle_deg = if light.angle_deg.is_finite() { light.angle_deg } else { 45.0 };
     let dir = {
-        let d = sub3(light.target, light.position);
-        if dot3(d, d) < 1e-12 { [0.0, -1.0, 0.0] } else { norm3(d) }
+        let d = sub3(light_target, light_pos);
+        if !finite3(d) || dot3(d, d) < 1e-12 { [0.0, -1.0, 0.0] } else { norm3(d) }
     };
     let center = [
         (bounds.min[0] + bounds.max[0]) * 0.5,
@@ -20,7 +29,7 @@ pub(crate) fn light_view_proj(light: &Light3dSpec, bounds: Aabb) -> M4 {
     ];
     let radius = (dot3(sub3(bounds.max, bounds.min), sub3(bounds.max, bounds.min))).sqrt().max(1e-3) * 0.5;
     let eye = match light.kind {
-        LightKind::Spot => light.position,
+        LightKind::Spot => light_pos,
         _ => [center[0] - dir[0] * radius * 2.0, center[1] - dir[1] * radius * 2.0, center[2] - dir[2] * radius * 2.0],
     };
     let view = look_dir(eye, dir);
@@ -41,7 +50,7 @@ pub(crate) fn light_view_proj(light: &Light3dSpec, bounds: Aabb) -> M4 {
         LightKind::Spot => {
             // View space looks down −Z; farthest corner sets the far plane.
             let far = (-ls.min[2]).max(0.2) * 1.05;
-            let fov = (light.angle_deg.clamp(0.5, 89.0) * 2.0).to_radians();
+            let fov = (angle_deg.clamp(0.5, 89.0) * 2.0).to_radians();
             perspective(fov, 1.0, 0.05, far)
         }
         _ => {
@@ -274,5 +283,107 @@ mod tests {
                 prop_assert!(is_finite_m4(&vp));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::super::camera::is_finite_m4;
+    use super::super::tests::gpu;
+    use super::*;
+    use lightitup_protocol::{Camera3dSpec, Mesh3dSpec, Scene3dSpec, ToneMapping};
+
+    fn ndc(m: &M4, p: [f32; 3]) -> [f32; 3] {
+        let c = [
+            m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+            m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+            m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+            m[0][3] * p[0] + m[1][3] * p[1] + m[2][3] * p[2] + m[3][3],
+        ];
+        [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
+    }
+
+    #[test]
+    fn directional_ortho_maps_all_corners_into_ndc() {
+        let bounds = [
+            Aabb { min: [-2.0, 0.0, -1.0], max: [2.0, 1.0, 1.0] },
+            Aabb { min: [3.0, -3.0, 2.0], max: [5.0, -1.0, 4.0] },
+            Aabb { min: [-10.0, -10.0, -10.0], max: [10.0, 10.0, 10.0] },
+            Aabb { min: [0.0; 3], max: [0.01; 3] },
+        ];
+        let lights = [
+            Light3dSpec { position: [3.0, 5.0, 1.0], ..Default::default() },
+            Light3dSpec { position: [-4.0, 9.0, -7.0], target: [1.0, 0.5, 2.0], ..Default::default() },
+            Light3dSpec { position: [0.0, 10.0, 0.0], target: [0.0, -1.0, 0.0], ..Default::default() },
+        ];
+        for b in bounds {
+            for l in &lights {
+                let vp = light_view_proj(l, b);
+                assert!(is_finite_m4(&vp), "non-finite directional view-proj");
+                for i in 0..8 {
+                    let p = [
+                        if i & 1 == 0 { b.min[0] } else { b.max[0] },
+                        if i & 2 == 0 { b.min[1] } else { b.max[1] },
+                        if i & 4 == 0 { b.min[2] } else { b.max[2] },
+                    ];
+                    let n = ndc(&vp, p);
+                    assert!(
+                        n[0].abs() <= 1.02 && n[1].abs() <= 1.02 && (-0.01..=1.01).contains(&n[2]),
+                        "corner {p:?} outside NDC: {n:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spot_projection_is_finite_for_every_angle() {
+        let bounds = Aabb { min: [-2.0, 0.0, -1.0], max: [2.0, 1.0, 1.0] };
+        for angle in [0.0, 0.5, 1.0, 45.0, 89.0, 90.0, 120.0, 179.0, 180.0] {
+            for pos in [[0.0, 5.0, 3.0], [-8.0, 12.0, -4.0], [0.0, 50.0, 0.0]] {
+                let l = Light3dSpec {
+                    kind: LightKind::Spot,
+                    position: pos,
+                    target: [0.0, 0.0, 0.0],
+                    angle_deg: angle,
+                    ..Default::default()
+                };
+                assert!(is_finite_m4(&light_view_proj(&l, bounds)), "spot angle {angle} leaked a non-finite matrix");
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_light_inputs_still_project_finitely() {
+        let l = Light3dSpec {
+            kind: LightKind::Spot,
+            position: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            target: [f32::NAN; 3],
+            angle_deg: f32::NAN,
+            ..Default::default()
+        };
+        let bounds = Aabb { min: [f32::NAN; 3], max: [f32::INFINITY; 3] };
+        assert!(is_finite_m4(&light_view_proj(&l, bounds)));
+
+        let l = Light3dSpec { position: [f32::NAN; 3], target: [f32::INFINITY; 3], ..Default::default() };
+        assert!(is_finite_m4(&light_view_proj(&l, Aabb { min: [-1.0; 3], max: [1.0; 3] })));
+    }
+
+    #[test]
+    fn directional_shadow_caster_still_renders_finite() {
+        let Some(mut r) = gpu() else { return };
+        let scene = Scene3dSpec {
+            camera: Camera3dSpec { position: [0.0, 6.0, 0.01], fov_deg: 40.0, ..Default::default() },
+            ambient_intensity: 0.5,
+            lights: vec![Light3dSpec { position: [3.0, 5.0, 0.0], intensity: 3.0, cast_shadow: true, ..Default::default() }],
+            meshes: vec![
+                Mesh3dSpec { primitive: "box".into(), position: [0.0, 0.25, 0.0], scale: [0.5; 3], cast_shadow: true, ..Default::default() },
+                Mesh3dSpec { primitive: "plane".into(), rotation_deg: [-90.0, 0.0, 0.0], width: Some(4.0), height: Some(4.0), receive_shadow: true, cast_shadow: true, ..Default::default() },
+            ],
+            tone_mapping: ToneMapping::None,
+            ..Default::default()
+        };
+        let out = r.render_scene(&scene, 64, 64).expect("render");
+        assert!(super::super::tests::noisy(&out.diagnostics).is_empty(), "{:?}", out.diagnostics);
     }
 }

@@ -69,6 +69,9 @@ pub fn parse_svg_path_data(d: &str) -> ParsedSvgPath {
                 segments.push(PathSegment::Close);
                 cx = sx;
                 cy = sy;
+                // A close is not a cubic/quadratic, so a following S/T must
+                // reflect the current point, not the pre-close control point.
+                prev_cmd = cmd;
                 continue;
             }
         }

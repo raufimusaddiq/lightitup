@@ -310,6 +310,8 @@ def all_inside_monotone_right(
   match ps:
     case model.PNil{}:
       Unit{}
+    case model.POne{p}:
+      join_preserves_right(p, a, b, h)
     case model.PCons{p, rest}:
       (h1, h2) = h
       (
@@ -321,6 +323,8 @@ def sound_list(ps: model.PtList) -> model.sound(model.list_box(ps)):
   match ps:
     case model.PNil{}:
       (Unit{}, Unit{})
+    case model.POne{p}:
+      bbox_pt_sound(p)
     case model.PCons{+p, +rest}:
       join_sound(model.bbox_pt(p), model.list_box(rest), bbox_pt_sound(p), sound_list(rest))
 
@@ -328,6 +332,8 @@ def contains_list(ps: model.PtList) -> model.all_inside(ps, model.list_box(ps)):
   match ps:
     case model.PNil{}:
       Unit{}
+    case model.POne{p}:
+      inside_pt_self(p)
     case model.PCons{+p, +rest}:
       (
         join_preserves_left(p, model.bbox_pt(p), model.list_box(rest), inside_pt_self(p)),
@@ -390,17 +396,13 @@ def LAWS.fit_y_stays_inside_dest(y, dst, scale):
 # Spring integrator
 # ===========================================================================
 
-def LAWS.spring_fixed_point_preserved(v):
+def LAWS.spring_fixed_point_preserved(t):
   {==}
 
-def LAWS.spring_fixed_point_inactive(v):
-  match v:
-    case 0n:
-      {==}
-    case 1n+vp:
-      LAWS.spring_fixed_point_inactive(vp)
+def LAWS.spring_fixed_point_inactive(t):
+  {==}
 
-def LAWS.spring_translation_equivariant(v, u, t, c):
+def LAWS.spring_translation_equivariant(t, d, u, c):
   {==}
 
 def LAWS.recover_velocity_zero(v, t):
@@ -424,7 +426,7 @@ def LAWS.recover_value_target_or_zero(v, t):
 def LAWS.recover_returns_inactive(v, t):
   match t:
     case model.NFin{m}:
-      LAWS.spring_fixed_point_inactive(m)
+      {==}
     case model.NNaN{}:
       {==}
     case model.NInf{}:
@@ -472,11 +474,23 @@ def LAWS.opacity_clamped(n):
     clamp01_le_one(n)
   )
 
-def LAWS.width_nonnegative(n):
-  nat_zero_le(n)
+def LAWS.width_nonnegative(a):
+  match a:
+    case model.IZero{}:
+      {==}
+    case model.IPos{n}:
+      {==}
+    case model.INeg{n}:
+      {==}
 
-def LAWS.height_nonnegative(n):
-  nat_zero_le(n)
+def LAWS.height_nonnegative(a):
+  match a:
+    case model.IZero{}:
+      {==}
+    case model.IPos{n}:
+      {==}
+    case model.INeg{n}:
+      {==}
 
 def LAWS.bg_rgba_clamped(c):
   match c:

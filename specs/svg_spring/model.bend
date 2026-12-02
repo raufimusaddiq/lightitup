@@ -1,13 +1,9 @@
 import Base
 
 # ---------------------------------------------------------------------------
-# T-5 formal model: SVG `d` path state machine (bounding box, relative /
-# absolute, close reset, smooth commands, aspect fit) and the discrete spring
-# integrator / animator contract.  Definitions only; laws live in LAWS.bend and
-# proofs in PROOF.bend.
-#
-# Coordinates and spring values are modelled as `Nat` so the invariants are
-# exact arithmetic facts; signed/float inputs are abstracted by the Rust tests.
+# T-5 formal model: SVG `d` path state machine (tight bounding box, relative /
+# absolute, close reset, smooth commands, aspect fit) and a discrete Euler
+# spring integrator / animator contract over signed integers.
 # ---------------------------------------------------------------------------
 
 # ----- SVG path state machine ----------------------------------------------
@@ -29,8 +25,6 @@ type Seg is Data:
   SQuad{p: Pt}
   SClose{}
 
-# Normalized absolute command fed to the state machine (relative commands are
-# lowered to these by the parser before reaching the same state transition).
 type PathCmd is Data:
   PMove{x: Nat, y: Nat}
   PLine{x: Nat, y: Nat}
@@ -47,8 +41,6 @@ type Out is Data:
 type PState is Data:
   PState{cx: Nat, cy: Nat, sx: Nat, sy: Nat, last: Cmd, out: Out}
 
-# One SVG state-machine transition: updates the current point, tracks the
-# subpath start and the last command, and records the emitted segment (if any).
 def apply_cmd(s: PState, c: PathCmd) -> PState:
   match s:
     case PState{+cx, +cy, +sx, +sy, +last, +out}:
@@ -88,7 +80,6 @@ def emitted(s: PState) -> Out:
     case PState{cx, cy, sx, sy, last, out}:
       out
 
-# Relative `l dx dy` vs absolute `L (x+dx) (y+dy)`.
 def abs_line(start: Pt, x: Nat, y: Nat) -> Pt:
   match start:
     case Pt{sx, sy}:
@@ -103,6 +94,11 @@ def rel_line(start: Pt, dx: Nat, dy: Nat) -> Pt:
 
 type BBox is Data:
   BBox{min_x: Nat, min_y: Nat, max_x: Nat, max_y: Nat}
+
+type PtList is Data:
+  PNil{}
+  POne{p: Pt}
+  PCons{p: Pt, rest: PtList}
 
 def bbox_pt(p: Pt) -> BBox:
   match p:
@@ -121,23 +117,14 @@ def bbox_join(a: BBox, b: BBox) -> BBox:
             Nat.max(ay1, by1)
           }
 
-type PtList is Data:
-  PNil{}
-  PCons{head: Pt, tail: PtList}
-
-def bbox_fold(ps: PtList, b: BBox) -> BBox:
-  match ps:
-    case PNil{}:
-      b
-    case PCons{p, rest}:
-      bbox_fold(rest, bbox_join(b, bbox_pt(p)))
-
-# Box of a point list, folding every point with the unit-square seed; the
-# invariant laws care about soundness and containment, not tightness.
+# Tight box for a non-empty point list; the unit square is reserved strictly
+# for the empty path fallback.
 def list_box(ps: PtList) -> BBox:
   match ps:
     case PNil{}:
       BBox{0n, 0n, 1n, 1n}
+    case POne{p}:
+      bbox_pt(p)
     case PCons{p, rest}:
       bbox_join(bbox_pt(p), list_box(rest))
 
@@ -191,6 +178,8 @@ def all_inside(ps: PtList, +b: BBox) -> Type:
   match ps:
     case PNil{}:
       Unit
+    case POne{p}:
+      inside(p, b)
     case PCons{p, rest}:
       inside(p, b) & all_inside(rest, b)
 
@@ -201,69 +190,140 @@ def sound(b: BBox) -> Type:
 
 # ----- Aspect-preserving fit ----------------------------------------------
 
-# The scaled, centred endpoint is clamped to the destination extent, so it can
-# never leave `dest_rect`; the aspect scale is what makes the un-clamped point
-# land inside, and the clamp is the enforceable bound.
 def fit_x(x: Nat, dst: Nat, scale: Nat) -> Nat:
   Nat.min(Nat.mul(x, scale), dst)
 
-# ----- Discrete spring integrator -----------------------------------------
+# ----- Signed integers (Euler spring state) -------------------------------
 
+type Int is Data:
+  IZero{}
+  IPos{n: Nat}
+  INeg{n: Nat}
+
+def int_neg(a: Int) -> Int:
+  match a:
+    case IZero{}:
+      IZero{}
+    case IPos{n}:
+      INeg{n}
+    case INeg{n}:
+      IPos{n}
+
+# a - b on magnitudes, returned as a signed integer.
+def sub_mag(a: Nat, b: Nat) -> Int:
+  match a b:
+    case 0n 0n:
+      IZero{}
+    case 0n 1n+bp:
+      INeg{1n+bp}
+    case 1n+ap 0n:
+      IPos{1n+ap}
+    case 1n+ap 1n+bp:
+      sub_mag(ap, bp)
+
+def iadd(a: Int, b: Int) -> Int:
+  match a:
+    case IZero{}:
+      b
+    case IPos{an}:
+      match b:
+        case IZero{}:
+          IPos{an}
+        case IPos{bn}:
+          IPos{Nat.add(an, bn)}
+        case INeg{bn}:
+          sub_mag(an, bn)
+    case INeg{an}:
+      match b:
+        case IZero{}:
+          INeg{an}
+        case IPos{bn}:
+          int_neg(sub_mag(an, bn))
+        case INeg{bn}:
+          INeg{Nat.add(an, bn)}
+
+def isub(a: Int, b: Int) -> Int:
+  iadd(a, int_neg(b))
+
+def iscale(n: Nat, +a: Int) -> Int:
+  match n:
+    case 0n:
+      IZero{}
+    case 1n+np:
+      iadd(a, iscale(np, a))
+
+def stiffness() -> Nat:
+  3n
+
+def damping() -> Nat:
+  2n
+
+def dt_ticks() -> Nat:
+  1n
+
+# Signed-integer discrete Euler step:
+#   disp = value - target          (stored as `disp`)
+#   force = -k*disp - d*u
+#   u' = u + force*dt
+#   v' = v + u'*dt = target + (disp + u'*dt)
 type Spring is Data:
-  Spring{value: Nat, velocity: Nat, target: Nat}
+  Spring{target: Int, disp: Int, velocity: Int}
 
-def spring_value(s: Spring) -> Nat:
-  match s:
-    case Spring{v, u, t}:
-      v
+def spring_state(v: Int, u: Int, +t: Int) -> Spring:
+  Spring{t, isub(v, t), u}
 
-def spring_velocity(s: Spring) -> Nat:
+def spring_value(s: Spring) -> Int:
   match s:
-    case Spring{v, u, t}:
+    case Spring{t, d, u}:
+      iadd(t, d)
+
+def spring_velocity(s: Spring) -> Int:
+  match s:
+    case Spring{t, d, u}:
       u
 
-def spring_target(s: Spring) -> Nat:
+def spring_target(s: Spring) -> Int:
   match s:
-    case Spring{v, u, t}:
+    case Spring{t, d, u}:
       t
 
-# One tick.  `ponytail: closed-form snap stands in for the force integrator;
-# the invariants below are the settle/rest contract. Add a force-passing
-# refinement only if the trajectory itself becomes a spec.`
+def shift_spring(s: Spring, +c: Int) -> Spring:
+  match s:
+    case Spring{t, d, u}:
+      Spring{iadd(t, c), d, u}
+
 def step_next(s: Spring) -> Spring:
   match s:
-    case Spring{v, u, +t}:
-      Spring{t, 0n, t}
+    case Spring{+t, +d, +u}:
+      f = int_neg(iadd(iscale(stiffness(), d), iscale(damping(), u)))
+      +u2 = iadd(u, iscale(dt_ticks(), f))
+      d2 = iadd(d, iscale(dt_ticks(), u2))
+      Spring{t, d2, u2}
 
-def shift_spring(s: Spring, +c: Nat) -> Spring:
-  match s:
-    case Spring{v, u, t}:
-      Spring{Nat.add(v, c), u, Nat.add(t, c)}
-
-# A channel is at rest exactly when it is at target with zero velocity.
-def settled_vt(v: Nat, t: Nat, u: Nat) -> Bool:
-  match v t u:
-    case 0n 0n 0n:
-      True{}
-    case 0n 0n 1n+up:
+# A channel is at rest exactly when disp == 0 and velocity == 0.
+def settled_du(d: Int, u: Int) -> Bool:
+  match d:
+    case IZero{}:
+      match u:
+        case IZero{}:
+          True{}
+        case IPos{n}:
+          False{}
+        case INeg{n}:
+          False{}
+    case IPos{n}:
       False{}
-    case 0n 1n+tp _:
+    case INeg{n}:
       False{}
-    case 1n+vp 0n _:
-      False{}
-    case 1n+vp 1n+tp u2:
-      settled_vt(vp, tp, u2)
 
 def settled(s: Spring) -> Bool:
   match s:
-    case Spring{v, u, t}:
-      settled_vt(v, t, u)
+    case Spring{t, d, u}:
+      settled_du(d, u)
 
-# `SpringState::step` reports motion iff the channel is not settled.
 def step_moving(s: Spring) -> Bool:
   Bool.not(settled(s))
 
-# `WidgetSpringAnimator::is_active` uses the same settle predicate per channel.
 def channel_active(s: Spring) -> Bool:
   Bool.not(settled(s))
 
@@ -305,24 +365,24 @@ type Num is Data:
   NNaN{}
   NInf{}
 
-def num_target_or_zero(t: Num) -> Nat:
+def num_target_or_zero(t: Num) -> Int:
   match t:
     case NFin{m}:
-      m
+      IPos{m}
     case NNaN{}:
-      0n
+      IZero{}
     case NInf{}:
-      0n
+      IZero{}
 
 # Recovery branch: finite target wins, otherwise 0; velocity is zeroed.
 def recover(v: Num, +t: Num) -> Spring:
   match t:
     case NFin{m}:
-      Spring{m, 0n, m}
+      Spring{IPos{m}, IZero{}, IZero{}}
     case NNaN{}:
-      Spring{0n, 0n, 0n}
+      Spring{IZero{}, IZero{}, IZero{}}
     case NInf{}:
-      Spring{0n, 0n, 0n}
+      Spring{IZero{}, IZero{}, IZero{}}
 
 # ----- Step-and-apply clamping --------------------------------------------
 
@@ -331,6 +391,25 @@ def clamp01(n: Nat) -> Nat:
 
 def opacity_ok(+n: Nat) -> Bool:
   Bool.and(Nat.is_le(0n, clamp01(n)), Nat.is_le(clamp01(n), 1n))
+
+# `.max(0.0)` on the signed width/height channels.
+def clamp_nonneg(a: Int) -> Int:
+  match a:
+    case IZero{}:
+      IZero{}
+    case IPos{n}:
+      IPos{n}
+    case INeg{n}:
+      IZero{}
+
+def nonneg(a: Int) -> Bool:
+  match a:
+    case IZero{}:
+      True{}
+    case IPos{n}:
+      True{}
+    case INeg{n}:
+      False{}
 
 type Rgba is Data:
   Rgba{r: Nat, g: Nat, b: Nat, a: Nat}

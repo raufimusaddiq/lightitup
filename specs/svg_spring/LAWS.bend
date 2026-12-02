@@ -82,31 +82,33 @@ law fit_y_stays_inside_dest:
 # ----- Spring integrator ---------------------------------------------------
 
 law spring_fixed_point_preserved:
-  for v: Nat
-  {model.step_next(model.Spring{v, 0n, v}) == model.Spring{v, 0n, v} : model.Spring}
+  for t: model.Int
+  {model.step_next(model.Spring{t, model.IZero{}, model.IZero{}}) == model.Spring{t, model.IZero{}, model.IZero{}} : model.Spring}
 
 law spring_fixed_point_inactive:
-  for v: Nat
-  {model.step_moving(model.Spring{v, 0n, v}) == False{} : Bool}
+  for t: model.Int
+  {model.step_moving(model.Spring{t, model.IZero{}, model.IZero{}}) == False{} : Bool}
 
+# Shifting target (and hence value, which is target + disp) by +c leaves the
+# signed displacement and velocity unchanged; the stepped target shifts by +c.
 law spring_translation_equivariant:
-  for v: Nat
-  for u: Nat
-  for t: Nat
-  for c: Nat
-  {model.step_next(model.shift_spring(model.Spring{v, u, t}, c)) == model.shift_spring(model.step_next(model.Spring{v, u, t}), c) : model.Spring}
+  for t: model.Int
+  for d: model.Int
+  for u: model.Int
+  for c: model.Int
+  {model.step_next(model.Spring{model.iadd(t, c), d, u}) == model.shift_spring(model.step_next(model.Spring{t, d, u}), c) : model.Spring}
 
 # ----- Non-finite recovery -------------------------------------------------
 
 law recover_velocity_zero:
   for v: model.Num
   for t: model.Num
-  {model.spring_velocity(model.recover(v, t)) == 0n : Nat}
+  {model.spring_velocity(model.recover(v, t)) == model.IZero{} : model.Int}
 
 law recover_value_target_or_zero:
   for v: model.Num
   for t: model.Num
-  {model.spring_value(model.recover(v, t)) == model.num_target_or_zero(t) : Nat}
+  {model.spring_value(model.recover(v, t)) == model.num_target_or_zero(t) : model.Int}
 
 law recover_returns_inactive:
   for v: model.Num
@@ -130,12 +132,12 @@ law opacity_clamped:
   {model.opacity_ok(n) == True{} : Bool}
 
 law width_nonnegative:
-  for n: Nat
-  {Nat.is_le(0n, n) == True{} : Bool}
+  for a: model.Int
+  {model.nonneg(model.clamp_nonneg(a)) == True{} : Bool}
 
 law height_nonnegative:
-  for n: Nat
-  {Nat.is_le(0n, n) == True{} : Bool}
+  for a: model.Int
+  {model.nonneg(model.clamp_nonneg(a)) == True{} : Bool}
 
 law bg_rgba_clamped:
   for c: model.Rgba

@@ -141,6 +141,24 @@ fn smooth_relative_quadratic_reflects_and_emits() {
     );
 }
 
+#[test]
+fn smooth_after_close_uses_current_point_not_pre_close_control() {
+    // C builds a control point, then Z resets to the subpath start. The
+    // following S must reflect the current point (0,0), not C's control.
+    let p = parse_svg_path_data("M 0 0 C 10 0 20 10 30 10 Z S 40 20 50 20");
+    assert_eq!(
+        p.segments.last(),
+        Some(&PathSegment::CubicTo(0.0, 0.0, 40.0, 20.0, 50.0, 20.0))
+    );
+
+    // Same for Q then Z then T.
+    let p = parse_svg_path_data("M 0 0 Q 10 0 20 0 Z T 30 0");
+    assert_eq!(
+        p.segments.last(),
+        Some(&PathSegment::QuadTo(0.0, 0.0, 30.0, 0.0))
+    );
+}
+
 // --- bounding box + empty fallback ---------------------------------------
 
 #[test]

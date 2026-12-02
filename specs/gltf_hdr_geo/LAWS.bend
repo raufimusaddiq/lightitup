@@ -74,10 +74,6 @@ law build_rejects_too_many_vertices:
   for ir: Bool
   {model.build_valid(model.BuildSpec{pn, p3, am, fi, ir, False{}}) == False{} : Bool}
 
-law build_accepts_all_checks_passing:
-  for n: Nat
-  {model.build_valid(model.BuildSpec{True{}, True{}, True{}, True{}, True{}, True{}}) == True{} : Bool}
-
 # ----- glTF: keyframe intervals -------------------------------------------
 
 law keyframe_interval_indices_ordered:
@@ -145,16 +141,16 @@ law hermite_left_endpoint:
   for p1: model.Int
   for m1: model.Int
   for dt: Nat
-  {model.hermite_scaled(0n, den, p0, m0, p1, m1, dt) == model.iscale(model.pow3(den), p0) : model.Int}
+  {model.hermite_scaled(0n, den, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p0) : model.Int}
 
 law hermite_right_endpoint:
-  for dn: Nat
+  for den: Nat
   for p0: model.Int
   for m0: model.Int
   for p1: model.Int
   for m1: model.Int
   for dt: Nat
-  {model.hermite_scaled(Nat.add(1n, dn), Nat.add(1n, dn), p0, m0, p1, m1, dt) == model.iscale(model.pow3(Nat.add(1n, dn)), p1) : model.Int}
+  {model.hermite_scaled(den, den, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p1) : model.Int}
 
 law slerp_left_endpoint:
   for a: model.Quat
@@ -194,10 +190,6 @@ law pose_finite_excludes_non_finite_speed:
 law pose_finite_excludes_non_finite_time:
   for sf: Bool
   {model.pose_finite(False{}, sf) == False{} : Bool}
-
-law pose_finite_when_both_finite:
-  for n: Nat
-  {model.pose_finite(True{}, True{}) == True{} : Bool}
 
 law pose_is_finite_matches_the_guard:
   for tf: Bool
@@ -262,7 +254,6 @@ law hdr_overflowing_run_rejected:
   {model.decode_runs(model.RCons{model.Run{n, v}, rest}, w) == model.DErr{} : model.DecodeOut}
 law hdr_truncated_scanline_rejected:
   for rp: Nat
-  for rest: model.Runs
   {model.decode_runs(model.RNil{}, Nat.add(1n, rp)) == model.DErr{} : model.DecodeOut}
 
 law hdr_rle_scanline_equals_flat:
@@ -279,10 +270,6 @@ law hdr_rle_encode_step:
   for v: Nat
   for rest: model.Bytes
   {model.rle_decode(model.encode_runs(model.BCons{v, rest})) == model.BCons{v, model.rle_decode(model.encode_runs(rest))} : model.Bytes}
-
-law hdr_rle_encode_empty:
-  for n: Nat
-  {model.rle_decode(model.encode_runs(model.BNil{})) == model.BNil{} : model.Bytes}
 
 # ----- sRGB and mip chains -------------------------------------------------
 

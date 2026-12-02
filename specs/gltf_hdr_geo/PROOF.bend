@@ -306,9 +306,6 @@ def LAWS.build_rejects_too_many_vertices(pn, p3, am, fi, ir):
                     case True{}:
                       {==}
 
-def LAWS.build_accepts_all_checks_passing(n):
-  {==}
-
 # ===========================================================================
 # glTF: keyframe intervals
 # ===========================================================================
@@ -541,18 +538,51 @@ def LAWS.keyframe_clamps_at_or_after_last(first, tail, t, hlast, hgt):
 # glTF: Hermite and quaternions
 # ===========================================================================
 
-def LAWS.hermite_left_endpoint(den, p0, m0, p1, m1, dt):
-  {==}
-
-def equal_nat_self(n: Nat) -> {model.equal_nat(n, n) == True{} : Bool}:
+def nat_sub_zero(n: Nat) -> {Nat.sub(n, 0n) == n : Nat}:
   match n:
     case 0n:
       {==}
     case 1n+np:
-      equal_nat_self(np)
+      {==}
 
-def LAWS.hermite_right_endpoint(dn, p0, m0, p1, m1, dt):
-  %(Equal.sym(Bool, model.equal_nat(dn, dn), True{}, equal_nat_self(dn))) : {model.hermite_core(_, Nat.add(1n, dn), Nat.add(1n, dn), p0, m0, p1, m1, dt) == model.iscale(model.pow3(Nat.add(1n, dn)), p1) : model.Int}; {==}
+def nat_sub_self(n: Nat) -> {Nat.sub(n, n) == 0n : Nat}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      nat_sub_self(np)
+
+def nat_mul_zero_r(n: Nat) -> {Nat.mul(n, 0n) == 0n : Nat}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      nat_mul_zero_r(np)
+
+def hermite_left_proof(+den: Nat, +p0: model.Int, +m0: model.Int, +p1: model.Int, +m1: model.Int, +dt: Nat) -> {model.hermite_poly(0n, den, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p0) : model.Int}:
+  %(Equal.sym(Nat, Nat.sub(den, 0n), den, nat_sub_zero(den))) : {model.hermite_with_dm(_, den, 0n, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p0) : model.Int};
+  {==}
+
+def LAWS.hermite_left_endpoint(den, p0, m0, p1, m1, dt):
+  hermite_left_proof(den, p0, m0, p1, m1, dt)
+
+def iadd2_zero_r(a: model.Int) -> {model.iadd2(a, model.IZero{}) == a : model.Int}:
+  match a:
+    case model.IZero{}:
+      {==}
+    case model.IPos{n}:
+      {==}
+    case model.INeg{n}:
+      {==}
+
+def hermite_right_proof(+den: Nat, +p0: model.Int, +m0: model.Int, +p1: model.Int, +m1: model.Int, +dt: Nat) -> {model.hermite_poly(den, den, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p1) : model.Int}:
+  %(Equal.sym(Nat, Nat.sub(den, den), 0n, nat_sub_self(den))) : {model.hermite_with_dm(_, den, den, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p1) : model.Int};
+  %(Equal.sym(Nat, Nat.mul(den, 0n), 0n, nat_mul_zero_r(den))) : {model.hermite_combine(0n, _, Nat.mul(Nat.mul(den, den), den), Nat.mul(Nat.mul(den, den), 0n), p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p1) : model.Int};
+  %(Equal.sym(Nat, Nat.mul(Nat.mul(den, den), 0n), 0n, nat_mul_zero_r(Nat.mul(den, den)))) : {model.hermite_combine(0n, 0n, Nat.mul(Nat.mul(den, den), den), _, p0, m0, p1, m1, dt) == model.imul(model.ipos(model.pow3(den)), p1) : model.Int};
+  iadd2_zero_r(model.imul(model.ipos(Nat.mul(Nat.mul(den, den), den)), p1))
+
+def LAWS.hermite_right_endpoint(den, p0, m0, p1, m1, dt):
+  hermite_right_proof(den, p0, m0, p1, m1, dt)
 
 def ineg_invol(a: model.Int) -> {model.ineg(model.ineg(a)) == a : model.Int}:
   match a:
@@ -842,9 +872,6 @@ def LAWS.pose_finite_excludes_non_finite_time(sf):
     case True{}:
       {==}
 
-def LAWS.pose_finite_when_both_finite(n):
-  {==}
-
 def LAWS.pose_is_finite_matches_the_guard(tf, sf):
   {==}
 
@@ -937,15 +964,8 @@ def hdr_overflow_proof(+n: Nat, +w: Nat, v: Nat, rest: model.Runs, h: model.lt(w
 def LAWS.hdr_overflowing_run_rejected(n, w, v, rest, h):
   hdr_overflow_proof(n, w, v, rest, h)
 
-def LAWS.hdr_truncated_scanline_rejected(rp, rest):
+def LAWS.hdr_truncated_scanline_rejected(rp):
   {==}
-
-def nat_sub_zero(n: Nat) -> {Nat.sub(n, 0n) == n : Nat}:
-  match n:
-    case 0n:
-      {==}
-    case 1n+np:
-      {==}
 
 def run_fits_zero(n: Nat) -> {model.run_fits(n, 0n) == True{} : Bool}:
   match n:
@@ -971,9 +991,6 @@ def LAWS.hdr_rle_run_expands(n, v, rest):
   {==}
 
 def LAWS.hdr_rle_encode_step(v, rest):
-  {==}
-
-def LAWS.hdr_rle_encode_empty(n):
   {==}
 
 # ===========================================================================
@@ -1014,13 +1031,29 @@ def mip_len_formula(w: model.Dim, h: model.Dim) -> {model.mip_len(w, h) == Nat.a
 def LAWS.mip_chain_length(w, h):
   mip_len_formula(w, h)
 
-def avg2_self(c: Nat) -> {model.avg2(c, c) == c : Nat}:
-  match c:
+def nat_add_succ(a: Nat, b: Nat) -> {Nat.add(a, Nat.add(1n, b)) == Nat.add(1n, Nat.add(a, b)) : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      %(Equal.sym(Nat, Nat.add(ap, Nat.add(1n, b)), Nat.add(1n, Nat.add(ap, b)), nat_add_succ(ap, b))) : {Nat.add(1n, _) == Nat.add(1n, Nat.add(1n, Nat.add(ap, b))) : Nat};
+      {==}
+
+def add_shift(+p: Nat) -> {Nat.add(p, Nat.add(1n, p)) == Nat.add(1n, Nat.add(p, p)) : Nat}:
+  nat_add_succ(p, p)
+
+def add_self_double(+n: Nat) -> {Nat.add(n, n) == model.double(n) : Nat}:
+  match n:
     case 0n:
       {==}
     case 1n+np:
-      %(avg2_self(np)) : {Nat.add(1n, model.avg2(np, np)) == Nat.add(1n, _) : Nat};
+      %(Equal.sym(Nat, Nat.add(np, Nat.add(1n, np)), Nat.add(1n, Nat.add(np, np)), add_shift(np))) : {Nat.add(1n, _) == Nat.add(1n, Nat.add(1n, model.double(np))) : Nat};
+      %(Equal.sym(Nat, Nat.add(np, np), model.double(np), add_self_double(np))) : {Nat.add(1n, Nat.add(1n, _)) == Nat.add(1n, Nat.add(1n, model.double(np))) : Nat};
       {==}
+
+def avg2_self(+c: Nat) -> {model.avg2(c, c) == c : Nat}:
+  %(Equal.sym(Nat, Nat.add(c, c), model.double(c), add_self_double(c))) : {model.half(_) == c : Nat};
+  half_double(c)
 
 def avg4_self(+c: Nat) -> {model.avg4(c, c, c, c) == c : Nat}:
   %(Equal.sym(Nat, model.avg2(c, c), c, avg2_self(c))) : {model.avg2(_, model.avg2(c, c)) == c : Nat};

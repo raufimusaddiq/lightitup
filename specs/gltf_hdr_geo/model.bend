@@ -289,7 +289,13 @@ def last_time(ts: TimeList) -> Nat:
     case TimesOne{n}:
       n
     case TimesMore{head, tail}:
-      last_time(tail)
+      match tail:
+        case TimesNil{}:
+          head
+        case TimesOne{n2}:
+          n2
+        case TimesMore{h2, r2}:
+          last_time(tail)
 
 def time_nth(ts: TimeList, i: Nat) -> Nat:
   match ts:
@@ -499,27 +505,52 @@ def isub(a: Int, b: Int) -> Int:
 def pow3(+n: Nat) -> Nat:
   Nat.mul(Nat.mul(n, n), n)
 
-def equal_nat(a: Nat, b: Nat) -> Bool:
-  match a:
-    case 0n:
-      match b:
-        case 0n:
-          True{}
-        case 1n+bp:
-          False{}
-    case 1n+ap:
-      match b:
-        case 0n:
-          False{}
-        case 1n+bp:
-          equal_nat(ap, bp)
-
 # Cubic Hermite basis with `u = num/den`, scaled by `den^3`.  The factors are
 # written so the endpoint limits are explicit in the algebra:
 #   h00 = (den-num)^2 (den+2num)
 #   h01 = num (den-num)^2
 #   h10 = num^2 (den + 2(den-num))
 #   h11 = - num^2 (den-num)
+def hermite_combine(
+  n00: Nat,
+  n01: Nat,
+  n10: Nat,
+  n11: Nat,
+  +p0: Int,
+  +m0: Int,
+  +p1: Int,
+  +m1: Int,
+  +dt: Nat
+) -> Int:
+  iadd2(
+    iadd2(imul(ineg(ipos(n11)), iscale(dt, m1)), imul(ipos(n10), p1)),
+    iadd2(imul(ipos(n01), iscale(dt, m0)), imul(ipos(n00), p0))
+  )
+
+def hermite_with_dm(
+  +dm: Nat,
+  +den: Nat,
+  +num: Nat,
+  +p0: Int,
+  +m0: Int,
+  +p1: Int,
+  +m1: Int,
+  +dt: Nat
+) -> Int:
+  +dm2 = Nat.mul(dm, dm)
+  +u2 = Nat.mul(num, num)
+  hermite_combine(
+    Nat.mul(dm2, Nat.add(Nat.mul(2n, num), den)),
+    Nat.mul(num, dm2),
+    Nat.mul(u2, Nat.add(Nat.mul(2n, dm), den)),
+    Nat.mul(u2, dm),
+    p0,
+    m0,
+    p1,
+    m1,
+    dt
+  )
+
 def hermite_poly(
   +num: Nat,
   +den: Nat,
@@ -529,33 +560,7 @@ def hermite_poly(
   +m1: Int,
   +dt: Nat
 ) -> Int:
-  +dm = Nat.sub(den, num)
-  +dm2 = Nat.mul(dm, dm)
-  +u2 = Nat.mul(num, num)
-  +n00 = Nat.mul(dm2, Nat.add(den, Nat.mul(2n, num)))
-  +n01 = Nat.mul(num, dm2)
-  +n10 = Nat.mul(u2, Nat.add(Nat.mul(2n, dm), den))
-  +n11 = Nat.mul(u2, dm)
-  iadd2(
-    iadd2(imul(ineg(ipos(n11)), iscale(dt, m1)), imul(ipos(n10), p1)),
-    iadd2(imul(ipos(n01), iscale(dt, m0)), imul(ipos(n00), p0))
-  )
-
-def hermite_core(
-  same: Bool,
-  +num: Nat,
-  +den: Nat,
-  +p0: Int,
-  +m0: Int,
-  +p1: Int,
-  +m1: Int,
-  +dt: Nat
-) -> Int:
-  match same:
-    case True{}:
-      iscale(pow3(den), p1)
-    case False{}:
-      hermite_poly(num, den, p0, m0, p1, m1, dt)
+  hermite_with_dm(Nat.sub(den, num), den, num, p0, m0, p1, m1, dt)
 
 def hermite_scaled(
   +num: Nat,
@@ -566,11 +571,7 @@ def hermite_scaled(
   +m1: Int,
   +dt: Nat
 ) -> Int:
-  match num:
-    case 0n:
-      iscale(pow3(den), p0)
-    case 1n+np:
-      hermite_core(equal_nat(num, den), num, den, p0, m0, p1, m1, dt)
+  hermite_poly(num, den, p0, m0, p1, m1, dt)
 
 # ----- Quaternions ---------------------------------------------------------
 
@@ -981,15 +982,7 @@ def lin_to_srgb(x: Nat) -> Nat:
 
 # Integer box filter: this is the 2x2 average used for each mip texel.
 def avg2(a: Nat, b: Nat) -> Nat:
-  match a b:
-    case 0n 0n:
-      0n
-    case 0n 1n+bp:
-      0n
-    case 1n+ap 0n:
-      0n
-    case 1n+ap 1n+bp:
-      Nat.add(1n, avg2(ap, bp))
+  half(Nat.add(a, b))
 
 def avg4(a: Nat, b: Nat, c: Nat, d: Nat) -> Nat:
   avg2(avg2(a, b), avg2(c, d))

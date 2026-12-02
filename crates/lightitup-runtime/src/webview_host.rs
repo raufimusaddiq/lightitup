@@ -37,6 +37,33 @@ pub struct WebView2HostStatus {
     pub message: String,
 }
 
+/// A widget id must name exactly one directory directly under `<data_dir>/webview2/`.
+/// Rejects empty ids, `.`/`..`, path separators, drive prefixes and interior NULs so
+/// a crafted id can never move the session dir outside the webview root.
+fn validate_widget_id(widget_id: &str) -> Result<(), String> {
+    let invalid = widget_id.is_empty()
+        || widget_id == "."
+        || widget_id == ".."
+        || widget_id.contains('/')
+        || widget_id.contains('\\')
+        || widget_id.contains(':')
+        || widget_id.contains('\0');
+    // Also require a single plain path component for platform-specific oddities.
+    let single_component = {
+        let mut parts = Path::new(widget_id).components();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    };
+    if invalid || !single_component {
+        return Err(format!(
+            "invalid widget_id {widget_id:?}: expected a single directory name under the webview2 root"
+        ));
+    }
+    Ok(())
+}
+
 /// Materializes the bridged WebView2 HTML payload under `<data_dir>/webview2/<widget_id>/index.html`
 /// and attempts dynamic lazy loading of `WebView2Loader.dll` only when an opt-in widget loads.
 pub fn prepare_webview_session<T: serde::Serialize>(
@@ -46,6 +73,7 @@ pub fn prepare_webview_session<T: serde::Serialize>(
     data_map: &T,
     theme: &Value,
 ) -> Result<WebView2HostStatus, String> {
+    validate_widget_id(widget_id)?;
     let probe = detect_webview2_runtime();
     let dir = data_dir.join("webview2").join(widget_id);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create webview2 dir: {e}"))?;
@@ -213,21 +241,57 @@ fn query_webview2_version(root: HKEY) -> Option<String> {
     None
 }
 
+/// Serializes a bridge value for embedding inside an inline `<script>` block.
+///
+/// A raw `</script` (any case) or `<!--` inside a JSON string would terminate or
+/// confuse the script element, so every dangerous byte is emitted as a JS/JSON
+/// unicode escape. The result is still valid JSON and valid JS embedded in HTML.
+fn json_for_script<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "{}".into())
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Returns the byte offset just past the opening tag, or `None` when absent.
+/// Matches case-insensitively and accepts attributes such as `<head lang="en">`.
+fn tag_insertion_point(html: &str, tag: &str) -> Option<usize> {
+    let lower = html.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(tag) {
+        let pos = start + rel;
+        let boundary = match lower.as_bytes().get(pos + tag.len()) {
+            None => true,
+            Some(&b) => b == b'>' || b == b'/' || b.is_ascii_whitespace(),
+        };
+        if boundary
+            && let Some(gt) = lower[pos..].find('>')
+        {
+            return Some(pos + gt + 1);
+        }
+        start = pos + tag.len();
+    }
+    None
+}
+
 /// Injects the `window.lightitup` data/theme/action bridge into an HTML widget document.
+/// Placement precedence: `<head>` first, then `<body>`, otherwise prepend.
 pub fn build_webview_bridge_html<T: serde::Serialize>(
     entry_html: &str,
     data_map: &T,
     theme: &Value,
 ) -> String {
-    let data_json = serde_json::to_string(data_map).unwrap_or_else(|_| "{}".into());
-    let theme_json = serde_json::to_string(theme).unwrap_or_else(|_| "{}".into());
+    let data_json = json_for_script(data_map);
+    let theme_json = json_for_script(theme);
     let shim = format!(
         r#"<script>window.lightitup={{data:{data_json},theme:{theme_json},invokeAction:(id,args)=>window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage(JSON.stringify({{type:"action",id,args:args||{{}}}}))}};</script>"#
     );
-    if let Some(pos) = entry_html.find("<head>") {
-        let idx = pos + "<head>".len();
+    if let Some(idx) = tag_insertion_point(entry_html, "<head") {
         format!("{}{shim}{}", &entry_html[..idx], &entry_html[idx..])
-    } else if let Some(pos) = entry_html.find("<body>") {
+    } else if let Some(pos) = tag_insertion_point(entry_html, "<body") {
         format!("{}{shim}{}", &entry_html[..pos], &entry_html[pos..])
     } else {
         format!("{shim}{entry_html}")

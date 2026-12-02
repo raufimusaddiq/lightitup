@@ -2247,15 +2247,32 @@ fn compose_node_transform(
 /// rejecting `..` or rooted traversal attempts outside the widget's `assets/` directory.
 pub fn resolve_asset_uri(src: &str, base_dir: Option<&Path>) -> Result<String, String> {
     let trimmed = src.trim();
-    let Some(rel) = trimmed.strip_prefix("asset://") else {
+    if trimmed.starts_with("data:") {
         return Ok(trimmed.to_string());
+    }
+    let Some(rel) = trimmed.strip_prefix("asset://") else {
+        return Err(format!("`{trimmed}` is not an asset:// or data: URI"));
     };
+    // Two or more leading separators are a UNC / rooted path, not a relative
+    // asset path. One leading slash is the ordinary `asset:///foo` form.
+    let leading_seps = rel
+        .chars()
+        .take_while(|c| *c == '/' || *c == '\\')
+        .count();
+    if leading_seps >= 2 {
+        return Err(format!(
+            "unsafe rooted asset:// path rejected: `{trimmed}`"
+        ));
+    }
     let rel_clean = rel.trim_start_matches(['/', '\\']);
+    // `asset://` and `asset:///` name the assets directory itself, not a file.
+    if rel_clean.is_empty() {
+        return Err(format!("asset:// URI has an empty path: `{trimmed}`"));
+    }
     let rel_path = Path::new(rel_clean);
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(_) => {}
-            Component::CurDir => {}
+            Component::Normal(_) | Component::CurDir => {}
             _ => {
                 return Err(format!(
                     "unsafe asset:// path traversal rejected: `{trimmed}`"
@@ -2318,7 +2335,8 @@ impl Drop for WidgetFontRegistration {
 
 fn wcag_luminance(r: f32, g: f32, b: f32) -> f32 {
     let lin = |c: f32| {
-        if c <= 0.03928 {
+        // IEC 61966-2-1 / wgpu_3d/textures.rs linearization breakpoint.
+        if c <= 0.04045 {
             c / 12.92
         } else {
             ((c + 0.055) / 1.055).powf(2.4)
@@ -2864,5 +2882,79 @@ mod tests {
         renderer
             .paint_into_gpu_bitmap_scaled(&bmp, &layout, 2.0)
             .expect("scaled paint");
+    }
+
+    #[test]
+    fn resolve_asset_uri_confines_to_assets_dir() {
+        let base = PathBuf::from(r"C:\Widgets\demo");
+        assert!(resolve_asset_uri("asset://icons/logo.png", Some(&base)).is_ok());
+        assert!(resolve_asset_uri("asset:///icons/logo.png", Some(&base)).is_ok());
+
+        for bad in [
+            "asset://",
+            "asset:///",
+            "asset:////",
+            "asset://../secret",
+            "asset://../../etc/passwd",
+            r"asset://\\server\share\a.png",
+            "asset:////server/share/a.png",
+            r"C:\Windows\win.ini",
+            r"\\server\share\a.png",
+            "http://x/a.png",
+            "file:///c:/a.png",
+        ] {
+            assert!(
+                resolve_asset_uri(bad, Some(&base)).is_err(),
+                "expected rejection: {bad}"
+            );
+        }
+        assert!(resolve_asset_uri("asset://tex.png", None).is_err());
+        assert_eq!(
+            resolve_asset_uri("data:image/png;base64,AAAA", None).unwrap(),
+            "data:image/png;base64,AAAA"
+        );
+    }
+
+    #[test]
+    fn wcag_luminance_is_bounded_monotone_and_uses_04045_threshold() {
+        for c in [0.0f32, 0.02, 0.039, 0.0404, 0.04045, 0.04046, 0.5, 1.0] {
+            let l = wcag_luminance(c, c, c);
+            assert!((0.0..=1.0).contains(&l), "{c} -> {l}");
+        }
+        assert!(wcag_luminance(0.0, 0.0, 0.0).abs() < 1e-7);
+        assert!((wcag_luminance(1.0, 1.0, 1.0) - 1.0).abs() < 1e-6);
+
+        // Monotone in each channel.
+        let mut prev = -1.0f32;
+        for i in 0..=100 {
+            let c = i as f32 / 100.0;
+            let l = wcag_luminance(c, 0.2, 0.3);
+            assert!(l >= prev - 1e-6, "r non-monotone at {c}: {l} < {prev}");
+            prev = l;
+        }
+        let mut prev = -1.0f32;
+        for i in 0..=100 {
+            let c = i as f32 / 100.0;
+            let l = wcag_luminance(0.2, c, 0.3);
+            assert!(l >= prev - 1e-6, "g non-monotone at {c}: {l} < {prev}");
+            prev = l;
+        }
+        let mut prev = -1.0f32;
+        for i in 0..=100 {
+            let c = i as f32 / 100.0;
+            let l = wcag_luminance(0.2, 0.3, c);
+            assert!(l >= prev - 1e-6, "b non-monotone at {c}: {l} < {prev}");
+            prev = l;
+        }
+
+        // The breakpoint is IEC 61966-2-1's 0.04045, not the old 0.03928.
+        let c = 0.04f32;
+        let linear = c / 12.92;
+        let srgb = ((c + 0.055) / 1.055).powf(2.4);
+        assert!(
+            (wcag_luminance(c, c, c) - linear).abs() < 1e-6,
+            "0.04 must use the linear branch"
+        );
+        assert!(srgb < linear, "sanity: the two branches differ here");
     }
 }

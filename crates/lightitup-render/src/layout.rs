@@ -658,15 +658,21 @@ fn to_lpa(v: &ScalarOrPx) -> LengthPercentageAuto {
 }
 
 fn parse_css_quad(s: &str) -> [f32; 4] {
-    let vals: Vec<f32> = s
-        .split_whitespace()
-        .filter_map(|tok| tok.strip_suffix("px").unwrap_or(tok).trim().parse::<f32>().ok())
-        .collect();
+    let mut vals: Vec<f32> = Vec::new();
+    for tok in s.split_whitespace() {
+        let raw = tok.strip_suffix("px").unwrap_or(tok).trim();
+        match raw.parse::<f32>() {
+            Ok(v) if v.is_finite() => vals.push(v),
+            // A non-finite or unparseable value rejects the whole quad instead
+            // of silently changing the CSS arity.
+            _ => return [0.0; 4],
+        }
+    }
     match vals.as_slice() {
         [a] => [*a, *a, *a, *a],
         [v, h] => [*v, *h, *v, *h],
         [t, h, b] => [*t, *h, *b, *h],
-        [t, r, b, l, ..] => [*t, *r, *b, *l],
+        [t, r, b, l] => [*t, *r, *b, *l],
         _ => [0.0; 4],
     }
 }
@@ -765,8 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn inherits_div_typography_and_parses_css_string_padding() {
-        let root = WidgetNode {
+    fn inherits_div_typography_and_parses_css_string_padding() {        let root = WidgetNode {
             key: Some("pill".into()),
             kind: NodeKind::Box,
             style: StyleProps {
@@ -793,5 +798,29 @@ mod tests {
             computed.nodes[1].style.text_shadow.as_deref(),
             Some("0 2px 4px rgba(0,0,0,0.8)")
         );
+    }
+
+    #[test]
+    fn parses_css_quad_arities_idempotently_and_rejects_non_finite() {
+        assert_eq!(parse_css_quad("3px"), [3.0, 3.0, 3.0, 3.0]);
+        assert_eq!(parse_css_quad("1px 2px"), [1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(parse_css_quad("1px 2px 3px"), [1.0, 2.0, 3.0, 2.0]);
+        assert_eq!(parse_css_quad("1px 2px 3px 4px"), [1.0, 2.0, 3.0, 4.0]);
+        // Idempotent on an already-expanded 4-tuple.
+        assert_eq!(parse_css_quad("1 2 3 4"), parse_css_quad("1 2 3 4"));
+
+        for bad in [
+            "",
+            "NaN",
+            "inf",
+            "-inf",
+            "1px NaN",
+            "1px 2px inf",
+            "1 px",
+            "1px junk",
+            "1px 2px 3px 4px 5px",
+        ] {
+            assert_eq!(parse_css_quad(bad), [0.0; 4], "{bad}");
+        }
     }
 }

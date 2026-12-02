@@ -111,9 +111,9 @@ pub fn compute_fft_bands(samples: &[f32], num_bands: usize) -> Vec<f32> {
     let half_bins = n / 2;
     let mut mags = Vec::with_capacity(half_bins);
     let norm = 2.0 / (n as f32);
-    // FFT bin 1 is the lowest non-DC bin and lives at index 0 here: include it
-    // so a pure 1-bin tone's energy reaches band 0 instead of being skipped.
-    for i in 0..half_bins {
+    // Start at FFT bin 1 (DC / bin 0 is deliberately excluded), so mags[0] is
+    // the lowest non-DC bin. Band 0 starts at lo = 0 so it sees that bin.
+    for i in 1..half_bins {
         let mag = (re[i] * re[i] + im[i] * im[i]).sqrt() * norm;
         mags.push(mag);
     }

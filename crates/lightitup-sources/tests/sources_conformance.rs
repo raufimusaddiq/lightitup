@@ -321,6 +321,21 @@ fn fft_lowest_non_dc_bin_lands_in_band_zero() {
 }
 
 #[test]
+fn fft_excludes_dc_bin_zero() {
+    // A constant signal is pure DC (FFT bin 0). Were bin 0 aggregated, the
+    // Hann-windowed DC magnitude would saturate band 0 to 1.0; skipping bin 0
+    // leaves only the window's much smaller bin-1 sidelobe.
+    let dc = vec![1.0f32; 512];
+    for requested in [1usize, 8, 16] {
+        let bands = compute_fft_bands(&dc, requested);
+        assert!(
+            bands[0] < 0.9,
+            "DC bin 0 must be excluded from band 0: {bands:?}"
+        );
+    }
+}
+
+#[test]
 fn fft_non_finite_samples_stay_finite() {
     let samples = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, 0.25];
     let bands = compute_fft_bands(&samples, 8);

@@ -861,7 +861,7 @@ fn evaluate_rig_pose(
 ) -> EvaluatedPose {
     let mut local_nodes = nodes.to_vec();
     if let Some(anim) = select_animation(animations, clip) {
-        let t_scaled = if time_s.is_finite() { time_s * speed } else { 0.0 };
+        let t_scaled = if time_s.is_finite() && speed.is_finite() { time_s * speed } else { 0.0 };
         let anim_t = if anim.duration <= 1e-6 {
             0.0
         } else if looping {
@@ -1550,6 +1550,137 @@ pub(crate) mod tests {
                 for v in &out {
                     prop_assert!(v.position.iter().chain(&v.normal).chain(&v.tangent).all(|x| x.is_finite()));
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::*;
+
+    fn sorted_times() -> Vec<f32> {
+        vec![-2.0, 0.0, 0.5, 2.0, 7.0]
+    }
+
+    #[test]
+    fn keyframe_interval_stays_in_bounds_and_normalized() {
+        let inputs = sorted_times();
+        let mut probes = vec![-1e9f32, -2.0, -1.9, 0.0, 0.25, 2.0, 2.1, 1e9, f32::NAN, f32::INFINITY];
+        probes.extend((0..=80).map(|v| v as f32));
+        for &t in &probes {
+            let (i0, i1, u, dt) = keyframe_interval(&inputs, t);
+            assert!(i0 <= i1, "t={t}: {i0} > {i1}");
+            assert!(i1 < inputs.len(), "t={t}: i1={i1}");
+            assert!(u.is_finite() && (0.0..=1.0).contains(&u), "t={t}: u={u}");
+            assert!(dt.is_finite() && dt >= 0.0, "t={t}: dt={dt}");
+        }
+        assert_eq!(keyframe_interval(&inputs, -10.0), (0, 0, 0.0, 0.0));
+        assert_eq!(keyframe_interval(&inputs, 10.0), (4, 4, 0.0, 0.0));
+        assert_eq!(keyframe_interval(&[], 1.0), (0, 0, 0.0, 0.0));
+        assert_eq!(keyframe_interval(&[3.0], 1.0), (0, 0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn hermite_hits_its_endpoints_exactly() {
+        let cases = [
+            (1.0f32, 0.5f32, -2.0f32, 3.0f32, 0.25f32),
+            (-4.0, 1.0, 8.0, -1.0, 2.0),
+            (0.0, 0.0, 0.0, 0.0, 0.0),
+        ];
+        for (p0, m0, p1, m1, dt) in cases {
+            assert_eq!(hermite(p0, m0, p1, m1, 0.0, dt), p0);
+            assert_eq!(hermite(p0, m0, p1, m1, 1.0, dt), p1);
+        }
+    }
+
+    fn qnorm(q: [f32; 4]) -> [f32; 4] {
+        let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    }
+
+    fn axis_quat(axis: [f32; 3], angle: f32) -> [f32; 4] {
+        let s = (angle * 0.5).sin();
+        qnorm([axis[0] * s, axis[1] * s, axis[2] * s, (angle * 0.5).cos()])
+    }
+
+    fn same_rotation(a: [f32; 4], b: [f32; 4]) -> bool {
+        let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        d.abs() > 1.0 - 1e-4
+    }
+
+    #[test]
+    fn slerp_endpoints_and_antipodal_shortest_path() {
+        let a = axis_quat([1.0, 2.0, -1.0], 0.7);
+        let b = axis_quat([-2.0, 0.5, 3.0], 2.1);
+        assert!(same_rotation(slerp_quat(a, b, 0.0), a));
+        assert!(same_rotation(slerp_quat(a, b, 1.0), b));
+        for t in [0.0f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let q1 = slerp_quat(a, b, t);
+            let q2 = slerp_quat(a, [-b[0], -b[1], -b[2], -b[3]], t);
+            assert!(same_rotation(q1, q2), "t={t}: {q1:?} vs {q2:?}");
+            let l = (q1[0] * q1[0] + q1[1] * q1[1] + q1[2] * q1[2] + q1[3] * q1[3]).sqrt();
+            assert!((l - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn mat4_trs_quat_is_antipodal_invariant() {
+        let q = axis_quat([0.3, -1.0, 2.0], 1.3);
+        let nq = [-q[0], -q[1], -q[2], -q[3]];
+        let m1 = mat4_trs_quat([1.0, 2.0, 3.0], q, [2.0, 3.0, 4.0]);
+        let m2 = mat4_trs_quat([1.0, 2.0, 3.0], nq, [2.0, 3.0, 4.0]);
+        assert_eq!(m1, m2);
+    }
+
+    fn one_node() -> GltfNode {
+        GltfNode {
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            children: vec![],
+            mesh_weights: vec![],
+        }
+    }
+
+    fn one_translation_clip() -> GltfAnimation {
+        GltfAnimation {
+            name: None,
+            duration: 1.0,
+            channels: vec![AnimChannel {
+                node_index: 0,
+                interp: AnimInterp::Linear,
+                inputs: vec![0.0, 1.0],
+                outputs: AnimOutputs::Translation(vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]),
+            }],
+        }
+    }
+
+    #[test]
+    fn evaluate_rig_pose_is_finite_for_non_finite_time_or_speed() {
+        let nodes = vec![one_node()];
+        let anims = vec![one_translation_clip()];
+        for time_s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 0.5] {
+            for speed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 1.0, -1.0] {
+                for looping in [false, true] {
+                    let pose = evaluate_rig_pose(&nodes, &[0], &anims, &[], None, time_s, speed, looping);
+                    for row in &pose.node_worlds[0] {
+                        assert!(row.iter().all(|x| x.is_finite()), "time={time_s} speed={speed}");
+                    }
+                    assert!(pose.node_weights[0].iter().all(|x| x.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_speed_samples_the_first_keyframe() {
+        let nodes = vec![one_node()];
+        let anims = vec![one_translation_clip()];
+        for speed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for looping in [false, true] {
+                let pose = evaluate_rig_pose(&nodes, &[0], &anims, &[], None, 0.75, speed, looping);
+                assert_eq!(pose.node_worlds[0][3][0], 0.0, "speed={speed}");
             }
         }
     }

@@ -828,3 +828,92 @@ mod tests {
         assert!(out.diagnostics.iter().any(|d| d.code == "asset_decode_failed" && d.source.as_deref() == Some("environment.map")));
     }
 }
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::*;
+
+    fn header(w: u32, h: u32) -> Vec<u8> {
+        format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes()
+    }
+
+    fn flat(w: u32, h: u32, px: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = header(w, h);
+        out.extend(px.iter().flatten());
+        out
+    }
+
+    fn rle(w: u32, px: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = header(w, px.len() as u32 / w);
+        for row in px.chunks(w as usize) {
+            out.extend([2u8, 2, (w >> 8) as u8, (w & 0xff) as u8]);
+            for ch in 0..4 {
+                out.push(w as u8);
+                out.extend(row.iter().map(|p| p[ch]));
+            }
+        }
+        out
+    }
+
+    fn pixels() -> Vec<[u8; 4]> {
+        (0..8 * 3)
+            .map(|i| [(i * 7) as u8, (200 - i * 5) as u8, (i * 11) as u8, (128 + i) as u8])
+            .collect()
+    }
+
+    #[test]
+    fn rle_and_flat_scanlines_decode_identically() {
+        let px = pixels();
+        let (w1, h1, a) = decode_hdr(&flat(8, 3, &px)).unwrap();
+        let (w2, h2, b) = decode_hdr(&rle(8, &px)).unwrap();
+        assert_eq!((w1, h1), (8, 3));
+        assert_eq!((w2, h2), (8, 3));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn zero_exponent_decodes_to_black() {
+        let (_, _, out) = decode_hdr(&flat(1, 1, &[[10, 20, 30, 0]])).unwrap();
+        assert_eq!(out, vec![[0.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn strict_dimension_bounds_are_enforced() {
+        let cases = [(8193u32, 1u32), (1, 4097), (0, 1), (1, 0)];
+        for (w, h) in cases {
+            let err = decode_hdr(&header(w, h)).unwrap_err();
+            assert!(
+                err.contains("too large") || err.contains("zero size"),
+                "{w}x{h}: {err}"
+            );
+        }
+        // 8192x1 is within the declared bound; the pixel stream is truncated.
+        assert!(decode_hdr(&header(8192, 1)).is_err());
+    }
+
+    #[test]
+    fn overflowing_rle_run_is_rejected() {
+        let mut f = header(8, 1);
+        f.extend([2, 2, 0, 8]);
+        // Channel 0: run of 9 pixels in a width-8 scanline.
+        f.extend([129u8 + 8, 7]);
+        let err = decode_hdr(&f).unwrap_err();
+        assert!(err.contains("corrupt RLE run"), "{err}");
+    }
+
+    #[test]
+    fn truncated_rle_stream_is_rejected() {
+        let mut f = header(8, 1);
+        f.extend([2, 2, 0, 8]);
+        let err = decode_hdr(&f).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn zero_length_literal_run_is_rejected() {
+        let mut f = header(8, 1);
+        f.extend([2, 2, 0, 8, 0]);
+        let err = decode_hdr(&f).unwrap_err();
+        assert!(err.contains("corrupt RLE run"), "{err}");
+    }
+}

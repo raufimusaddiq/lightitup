@@ -304,3 +304,50 @@ pub(crate) mod tests {
         assert!(out.diagnostics.iter().any(|d| d.code == "texture_too_large"));
     }
 }
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::*;
+
+    #[test]
+    fn srgb_roundtrip_is_exact_for_every_byte() {
+        for b in 0..=255u8 {
+            assert_eq!(lin_to_srgb(srgb_to_lin(b)), b, "byte {b}");
+        }
+    }
+
+    fn chain_dims(w: u32, h: u32) -> Vec<(u32, u32)> {
+        let px = vec![0u8; (w * h * 4) as usize];
+        let mips = build_mips(w, h, px, false);
+        mips.iter().map(|(w, h, _)| (*w, *h)).collect()
+    }
+
+    #[test]
+    fn mip_chain_length_matches_floor_log2_and_ends_at_one_by_one() {
+        for (w, h) in [(1, 1), (2, 1), (1, 8), (3, 3), (5, 9), (16, 2), (64, 64), (13, 7)] {
+            let dims = chain_dims(w, h);
+            let expected = (w.max(h) as f32).log2().floor() as usize + 1;
+            assert_eq!(dims.len(), expected, "{w}x{h}: {dims:?}");
+            assert_eq!(*dims.last().unwrap(), (1, 1), "{w}x{h}: {dims:?}");
+            for pair in dims.windows(2) {
+                assert_eq!(pair[1], ((pair[0].0 / 2).max(1), (pair[0].1 / 2).max(1)));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_image_is_constant_at_every_mip_level() {
+        for srgb in [false, true] {
+            for b in [0u8, 1, 37, 128, 254, 255] {
+                let px = vec![b, b / 2, 255 - b, 200].repeat(8 * 8);
+                let mips = build_mips(8, 8, px, srgb);
+                for (level, (_, _, data)) in mips.iter().enumerate() {
+                    let first = &data[0..4];
+                    for texel in data.chunks_exact(4) {
+                        assert_eq!(texel, first, "srgb={srgb} byte={b} level={level}");
+                    }
+                }
+            }
+        }
+    }
+}

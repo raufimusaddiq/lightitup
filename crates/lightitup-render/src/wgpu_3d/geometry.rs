@@ -682,3 +682,77 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::*;
+
+    fn prim(name: &str) -> Mesh3dSpec {
+        Mesh3dSpec { primitive: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn every_primitive_has_well_formed_triangles() {
+        for name in SUPPORTED_3D_PRIMITIVES {
+            let g = build_primitive(&prim(name), &mut vec![]).unwrap();
+            let n = g.vertices.len() as u32;
+            assert!(n > 0, "{name}: no vertices");
+            assert_eq!(g.indices.len() % 3, 0, "{name}: index count not a multiple of 3");
+            assert!(g.indices.iter().all(|&i| i < n), "{name}: index out of range");
+            assert!(g.vertices.iter().all(|v| {
+                v.position.iter().chain(&v.normal).chain(&v.uv).chain(&v.tangent).all(|x| x.is_finite())
+            }));
+        }
+    }
+
+    #[test]
+    fn wireframe_is_even_and_has_unique_undirected_edges() {
+        for name in SUPPORTED_3D_PRIMITIVES {
+            let g = build_primitive(&prim(name), &mut vec![]).unwrap();
+            let lines = wireframe_indices(&g, name);
+            let n = g.vertices.len() as u32;
+            assert_eq!(lines.len() % 2, 0, "{name}: odd wireframe length");
+            assert!(lines.iter().all(|&i| i < n), "{name}: wireframe index out of range");
+            let mut seen = std::collections::HashSet::new();
+            for p in lines.chunks_exact(2) {
+                let e = (p[0].min(p[1]), p[0].max(p[1]));
+                assert!(seen.insert(e), "{name}: duplicate undirected edge {e:?}");
+            }
+        }
+    }
+
+    fn valid_tri() -> Geometry3dSpec {
+        Geometry3dSpec {
+            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_custom_rejects_every_declared_defect() {
+        let rejects = |spec: Geometry3dSpec| {
+            let mut d = vec![];
+            assert!(build_custom(&spec, &mut d).is_none());
+            assert!(d.iter().any(|x| x.code == "invalid_geometry"));
+        };
+        rejects(Geometry3dSpec { positions: vec![], ..Default::default() });
+        rejects(Geometry3dSpec { positions: vec![0.0, 0.0], ..Default::default() });
+        rejects(Geometry3dSpec { positions: vec![0.0; 6], ..Default::default() }); // 2 vertices -> index count 2
+        rejects(Geometry3dSpec { normals: vec![0.0; 6], ..valid_tri() });
+        rejects(Geometry3dSpec { uvs: vec![0.0; 4], ..valid_tri() });
+        rejects(Geometry3dSpec { positions: vec![0.0, 0.0, f32::NAN], ..Default::default() });
+        rejects(Geometry3dSpec { normals: vec![0.0, f32::INFINITY, 0.0], ..valid_tri() });
+        rejects(Geometry3dSpec { uvs: vec![0.0, f32::NEG_INFINITY], ..valid_tri() });
+        rejects(Geometry3dSpec { indices: vec![0, 1, 3], ..valid_tri() });
+        rejects(Geometry3dSpec { indices: vec![0, 1], ..valid_tri() });
+        let too_many = vec![0.0f32; 3 * (MAX_CUSTOM_VERTICES + 1)];
+        rejects(Geometry3dSpec { positions: too_many, ..Default::default() });
+    }
+
+    #[test]
+    fn build_custom_accepts_valid_mesh_and_computes_normals() {
+        let g = build_custom(&valid_tri(), &mut vec![]).unwrap();
+        assert_eq!(g.indices, vec![0, 1, 2]);
+        assert!(g.vertices.iter().all(|v| (v.normal[2] - 1.0).abs() < 1e-5));
+    }
+}

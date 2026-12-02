@@ -51,6 +51,11 @@ pub fn parse_svg_path_data(d: &str) -> ParsedSvgPath {
     let mut cy = 0.0f32;
     let mut sx = 0.0f32;
     let mut sy = 0.0f32;
+    // Second control point of the previous cubic and control point of the
+    // previous quadratic, kept so `S`/`s` and `T`/`t` can reflect them.
+    let mut cubic_ctrl2 = (0.0f32, 0.0f32);
+    let mut quad_ctrl = (0.0f32, 0.0f32);
+    let mut prev_cmd = '\0';
     let mut cmd = '\0';
     let mut i = 0usize;
 
@@ -100,6 +105,7 @@ pub fn parse_svg_path_data(d: &str) -> ParsedSvgPath {
         }
         i += need;
 
+        let this_cmd = cmd;
         match cmd {
             'M' | 'm' => {
                 let nx = if cmd == 'm' { cx + nums[0] } else { nums[0] };
@@ -152,6 +158,32 @@ pub fn parse_svg_path_data(d: &str) -> ParsedSvgPath {
                 track(nx, ny);
                 cx = nx;
                 cy = ny;
+                cubic_ctrl2 = (x2, y2);
+                segments.push(PathSegment::CubicTo(x1, y1, x2, y2, cx, cy));
+            }
+            'S' | 's' => {
+                let rel = cmd == 's';
+                let (x2, y2) = (
+                    if rel { cx + nums[0] } else { nums[0] },
+                    if rel { cy + nums[1] } else { nums[1] },
+                );
+                let (nx, ny) = (
+                    if rel { cx + nums[2] } else { nums[2] },
+                    if rel { cy + nums[3] } else { nums[3] },
+                );
+                // Reflect the previous cubic's second control point when the
+                // immediately preceding command was cubic, else reuse the
+                // current point (SVG smooth-curve rule).
+                let (x1, y1) = match prev_cmd {
+                    'C' | 'c' | 'S' | 's' => (2.0 * cx - cubic_ctrl2.0, 2.0 * cy - cubic_ctrl2.1),
+                    _ => (cx, cy),
+                };
+                track(x1, y1);
+                track(x2, y2);
+                track(nx, ny);
+                cx = nx;
+                cy = ny;
+                cubic_ctrl2 = (x2, y2);
                 segments.push(PathSegment::CubicTo(x1, y1, x2, y2, cx, cy));
             }
             'Q' | 'q' => {
@@ -168,10 +200,32 @@ pub fn parse_svg_path_data(d: &str) -> ParsedSvgPath {
                 track(nx, ny);
                 cx = nx;
                 cy = ny;
+                quad_ctrl = (x1, y1);
+                segments.push(PathSegment::QuadTo(x1, y1, cx, cy));
+            }
+            'T' | 't' => {
+                let rel = cmd == 't';
+                let (nx, ny) = (
+                    if rel { cx + nums[0] } else { nums[0] },
+                    if rel { cy + nums[1] } else { nums[1] },
+                );
+                // Reflect the previous quadratic control point when the
+                // immediately preceding command was quadratic, else use the
+                // current point.
+                let (x1, y1) = match prev_cmd {
+                    'Q' | 'q' | 'T' | 't' => (2.0 * cx - quad_ctrl.0, 2.0 * cy - quad_ctrl.1),
+                    _ => (cx, cy),
+                };
+                track(x1, y1);
+                track(nx, ny);
+                cx = nx;
+                cy = ny;
+                quad_ctrl = (x1, y1);
                 segments.push(PathSegment::QuadTo(x1, y1, cx, cy));
             }
             _ => {}
         }
+        prev_cmd = this_cmd;
     }
 
     if !min_x.is_finite() {
@@ -294,7 +348,18 @@ fn tokenize_svg_path(d: &str) -> Vec<String> {
             }
             out.push(c.to_string());
             i += 1;
-        } else if c == '-' && !cur.is_empty() && !cur.ends_with('e') && !cur.ends_with('E') {
+        } else if c == '.' && cur.contains('.') {
+            // Adjacent decimals such as `1.5.5` are two numbers (`1.5`, `.5`).
+            out.push(std::mem::take(&mut cur));
+            cur.push(c);
+            i += 1;
+        } else if (c == '-' || c == '+')
+            && !cur.is_empty()
+            && !cur.ends_with('e')
+            && !cur.ends_with('E')
+        {
+            // Sign-separated numbers such as `1+2` or `1-2` are two numbers;
+            // a sign directly after `e`/`E` still belongs to the exponent.
             out.push(std::mem::take(&mut cur));
             cur.push(c);
             i += 1;

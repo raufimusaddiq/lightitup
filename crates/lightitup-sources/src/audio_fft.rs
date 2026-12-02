@@ -62,6 +62,9 @@ pub fn compute_fft_bands(samples: &[f32], num_bands: usize) -> Vec<f32> {
         } else {
             1.0
         };
+        // WASAPI may hand us non-finite PCM (NaN/Inf); treat it as silence so
+        // every downstream band stays finite and within [0.0, 1.0].
+        let s = if s.is_finite() { s } else { 0.0 };
         re[i] = s * w;
     }
 
@@ -108,7 +111,9 @@ pub fn compute_fft_bands(samples: &[f32], num_bands: usize) -> Vec<f32> {
     let half_bins = n / 2;
     let mut mags = Vec::with_capacity(half_bins);
     let norm = 2.0 / (n as f32);
-    for i in 1..half_bins {
+    // FFT bin 1 is the lowest non-DC bin and lives at index 0 here: include it
+    // so a pure 1-bin tone's energy reaches band 0 instead of being skipped.
+    for i in 0..half_bins {
         let mag = (re[i] * re[i] + im[i] * im[i]).sqrt() * norm;
         mags.push(mag);
     }
@@ -119,7 +124,13 @@ pub fn compute_fft_bands(samples: &[f32], num_bands: usize) -> Vec<f32> {
     for (b, slot) in bands.iter_mut().enumerate() {
         let f0 = (max_bin).powf(b as f32 / num_bands as f32).floor() as usize;
         let f1 = (max_bin).powf((b + 1) as f32 / num_bands as f32).ceil() as usize;
-        let lo = f0.min(mags.len().saturating_sub(1));
+        // Band 0 always starts at bin index 0 (FFT bin 1). The log formula maps
+        // b=0 to `max_bin^0 == 1`, which would otherwise drop the lowest bin.
+        let lo = if b == 0 {
+            0
+        } else {
+            f0.min(mags.len().saturating_sub(1))
+        };
         let hi = f1.max(lo + 1).min(mags.len());
         let peak = mags[lo..hi].iter().copied().fold(0.0f32, f32::max);
         // Gentle logarithmic perceptual curve mapped to 0.0..=1.0.
@@ -257,9 +268,13 @@ unsafe fn drain_capture_packets(
 }
 
 fn samples_to_fft_json(mono: &[f32], sample_rate: u32) -> Value {
-    let mut peak = 0.0f32;
-    let mut sum_sq = 0.0f32;
-    for &s in mono {
+    // Accumulate in f64: squaring large f32 PCM values overflows f32 and would
+    // otherwise make `rms` non-finite or exceed `peak`. Non-finite PCM is
+    // treated as silence.
+    let mut peak = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for &raw in mono {
+        let s = if raw.is_finite() { raw as f64 } else { 0.0 };
         let a = s.abs();
         if a > peak {
             peak = a;
@@ -269,7 +284,7 @@ fn samples_to_fft_json(mono: &[f32], sample_rate: u32) -> Value {
     let rms = if mono.is_empty() {
         0.0
     } else {
-        (sum_sq / mono.len() as f32).sqrt()
+        (sum_sq / mono.len() as f64).sqrt()
     };
     let active = peak > 0.0005;
     let bands = if active {
@@ -535,5 +550,32 @@ mod tests {
         let env = read_audio_fft();
         assert_eq!(env.topic, "audio.fft");
         assert_eq!(env.data["bands"].as_array().map(|a| a.len()), Some(16));
+    }
+
+    #[test]
+    fn samples_to_fft_json_handles_non_finite_pcm() {
+        let mono = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5];
+        let data = samples_to_fft_json(&mono, 48_000);
+        assert!(data["peak"].as_f64().is_some_and(f64::is_finite));
+        assert!(data["rms"].as_f64().is_some_and(f64::is_finite));
+        let peak = data["peak"].as_f64().unwrap();
+        let rms = data["rms"].as_f64().unwrap();
+        assert!(rms <= peak, "rms {rms} must not exceed peak {peak}");
+        for band in data["bands"].as_array().unwrap() {
+            let b = band.as_f64().unwrap();
+            assert!(b.is_finite() && (0.0..=1.0).contains(&b));
+        }
+    }
+
+    #[test]
+    fn samples_to_fft_json_silence_is_all_zero() {
+        for mono in [&[][..], &[0.0f32; 512][..]] {
+            let data = samples_to_fft_json(mono, 48_000);
+            assert_eq!(data["active"], false);
+            assert_eq!(data["rms"].as_f64(), Some(0.0));
+            for band in data["bands"].as_array().unwrap() {
+                assert_eq!(band.as_f64(), Some(0.0));
+            }
+        }
     }
 }

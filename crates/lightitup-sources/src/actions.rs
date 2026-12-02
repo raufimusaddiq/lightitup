@@ -274,6 +274,21 @@ mod tests {
     use crate::fs_source::read_fs_source;
 
     #[test]
+    fn interpolate_params_is_single_pass_identity_and_clean_on_missing() {
+        let args = json!({ "who": "{{other}}", "count": 7 });
+        assert_eq!(
+            interpolate_params("hi {{who}}", &args).unwrap(),
+            "hi {{other}}"
+        );
+        assert_eq!(
+            interpolate_params("no placeholders ${secret:X}", &args).unwrap(),
+            "no placeholders ${secret:X}"
+        );
+        assert_eq!(interpolate_params("{{count}}", &args).unwrap(), "7");
+        assert!(interpolate_params("{{missing}}", &args).is_err());
+    }
+
+    #[test]
     fn toggles_markdown_task_on_disk() {
         let dir = std::env::temp_dir().join("lightitup-action-fs-test");
         let _ = fs::remove_dir_all(&dir);

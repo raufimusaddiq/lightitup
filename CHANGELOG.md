@@ -4,8 +4,11 @@ All notable changes to LightItUp are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-03
+
 ### Added
 - Community files: `LICENSE` (MIT), `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `ACCESSIBILITY.md`, issue and pull request templates.
+- **Bend-First CI & Release Workflow (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `CONTRIBUTING.md`, `.github/pull_request_template.md`):** Enforces Bend 2 formal verification (`bend specs/*/PROOF.bend --verdict` → `ALL PROOFS CHECK` with zero `@unsafe`/`?TODO`/foreign imports) as a mandatory first gate (`needs: bend-proofs`) before any Windows Rust conformance test, build, signing, or release job runs.
 - **Bend 2 Formal Specifications & Conformance Verification (`specs/`):** Added 11 isolated formal domains (`450` universally quantified laws across `specs/*/LAWS.bend` & `PROOF.bend`, all verified via `bend --verdict` → `ALL PROOFS CHECK` with zero `@unsafe`, `?TODO`, or foreign code) paired with native Windows Rust conformance suites (`381` workspace tests passing, `0` failed, `+2` pre-existing ignored GPU benchmarks):
   - `base64_manifest` (`lightitup-protocol`), `daemon_security_events` (`lightitup-daemon`), `color_style` (`lightitup-render`), `window_placement` (`lightitup-win`), `svg_spring` (`lightitup-render`), `sources_dsp_bus` (`lightitup-sources`), `declarative_runtime` (`lightitup-runtime`), `layout_assets` (`lightitup-render`), `math_3d_camera_pick` (`lightitup-render`), `gltf_hdr_geo` (`lightitup-render`), and `agent_mcp` (`lightitup-agent`).
 

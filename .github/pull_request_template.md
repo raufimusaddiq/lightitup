@@ -8,6 +8,7 @@
 
 ## Checklist
 
-- [ ] `cargo test --workspace` passes
-- [ ] New logic has a test
-- [ ] `CHANGELOG.md` updated (user-visible changes)
+- [ ] **Bend first:** Formal model/laws/proofs updated in `specs/<domain>/{model,LAWS,PROOF}.bend` *before* Rust implementation changes, with zero `@unsafe`/`?TODO`/foreign code
+- [ ] `bend specs/<domain>/PROOF.bend --verdict` prints `ALL PROOFS CHECK`
+- [ ] Rust conformance tests added/updated and `cargo test --workspace` passes
+- [ ] `CHANGELOG.md` updated under `## [Unreleased]` (user-visible changes)

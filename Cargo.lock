@@ -877,7 +877,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "lightitup-agent"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "lightitup-daemon",
  "lightitup-protocol",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "clap",
  "lightitup-agent",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-daemon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "lightitup-protocol",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-render"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytemuck",
  "gltf",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "lightitup-protocol",
  "oxc_allocator",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-sources"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "lightitup-protocol",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "lightitup-win"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "lightitup-protocol",
  "thiserror",

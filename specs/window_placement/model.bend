@@ -432,6 +432,41 @@ def set_mod(m: Mod, s: Mods) -> Mods:
     case MWin{} Mods{+a, +c, +sh, +w}:
       Mods{a, c, sh, True{}}
 
+type VKey is Data:
+  VK{n: Nat}
+
+type Token is Data:
+  ModTok{m: Mod}
+  KeyTok{k: VKey}
+
+type Tokens is Data:
+  TNil{}
+  TCons{head: Token, tail: Tokens}
+
+# A chord is folded left-to-right: modifier tokens set their bit, key tokens are
+# only counted.
+def key_count(ts: Tokens) -> Nat:
+  match ts:
+    case TNil{}:
+      0n
+    case TCons{+h, +t}:
+      match h:
+        case ModTok{+m}:
+          key_count(t)
+        case KeyTok{+k}:
+          (1n + key_count(t) : Nat)
+
+def fold_mods(ts: Tokens, acc: Mods) -> Mods:
+  match ts:
+    case TNil{}:
+      acc
+    case TCons{+h, +t}:
+      match h:
+        case ModTok{+m}:
+          fold_mods(t, set_mod(m, acc))
+        case KeyTok{+k}:
+          fold_mods(t, acc)
+
 # Exactly one non-modifier key token is accepted.
 def valid_key_count(n: Nat) -> Bool:
   match n:
@@ -446,8 +481,13 @@ type Parsed is Data:
   Parsed{mods: Mods, norepeat: Bool, ok: Bool}
 
 # `MOD_NOREPEAT` is unconditionally part of every parsed chord.
-def parse_hotkey_chord(n: Nat, s: Mods) -> Parsed:
-  Parsed{s, True{}, valid_key_count(n)}
+def parse_hotkey_chord(+ts: Tokens) -> Parsed:
+  Parsed{fold_mods(ts, empty_mods()), True{}, valid_key_count(key_count(ts))}
+
+def parsed_mods(p: Parsed) -> Mods:
+  match p:
+    case Parsed{+m, +nr, +ok}:
+      m
 
 def parsed_norepeat(p: Parsed) -> Bool:
   match p:
@@ -461,9 +501,16 @@ def parsed_ok(p: Parsed) -> Bool:
 
 
 
-
-
-
-
-
-
+# Does the list contain at least one primary monitor?
+def has_primary(l: MonList) -> Bool:
+  match l:
+    case MNil{}:
+      False{}
+    case MCons{+m, +rest}:
+      match m:
+        case Mon{+id, +p, +wk}:
+          match p:
+            case True{}:
+              True{}
+            case False{}:
+              has_primary(rest)

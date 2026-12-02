@@ -97,6 +97,53 @@ def BDisc(b: Bool) -> Type:
 def absurd_false_true(h: {False{} == True{} : Bool}) -> Empty:
   %h : {BDisc(_) : Type}
   Unit{}
+def TDisc(b: Bool) -> Type:
+  match b:
+    case True{}:
+      Unit
+    case False{}:
+      Empty
+
+def absurd_true_false(h: {True{} == False{} : Bool}) -> Empty:
+  %h : {TDisc(_) : Type}
+  Unit{}
+
+def or_true_right(+a: Bool) -> {Bool.or(a, True{}) == True{} : Bool}:
+  match a:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+def no_or_true(+a: Bool, h: {Bool.or(a, True{}) == False{} : Bool}) -> Empty:
+  match a:
+    case False{}:
+      absurd_true_false(h)
+    case True{}:
+      absurd_true_false(h)
+
+def or_false_left(+a: Bool, +b: Bool, h: {Bool.or(a, b) == False{} : Bool}) -> {a == False{} : Bool}:
+  match a b:
+    case False{} False{}:
+      {==}
+    case False{} True{}:
+      Empty.absurd({False{} == False{} : Bool}, absurd_true_false(h))
+    case True{} False{}:
+      Empty.absurd({True{} == False{} : Bool}, absurd_true_false(h))
+    case True{} True{}:
+      Empty.absurd({True{} == False{} : Bool}, absurd_true_false(h))
+
+def or_false_right(+a: Bool, +b: Bool, h: {Bool.or(a, b) == False{} : Bool}) -> {b == False{} : Bool}:
+  match a b:
+    case False{} False{}:
+      {==}
+    case False{} True{}:
+      Empty.absurd({True{} == False{} : Bool}, absurd_true_false(h))
+    case True{} False{}:
+      Empty.absurd({False{} == False{} : Bool}, absurd_true_false(h))
+    case True{} True{}:
+      Empty.absurd({True{} == False{} : Bool}, absurd_true_false(h))
+
 
 def sub_lt(
   a: Nat,
@@ -217,8 +264,31 @@ def and4_true(
 # 1. clamp_to_rect
 # ===========================================================================
 
-def Laws.clamp_idempotent(v, lo, s):
-  place_idempotent(v, lo, s)
+def Laws.clamp_idempotent(r, b):
+  match r:
+    case model.Rect{+rx, +ry, +rw, +rh}:
+      match b:
+        case model.Rect{+bx, +by, +bw, +bh}:
+          +sw = Nat.sub(bw, rw)
+          +sh = Nat.sub(bh, rh)
+          e_x = Equal.cong(
+            Nat, model.Rect,
+            x => model.Rect{x, model.place_axis(model.place_axis(ry, by, sh), by, sh), rw, rh},
+            model.place_axis(model.place_axis(rx, bx, sw), bx, sw),
+            model.place_axis(rx, bx, sw),
+            place_idempotent(rx, bx, sw))
+          e_y = Equal.cong(
+            Nat, model.Rect,
+            y => model.Rect{model.place_axis(rx, bx, sw), y, rw, rh},
+            model.place_axis(model.place_axis(ry, by, sh), by, sh),
+            model.place_axis(ry, by, sh),
+            place_idempotent(ry, by, sh))
+          Equal.trans(
+            model.Rect,
+            model.Rect{model.place_axis(model.place_axis(rx, bx, sw), bx, sw), model.place_axis(model.place_axis(ry, by, sh), by, sh), rw, rh},
+            model.Rect{model.place_axis(rx, bx, sw), model.place_axis(model.place_axis(ry, by, sh), by, sh), rw, rh},
+            model.Rect{model.place_axis(rx, bx, sw), model.place_axis(ry, by, sh), rw, rh},
+            e_x, e_y)
 def Laws.clamp_preserves_width(r, b):
   match r:
     case model.Rect{+rx, +ry, +rw, +rh}:
@@ -356,6 +426,106 @@ def Laws.resolve_positive_height(cfg, w, h, l):
 # 3. select_monitor / is_target_monitor_connected
 # ===========================================================================
 
+def first_primary_none(+fb: model.Mon, +l: model.MonList, h: {model.has_primary(l) == False{} : Bool}) -> {model.first_primary(fb, l) == fb : model.Mon}:
+  match l:
+    case model.MNil{}:
+      {==}
+    case model.MCons{+m, +rest}:
+      match m:
+        case model.Mon{+id, +p, +wk}:
+          match p:
+            case True{}:
+              Empty.absurd({model.Mon{id, True{}, wk} == fb : model.Mon}, absurd_true_false(h))
+            case False{}:
+              first_primary_none(fb, rest, h)
+
+def first_primary_primary(+fb: model.Mon, +l: model.MonList, h: {model.has_primary(l) == True{} : Bool}) -> {model.mon_primary(model.first_primary(fb, l)) == True{} : Bool}:
+  match l:
+    case model.MNil{}:
+      Empty.absurd({model.mon_primary(model.first_primary(fb, model.MNil{})) == True{} : Bool}, absurd_false_true(h))
+    case model.MCons{+m, +rest}:
+      match m:
+        case model.Mon{+id, +p, +wk}:
+          match p:
+            case True{}:
+              {==}
+            case False{}:
+              first_primary_primary(fb, rest, h)
+
+def pick_ma_miss(+fb: model.Mon, +l: model.MonList, h: {model.has_id(model.MA{}, l) == False{} : Bool}) -> {model.pick_ma(l, fb) == fb : model.Mon}:
+  match l:
+    case model.MNil{}:
+      {==}
+    case model.MCons{+m, +rest}:
+      match m:
+        case model.Mon{+id, +p, +wk}:
+          match id:
+            case model.MA{}:
+              Empty.absurd({model.Mon{model.MA{}, p, wk} == fb : model.Mon}, no_or_true(model.has_id(model.MA{}, rest), h))
+            case model.MB{}:
+              pick_ma_miss(fb, rest, or_false_left(model.has_id(model.MA{}, rest), False{}, h))
+            case model.MC{}:
+              pick_ma_miss(fb, rest, or_false_left(model.has_id(model.MA{}, rest), False{}, h))
+
+def pick_mb_miss(+fb: model.Mon, +l: model.MonList, h: {model.has_id(model.MB{}, l) == False{} : Bool}) -> {model.pick_mb(l, fb) == fb : model.Mon}:
+  match l:
+    case model.MNil{}:
+      {==}
+    case model.MCons{+m, +rest}:
+      match m:
+        case model.Mon{+id, +p, +wk}:
+          match id:
+            case model.MA{}:
+              pick_mb_miss(fb, rest, or_false_left(model.has_id(model.MB{}, rest), False{}, h))
+            case model.MB{}:
+              Empty.absurd({model.Mon{model.MB{}, p, wk} == fb : model.Mon}, no_or_true(model.has_id(model.MB{}, rest), h))
+            case model.MC{}:
+              pick_mb_miss(fb, rest, or_false_left(model.has_id(model.MB{}, rest), False{}, h))
+
+def pick_mc_miss(+fb: model.Mon, +l: model.MonList, h: {model.has_id(model.MC{}, l) == False{} : Bool}) -> {model.pick_mc(l, fb) == fb : model.Mon}:
+  match l:
+    case model.MNil{}:
+      {==}
+    case model.MCons{+m, +rest}:
+      match m:
+        case model.Mon{+id, +p, +wk}:
+          match id:
+            case model.MA{}:
+              pick_mc_miss(fb, rest, or_false_left(model.has_id(model.MC{}, rest), False{}, h))
+            case model.MB{}:
+              pick_mc_miss(fb, rest, or_false_left(model.has_id(model.MC{}, rest), False{}, h))
+            case model.MC{}:
+              Empty.absurd({model.Mon{model.MC{}, p, wk} == fb : model.Mon}, no_or_true(model.has_id(model.MC{}, rest), h))
+
+def pick_name_miss(name: model.Mid, +l: model.MonList, +fb: model.Mon, h: {model.has_id(name, l) == False{} : Bool}) -> {model.pick_name(name, l, fb) == fb : model.Mon}:
+  match name:
+    case model.MA{}:
+      pick_ma_miss(fb, l, h)
+    case model.MB{}:
+      pick_mb_miss(fb, l, h)
+    case model.MC{}:
+      pick_mc_miss(fb, l, h)
+
+def le_succ_inv(+a: Nat, +b: Nat, h: {Nat.is_le((1n + a : Nat), (1n + b : Nat)) == True{} : Bool}) -> {Nat.is_le(a, b) == True{} : Bool}:
+  h
+
+def le_succ_zero_false(+x: Nat, h: {Nat.is_le((1n + x : Nat), 0n) == True{} : Bool}) -> Empty:
+  match x:
+    case 0n:
+      absurd_false_true(h)
+    case 1n+q:
+      absurd_false_true(h)
+
+def pick_index_oob(+fb: model.Mon, n: Nat, l: model.MonList, h: {Nat.is_le(model.len(l), n) == True{} : Bool}) -> {model.pick_index(n, l, fb) == fb : model.Mon}:
+  match n l:
+    case 0n model.MNil{}:
+      {==}
+    case 0n model.MCons{+m, +rest}:
+      Empty.absurd({m == fb : model.Mon}, le_succ_zero_false(model.len(rest), h))
+    case 1n+p model.MNil{}:
+      {==}
+    case 1n+p model.MCons{m, rest}:
+      pick_index_oob(fb, p, rest, h)
 def Laws.select_totality(m, rest, t):
   match t:
     case model.TIndex{n}:
@@ -429,17 +599,13 @@ def Laws.connected_absent_name(name, l, h):
 # 4. snap_rect_to_edges
 # ===========================================================================
 
-def snap_take_true(+v: Nat, +c: Nat, +t: Nat) -> {model.snap_bool(v, c, t, True{}) == c : Nat}:
+def rw_self(+v: Nat, +c: Nat, +t: Nat) -> {model.within(v, c, t) == model.within(v, c, t) : Bool}:
   {==}
-
-def snap_take_false(+v: Nat, +c: Nat, +t: Nat) -> {model.snap_bool(v, c, t, False{}) == v : Nat}:
-  {==}
-
 def snap_bool_bound(
   +v: Nat,
   +c: Nat,
   +t: Nat,
-  take: Bool,
+  +take: Bool,
   h: {model.within(v, c, t) == take : Bool},
 ) -> {Nat.is_le(model.dist(model.snap_bool(v, c, t, take), v), t) == True{} : Bool}:
   match take:
@@ -458,7 +624,7 @@ def snap_bool_idem(
   +v: Nat,
   +c: Nat,
   +t: Nat,
-  take: Bool,
+  +take: Bool,
   h: {model.within(v, c, t) == take : Bool},
 ) -> {model.snap_bool(model.snap_bool(v, c, t, take), c, t, model.within(model.snap_bool(v, c, t, take), c, t)) == model.snap_bool(v, c, t, take) : Nat}:
   match take:
@@ -477,6 +643,46 @@ def snap_bool_idem(
         False{},
         h)
 
+def Laws.select_name_absent_falls_back(m, rest, name, h):
+  Equal.cong(
+    model.Mon, Maybe<model.Mon>,
+    z => Some{z},
+    model.pick_name(name, model.MCons{m, rest}, model.primary_mon(model.MCons{m, rest})),
+    model.primary_mon(model.MCons{m, rest}),
+    pick_name_miss(name, model.MCons{m, rest}, model.primary_mon(model.MCons{m, rest}), h))
+
+def Laws.select_index_oob_falls_back(m, rest, n, h):
+  Equal.cong(
+    model.Mon, Maybe<model.Mon>,
+    z => Some{z},
+    model.pick_index(n, model.MCons{m, rest}, model.primary_mon(model.MCons{m, rest})),
+    model.primary_mon(model.MCons{m, rest}),
+    pick_index_oob(model.primary_mon(model.MCons{m, rest}), n, model.MCons{m, rest}, h))
+
+def Laws.primary_mon_is_primary(l, h):
+  match l:
+    case model.MNil{}:
+      Empty.absurd({model.mon_primary(model.primary_mon(model.MNil{})) == True{} : Bool}, absurd_false_true(h))
+    case model.MCons{+m, +rest}:
+      match m:
+        case model.Mon{+id, +p, +wk}:
+          match p:
+            case True{}:
+              {==}
+            case False{}:
+              first_primary_primary(model.Mon{id, False{}, wk}, rest, h)
+
+def Laws.primary_mon_head_fallback(m, rest, h):
+  match m:
+    case model.Mon{+id, +p, +wk}:
+      match p:
+        case True{}:
+          Empty.absurd(
+            {model.primary_mon(model.MCons{model.Mon{id, True{}, wk}, rest}) == model.Mon{id, True{}, wk} : model.Mon},
+            absurd_true_false(h))
+        case False{}:
+          first_primary_none(model.Mon{id, False{}, wk}, rest, h)
+
 def Laws.snap_preserves_width(r, wa, t):
   match r:
     case model.Rect{+x, +y, +w, +h}:
@@ -487,43 +693,48 @@ def Laws.snap_preserves_height(r, wa, t):
     case model.Rect{+x, +y, +w, +h}:
       {==}
 
-def Laws.snap_displacement(v, c, t, take, h):
-  match take:
-    case True{}:
-      h
-    case False{}:
-      Equal.trans(
-        Bool,
-        Nat.is_le(model.dist(v, v), t),
-        Nat.is_le(0n, t),
-        True{},
-        Equal.cong(Nat, Bool, x => Nat.is_le(x, t), model.dist(v, v), 0n, dist_self(v)),
-        le_zero(t))
+def Laws.snap_displacement_x(r, wa, t):
+  match r:
+    case model.Rect{+x, +y, +w, +h}:
+      match wa:
+        case model.Rect{+ax, +ay, +aw, +ah}:
+          snap_bool_bound(x, ax, t, model.within(x, ax, t), rw_self(x, ax, t))
 
-def Laws.snap_idempotent(v, c, t, take, h):
-  match take:
-    case True{}:
-      Equal.cong(
-        Bool, Nat,
-        b => model.snap_bool(c, c, t, b),
-        model.within(c, c, t),
-        True{},
-        within_self(c, t))
-    case False{}:
-      Equal.cong(
-        Bool, Nat,
-        b => model.snap_bool(v, c, t, b),
-        model.within(v, c, t),
-        False{},
-        h)
+def Laws.snap_displacement_y(r, wa, t):
+  match r:
+    case model.Rect{+x, +y, +w, +h}:
+      match wa:
+        case model.Rect{+ax, +ay, +aw, +ah}:
+          snap_bool_bound(y, ay, t, model.within(y, ay, t), rw_self(y, ay, t))
 
-# ===========================================================================
-# 5. Hotkey chords
-# ===========================================================================
-
-def Laws.hotkey_modifier_commutes(s, a, b):
-  match s:
-    case model.Mods{+sa, +sc, +ss, +sw}:
+def Laws.snap_idempotent(r, wa, t):
+  match r:
+    case model.Rect{+x, +y, +w, +h}:
+      match wa:
+        case model.Rect{+ax, +ay, +aw, +ah}:
+          +x1 = model.snap_axis(x, ax, t)
+          +y1 = model.snap_axis(y, ay, t)
+          +x2 = model.snap_axis(x1, ax, t)
+          +y2 = model.snap_axis(y1, ay, t)
+          e_x = Equal.cong(
+            Nat, model.Rect,
+            z => model.Rect{z, y2, w, h},
+            x2, x1,
+            snap_bool_idem(x, ax, t, model.within(x, ax, t), rw_self(x, ax, t)))
+          e_y = Equal.cong(
+            Nat, model.Rect,
+            z => model.Rect{x1, z, w, h},
+            y2, y1,
+            snap_bool_idem(y, ay, t, model.within(y, ay, t), rw_self(y, ay, t)))
+          Equal.trans(
+            model.Rect,
+            model.Rect{x2, y2, w, h},
+            model.Rect{x1, y2, w, h},
+            model.Rect{x1, y1, w, h},
+            e_x, e_y)
+def sc(+x: model.Mods, +a: model.Mod, +b: model.Mod) -> {model.set_mod(b, model.set_mod(a, x)) == model.set_mod(a, model.set_mod(b, x)) : model.Mods}:
+  match x:
+    case model.Mods{+sa, +sc2, +ss, +sw}:
       match a b:
         case model.MAlt{} model.MAlt{}:
           {==}
@@ -558,9 +769,9 @@ def Laws.hotkey_modifier_commutes(s, a, b):
         case model.MWin{} model.MWin{}:
           {==}
 
-def Laws.hotkey_modifier_idempotent(s, a):
-  match s:
-    case model.Mods{+sa, +sc, +ss, +sw}:
+def si(+x: model.Mods, +a: model.Mod) -> {model.set_mod(a, model.set_mod(a, x)) == model.set_mod(a, x) : model.Mods}:
+  match x:
+    case model.Mods{+sa, +sc2, +ss, +sw}:
       match a:
         case model.MAlt{}:
           {==}
@@ -571,19 +782,56 @@ def Laws.hotkey_modifier_idempotent(s, a):
         case model.MWin{}:
           {==}
 
-def Laws.hotkey_norepeat_always_set(n, s):
+def vk_zero() -> {model.valid_key_count(0n) == False{} : Bool}:
   {==}
 
-def Laws.hotkey_key_count_governs_acceptance(n, s):
-  {==}
-
-def Laws.hotkey_rejects_zero_keys(s):
-  {==}
-
-def Laws.hotkey_rejects_two_or_more_keys(k, s):
+def vk_ge2k(+k: Nat) -> {model.valid_key_count((2n + k : Nat)) == False{} : Bool}:
   match k:
     case 0n:
       {==}
     case 1n+p:
       {==}
+def Laws.hotkey_modifier_commutes(a, b, rest):
+  Equal.cong(
+    model.Mods, model.Mods,
+    x => model.fold_mods(rest, x),
+    model.set_mod(b, model.set_mod(a, model.empty_mods())),
+    model.set_mod(a, model.set_mod(b, model.empty_mods())),
+    sc(model.empty_mods(), a, b))
+
+def Laws.hotkey_modifier_idempotent(a, rest):
+  Equal.cong(
+    model.Mods, model.Mods,
+    x => model.fold_mods(rest, x),
+    model.set_mod(a, model.set_mod(a, model.empty_mods())),
+    model.set_mod(a, model.empty_mods()),
+    si(model.empty_mods(), a))
+
+def Laws.hotkey_norepeat_always_set(ts):
+  {==}
+
+def Laws.hotkey_key_count_governs_acceptance(ts):
+  {==}
+
+def Laws.hotkey_rejects_zero_keys(ts, h):
+  Equal.trans(
+    Bool,
+    model.valid_key_count(model.key_count(ts)),
+    model.valid_key_count(0n),
+    False{},
+    Equal.cong(Nat, Bool, x => model.valid_key_count(x), model.key_count(ts), 0n, h),
+    vk_zero())
+
+def Laws.hotkey_rejects_two_or_more_keys(ts, k, h):
+  Equal.trans(
+    Bool,
+    model.valid_key_count(model.key_count(ts)),
+    model.valid_key_count((2n + k : Nat)),
+    False{},
+    Equal.cong(Nat, Bool, x => model.valid_key_count(x), model.key_count(ts), (2n + k : Nat), h),
+    vk_ge2k(k))
+
+
+
+
 

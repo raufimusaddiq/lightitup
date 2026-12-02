@@ -54,16 +54,19 @@ pub(crate) fn mat4_inverse(m: &M4) -> M4 {
     inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
     inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
     let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
-    if det.abs() < 1e-20 {
+    // NaN/Inf determinants must never leak through: `NaN < 1e-20` is false.
+    if !det.is_finite() || det.abs() < 1e-20 {
         return IDENTITY;
     }
     let s = 1.0 / det;
-    [
+    let out = [
         [inv[0] * s, inv[1] * s, inv[2] * s, inv[3] * s],
         [inv[4] * s, inv[5] * s, inv[6] * s, inv[7] * s],
         [inv[8] * s, inv[9] * s, inv[10] * s, inv[11] * s],
         [inv[12] * s, inv[13] * s, inv[14] * s, inv[15] * s],
-    ]
+    ];
+    // Cofactor arithmetic can still overflow to Inf for extreme finite inputs.
+    if out.iter().flatten().all(|v| v.is_finite()) { out } else { IDENTITY }
 }
 
 pub(crate) fn transform_point(m: &M4, p: [f32; 3]) -> [f32; 3] {
@@ -435,6 +438,113 @@ mod tests {
                     for k in 0..3 {
                         prop_assert!(c[k] >= tb.min[k] - 1e-4 && c[k] <= tb.max[k] + 1e-4);
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bend_conformance {
+    use super::*;
+
+    fn mat(vals: [f32; 16]) -> M4 {
+        [
+            [vals[0], vals[1], vals[2], vals[3]],
+            [vals[4], vals[5], vals[6], vals[7]],
+            [vals[8], vals[9], vals[10], vals[11]],
+            [vals[12], vals[13], vals[14], vals[15]],
+        ]
+    }
+
+    fn approx_eq(a: &M4, b: &M4, tol: f32) -> bool {
+        a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    #[test]
+    fn inverse_nan_det_returns_identity() {
+        let mut m = IDENTITY;
+        m[1][1] = f32::NAN;
+        assert_eq!(mat4_inverse(&m), IDENTITY, "NaN determinant must fall back to IDENTITY");
+
+        let all_nan = mat([f32::NAN; 16]);
+        assert_eq!(mat4_inverse(&all_nan), IDENTITY);
+    }
+
+    #[test]
+    fn inverse_inf_det_returns_identity() {
+        let mut m = IDENTITY;
+        m[0][0] = f32::INFINITY;
+        assert_eq!(mat4_inverse(&m), IDENTITY, "Inf determinant must fall back to IDENTITY");
+
+        let mut m = IDENTITY;
+        m[2][2] = f32::NEG_INFINITY;
+        assert_eq!(mat4_inverse(&m), IDENTITY);
+    }
+
+    #[test]
+    fn inverse_tiny_det_returns_identity() {
+        let m = mat4_trs([0.0; 3], [0.0; 3], [1e-8, 1e-8, 1e-8]);
+        assert!(mat4_inverse(&m) == IDENTITY, "|det| < 1e-20 must fall back to IDENTITY");
+    }
+
+    #[test]
+    fn inverse_is_always_finite() {
+        let mut candidates = vec![
+            mat([f32::NAN; 16]),
+            mat([f32::INFINITY; 16]),
+            mat([f32::NEG_INFINITY; 16]),
+            mat([1e38; 16]),
+            mat([0.0; 16]),
+        ];
+        let mut m = IDENTITY;
+        m[0][1] = f32::NAN;
+        candidates.push(m);
+        let mut m = mat4_trs([1.0, -2.0, 3.0], [10.0, 20.0, 30.0], [2.0, 0.5, 1.5]);
+        m[3][0] = f32::INFINITY;
+        candidates.push(m);
+        candidates.push(mat4_mul(
+            &mat4_trs([1e30; 3], [1.0, 2.0, 3.0], [1e30; 3]),
+            &mat4_trs([-1e30; 3], [0.0; 3], [1e-30; 3]),
+        ));
+        for (i, m) in candidates.iter().enumerate() {
+            let inv = mat4_inverse(m);
+            assert!(is_finite_m4(&inv), "inverse {i} leaked a non-finite value: {inv:?}");
+        }
+    }
+
+    #[test]
+    fn matrix_identity_laws() {
+        let candidates = [
+            mat4_trs([0.0; 3], [0.0; 3], [1.0; 3]),
+            mat4_trs([1.0, -2.0, 3.0], [10.0, 20.0, 30.0], [2.0, 0.5, 1.5]),
+            mat4_trs([-4.0, 8.0, 0.25], [-90.0, 45.0, 180.0], [1e-3, 3.0, 7.0]),
+        ];
+        for m in candidates {
+            assert!(approx_eq(&mat4_mul(&IDENTITY, &m), &m, 0.0), "I·M != M");
+            assert!(approx_eq(&mat4_mul(&m, &IDENTITY), &m, 0.0), "M·I != M");
+        }
+    }
+
+    #[test]
+    fn aabb_union_is_a_join_semilattice() {
+        let boxes = [
+            Aabb { min: [-1.0, -2.0, -3.0], max: [4.0, 5.0, 6.0] },
+            Aabb { min: [0.0; 3], max: [0.0; 3] },
+            Aabb { min: [-10.0, 2.0, -0.5], max: [-9.0, 3.0, 0.5] },
+            Aabb { min: [7.0, -8.0, 9.0], max: [7.5, -7.5, 9.5] },
+        ];
+        for a in boxes {
+            for b in boxes {
+                assert_eq!(a.union(b), b.union(a), "union is not commutative");
+                for c in boxes {
+                    assert_eq!(a.union(b).union(c), a.union(b.union(c)), "union is not associative");
+                }
+                assert_eq!(a.union(a), a, "union is not idempotent");
+                let u = a.union(b);
+                for k in 0..3 {
+                    assert!(u.min[k] <= a.min[k] && u.min[k] <= b.min[k], "union does not contain its operands");
+                    assert!(u.max[k] >= a.max[k] && u.max[k] >= b.max[k], "union does not contain its operands");
                 }
             }
         }

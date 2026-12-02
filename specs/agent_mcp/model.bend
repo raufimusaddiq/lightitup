@@ -224,6 +224,68 @@ def origin_ok(o: Origin) -> Bool:
         False{})
 
 # ---------------------------------------------------------------------------
+# MCP HTTP Bearer auth gate model (mirrors check_mcp_http_request).
+#
+# The server always runs with a configured token. A bad Origin wins with 403;
+# otherwise a missing or non-matching exact `Bearer` token is 401; only a
+# permitted Origin plus the exact token is 200 OK.
+# ---------------------------------------------------------------------------
+
+type OriginHeader is Data:
+  OHValid{}
+  OHInvalid{}
+  OHAbsent{}
+
+type PermittedOrigin is Data:
+  PValid{}
+  PAbsent{}
+
+def origin_of(p: PermittedOrigin) -> OriginHeader:
+  match p:
+    case PValid{}:
+      OHValid{}
+    case PAbsent{}:
+      OHAbsent{}
+
+type AuthHeader is Data:
+  AuthExact{}
+  AuthWrong{}
+  AuthMissing{}
+
+type Gate is Data:
+  GateAllow{}
+  GateForbidden{}
+  GateUnauthorized{}
+
+def auth_gate(a: AuthHeader) -> Gate:
+  match a:
+    case AuthExact{}:
+      GateAllow{}
+    case AuthWrong{}:
+      GateUnauthorized{}
+    case AuthMissing{}:
+      GateUnauthorized{}
+
+# Origin is checked first: a rejected Origin is 403 even for a valid token.
+def gate(o: OriginHeader, a: AuthHeader) -> Gate:
+  match o:
+    case OHInvalid{}:
+      GateForbidden{}
+    case OHValid{}:
+      auth_gate(a)
+    case OHAbsent{}:
+      auth_gate(a)
+
+def gate_status(g: Gate) -> Nat:
+  match g:
+    case GateAllow{}:
+      200n
+    case GateForbidden{}:
+      403n
+    case GateUnauthorized{}:
+      401n
+
+# ---------------------------------------------------------------------------
 # Codemode Levenshtein suggestion model (mirrors codemode.rs __levenshtein /
 # __suggest). Strings are the four-element model {"", "a", "b", "ab"}; lev is
 # their exact edit distance. A suggestion is offered iff the best distance is
@@ -284,65 +346,27 @@ def str_eq(a: Str, b: Str) -> Bool:
     case _ _:
       False{}
 
-# Distance classes: D0..D3 are the accepted band, DFar is beyond the threshold.
-type Dist is Data:
-  D0{}
-  D1{}
-  D2{}
-  D3{}
-  DFar{}
+# Suggestion distances: a hint is offered iff the best distance is <= 3.
+# `AtMostThree` is the 0..=3 slice of Nat as four constructors, so the
+# acceptance band is proven for every member of 0n..=3n.
+type AtMostThree is Data:
+  T0{}
+  T1{}
+  T2{}
+  T3{}
 
-type WithinDist is Data:
-  W0{}
-  W1{}
-  W2{}
-  W3{}
-
-type FarDist is Data:
-  FFar{}
-
-def dist_rank(d: Dist) -> Nat:
-  match d:
-    case D0{}:
+def rank_of(t: AtMostThree) -> Nat:
+  match t:
+    case T0{}:
       0n
-    case D1{}:
+    case T1{}:
       1n
-    case D2{}:
+    case T2{}:
       2n
-    case D3{}:
+    case T3{}:
       3n
-    case DFar{}:
-      4n
 
-def within_dist(w: WithinDist) -> Dist:
-  match w:
-    case W0{}:
-      D0{}
-    case W1{}:
-      D1{}
-    case W2{}:
-      D2{}
-    case W3{}:
-      D3{}
-
-def far_dist(f: FarDist) -> Dist:
-  match f:
-    case FFar{}:
-      DFar{}
-
-# __suggest hands back a hint only while the best distance is <= 3.
-def suggests(d: Dist) -> Bool:
-  match d:
-    case D0{}:
-      True{}
-    case D1{}:
-      True{}
-    case D2{}:
-      True{}
-    case D3{}:
-      True{}
-    case DFar{}:
-      False{}
-
-def within_three(d: Dist) -> Bool:
-  Nat.is_le(dist_rank(d), 3n)
+# Defined directly on Nat: __suggest hands back a hint exactly while the best
+# distance is at most three.
+def suggests(n: Nat) -> Bool:
+  Nat.is_le(n, 3n)

@@ -414,31 +414,50 @@ def Laws.levenshtein_triangle(a, b, c):
             case M.SAB{}:
               {==}
 
-def Laws.suggests_iff_within_three(d):
-  match d:
-    case M.D0{}:
+def Laws.suggests_iff_at_most_three(n):
+  {==}
+
+def Laws.suggests_accepts_0_to_3(t):
+  match t:
+    case M.T0{}:
       {==}
-    case M.D1{}:
+    case M.T1{}:
       {==}
-    case M.D2{}:
+    case M.T2{}:
       {==}
-    case M.D3{}:
-      {==}
-    case M.DFar{}:
+    case M.T3{}:
       {==}
 
-def Laws.suggests_accepts_within_threshold(w):
-  match w:
-    case M.W0{}:
+def Laws.suggests_rejects_above_three(k):
+  {==}
+
+# ---------------------------------------------------------------------------
+# MCP HTTP Bearer auth gate
+# ---------------------------------------------------------------------------
+
+def Laws.bad_origin_is_403(a):
+  {==}
+
+def Laws.bad_origin_beats_valid_token(a):
+  {==}
+
+def Laws.missing_bearer_is_401(o):
+  match o:
+    case M.PValid{}:
       {==}
-    case M.W1{}:
-      {==}
-    case M.W2{}:
-      {==}
-    case M.W3{}:
+    case M.PAbsent{}:
       {==}
 
-def Laws.suggests_rejects_beyond_threshold(f):
-  match f:
-    case M.FFar{}:
+def Laws.wrong_bearer_is_401(o):
+  match o:
+    case M.PValid{}:
+      {==}
+    case M.PAbsent{}:
+      {==}
+
+def Laws.permitted_request_is_200(o):
+  match o:
+    case M.PValid{}:
+      {==}
+    case M.PAbsent{}:
       {==}

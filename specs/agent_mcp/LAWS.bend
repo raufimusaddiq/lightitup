@@ -113,16 +113,44 @@ law levenshtein_triangle:
   for c: M.Str
   {Nat.is_le(M.lev(a, c), Nat.add(M.lev(a, b), M.lev(b, c))) == True{} : Bool}
 
-# Suggestion threshold: a hint is offered exactly when the best distance is
-# at most three.
-law suggests_iff_within_three:
-  for d: M.Dist
-  {M.suggests(d) == M.within_three(d) : Bool}
+# Suggestion threshold on Nat: a hint is offered exactly when the best
+# distance is at most three, for every Nat.
+law suggests_iff_at_most_three:
+  for n: Nat
+  {M.suggests(n) == Nat.is_le(n, 3n) : Bool}
 
-law suggests_accepts_within_threshold:
-  for w: M.WithinDist
-  {M.suggests(M.within_dist(w)) == True{} : Bool}
+# Every distance in 0n..=3n is accepted.
+law suggests_accepts_0_to_3:
+  for t: M.AtMostThree
+  {M.suggests(M.rank_of(t)) == True{} : Bool}
 
-law suggests_rejects_beyond_threshold:
-  for f: M.FarDist
-  {M.suggests(M.far_dist(f)) == False{} : Bool}
+# Every distance of the form 4n + k is rejected, for every k: Nat.
+law suggests_rejects_above_three:
+  for k: Nat
+  {M.suggests(Nat.add(4n, k)) == False{} : Bool}
+
+# --- MCP HTTP Bearer auth gate -------------------------------------------
+
+# A bad Origin is 403 regardless of the Authorization header.
+law bad_origin_is_403:
+  for a: M.AuthHeader
+  {M.gate_status(M.gate(M.OHInvalid{}, a)) == 403n : Nat}
+
+law bad_origin_beats_valid_token:
+  for a: M.AuthHeader
+  {M.gate(M.OHInvalid{}, a) == M.GateForbidden{} : M.Gate}
+
+# With a permitted Origin, a missing or wrong Bearer token is 401.
+law missing_bearer_is_401:
+  for o: M.PermittedOrigin
+  {M.gate_status(M.gate(M.origin_of(o), M.AuthMissing{})) == 401n : Nat}
+
+law wrong_bearer_is_401:
+  for o: M.PermittedOrigin
+  {M.gate_status(M.gate(M.origin_of(o), M.AuthWrong{})) == 401n : Nat}
+
+# With a permitted Origin (present valid, or absent for non-browser clients)
+# and the exact Bearer token, the request is 200.
+law permitted_request_is_200:
+  for o: M.PermittedOrigin
+  {M.gate_status(M.gate(M.origin_of(o), M.AuthExact{})) == 200n : Nat}

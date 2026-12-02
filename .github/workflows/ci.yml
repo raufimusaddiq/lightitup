@@ -1,0 +1,97 @@
+name: Bend-First CI & Conformance
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bend-proofs:
+    name: Bend 2 Formal Proofs (--verdict)
+    runs-on: ubuntu-latest
+    env:
+      BEND_NO_TELEMETRY: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Bend 2 and Lean 4.34.0 toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.bend
+            ~/.elan
+          key: ${{ runner.os }}-bend-2.0.40-lean-4.34.0
+
+      - name: Install Lean v4.34.0 (elan) and Bend 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.elan/bin/lean" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          fi
+          "$HOME/.elan/bin/elan" default leanprover/lean4:v4.34.0
+          if [ ! -x "$HOME/.bend/bin/bend" ]; then
+            curl -fsSL https://bend-lang.com/install.sh | sh
+          fi
+          echo "$HOME/.bend/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.bend/bin/bend" version
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Verify Bend spec hygiene (no @unsafe, ?TODO, or foreign imports)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE '(@unsafe|\?TODO|import\s+"[^"]*\.(c|js)")' specs/; then
+            echo "::error::Forbidden @unsafe, ?TODO, or foreign C/JS import found in specs/"
+            exit 1
+          fi
+
+      - name: Verify all Bend 2 proofs with Lean-proven BendTT kernel (--verdict)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          proofs=(specs/*/PROOF.bend)
+          if [ "${#proofs[@]}" -eq 0 ]; then
+            echo "::error::No specs/*/PROOF.bend files found"
+            exit 1
+          fi
+          for f in "${proofs[@]}"; do
+            echo "=== Checking $f ==="
+            out="$(bend "$f" --verdict 2>&1)"
+            echo "$out"
+            if ! printf '%s\n' "$out" | grep -q 'ALL PROOFS CHECK'; then
+              echo "::error::$f did not print ALL PROOFS CHECK"
+              exit 1
+            fi
+          done
+
+  rust-conformance:
+    name: Rust Workspace & Conformance (windows-x86_64)
+    needs: bend-proofs
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace & conformance test suite
+        run: cargo test --workspace

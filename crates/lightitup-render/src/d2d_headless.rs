@@ -2270,15 +2270,22 @@ pub fn resolve_asset_uri(src: &str, base_dir: Option<&Path>) -> Result<String, S
         return Err(format!("asset:// URI has an empty path: `{trimmed}`"));
     }
     let rel_path = Path::new(rel_clean);
+    let mut has_normal = false;
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
             _ => {
                 return Err(format!(
                     "unsafe asset:// path traversal rejected: `{trimmed}`"
                 ));
             }
         }
+    }
+    // Dot-only paths (`asset://.`, `asset://./`, `asset:///./`) name the assets
+    // directory itself, not a file.
+    if !has_normal {
+        return Err(format!("asset:// URI has no file component: `{trimmed}`"));
     }
     let Some(base) = base_dir else {
         return Err("asset:// URI requires a base widget directory".into());
@@ -2894,6 +2901,9 @@ mod tests {
             "asset://",
             "asset:///",
             "asset:////",
+            "asset://.",
+            "asset://./",
+            "asset:///./",
             "asset://../secret",
             "asset://../../etc/passwd",
             r"asset://\\server\share\a.png",

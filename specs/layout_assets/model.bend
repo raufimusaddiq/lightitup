@@ -402,16 +402,28 @@ def bad_comp(c: Comp) -> Bool:
     case CUnc{}:
       True{}
 
-# Assets are allowed only under a base directory, along a non-empty relative
-# path, with every component normal (`..`, absolute, and UNC are rejected).
-def asset_allowed(+has_base: Bool, cs: List<Comp>) -> Bool:
+# Asset paths are a `Data` list so the same path can be inspected by more than
+# one helper without affine-ownership gymnastics.
+type Comps is Data:
+  CNil{}
+  CCons{head: Comp, tail: Comps}
+
+def nonempty(cs: Comps) -> Bool:
   match cs:
-    case Nil{}:
+    case CNil{}:
       False{}
-    case Con{h, t}:
+    case CCons{h, t}:
+      True{}
+
+# `all_normal(CNil{}) == True{}`: the empty suffix is vacuously all-normal.
+def all_normal(cs: Comps) -> Bool:
+  match cs:
+    case CNil{}:
+      True{}
+    case CCons{h, t}:
       match h:
         case CNormal{}:
-          Bool.and(has_base, asset_allowed(has_base, t))
+          all_normal(t)
         case CParent{}:
           False{}
         case CAbs{}:
@@ -419,7 +431,20 @@ def asset_allowed(+has_base: Bool, cs: List<Comp>) -> Bool:
         case CUnc{}:
           False{}
 
-def scheme_resolve(s: Scheme, cs: List<Comp>, has_base: Bool) -> Bool:
+# Assets are allowed only under a base directory, along a non-empty path, with
+# every component normal. Emptiness and normality are separate checks, so a
+# valid non-empty all-normal path is accepted.
+def asset_allowed(+has_base: Bool, +cs: Comps) -> Bool:
+  Bool.and(has_base, Bool.and(all_normal(cs), nonempty(cs)))
+
+def append_comps(a: Comps, b: Comps) -> Comps:
+  match a:
+    case CNil{}:
+      b
+    case CCons{h, t}:
+      CCons{h, append_comps(t, b)}
+
+def scheme_resolve(s: Scheme, cs: Comps, has_base: Bool) -> Bool:
   match s:
     case SData{}:
       True{}
@@ -431,6 +456,32 @@ def scheme_resolve(s: Scheme, cs: List<Comp>, has_base: Bool) -> Bool:
       False{}
     case SOther{}:
       False{}
+
+# A resolved slot and its diagnostic. Rejected URIs wipe the slot to `None`
+# and emit `asset_path_rejected`; accepted URIs keep the payload and emit `Ok`.
+type Diag is Data:
+  Ok{}
+  AssetPathRejected{}
+
+def slot_keep(ok: Bool, p: Nat) -> Maybe<Nat>:
+  match ok:
+    case True{}:
+      Some{p}
+    case False{}:
+      None{}
+
+def slot_resolve(s: Scheme, cs: Comps, has_base: Bool, p: Nat) -> Maybe<Nat>:
+  slot_keep(scheme_resolve(s, cs, has_base), p)
+
+def diag_of(ok: Bool) -> Diag:
+  match ok:
+    case True{}:
+      Ok{}
+    case False{}:
+      AssetPathRejected{}
+
+def slot_diag(s: Scheme, cs: Comps, has_base: Bool) -> Diag:
+  diag_of(scheme_resolve(s, cs, has_base))
 
 # ===========================================================================
 # WCAG relative luminance

@@ -213,13 +213,28 @@ def Laws.other_uri_rejected(cs, hb):
   {==}
 
 def Laws.asset_requires_base(cs):
-  match cs:
-    case Nil{}:
+  {==}
+
+def Laws.asset_empty_path_rejected(hb):
+  match hb:
+    case True{}:
       {==}
-    case Con{h, t}:
+    case False{}:
+      {==}
+
+def Laws.asset_accepts_valid_path(cs, hne, hok):
+  %Equal.sym(Bool, M.all_normal(cs), True{}, hok) : {Bool.and(True{}, Bool.and(_, M.nonempty(cs))) == True{} : Bool}
+  %Equal.sym(Bool, M.nonempty(cs), True{}, hne) : {Bool.and(True{}, Bool.and(True{}, _)) == True{} : Bool}
+  {==}
+
+def all_normal_parent_false(pre: M.Comps, suf: M.Comps) -> {M.all_normal(M.append_comps(pre, M.CCons{M.CParent{}, suf})) == False{} : Bool}:
+  match pre:
+    case M.CNil{}:
+      {==}
+    case M.CCons{h, t}:
       match h:
         case M.CNormal{}:
-          {==}
+          all_normal_parent_false(t, suf)
         case M.CParent{}:
           {==}
         case M.CAbs{}:
@@ -227,19 +242,74 @@ def Laws.asset_requires_base(cs):
         case M.CUnc{}:
           {==}
 
-def Laws.asset_empty_path_rejected(hb):
+def all_normal_abs_false(pre: M.Comps, suf: M.Comps) -> {M.all_normal(M.append_comps(pre, M.CCons{M.CAbs{}, suf})) == False{} : Bool}:
+  match pre:
+    case M.CNil{}:
+      {==}
+    case M.CCons{h, t}:
+      match h:
+        case M.CNormal{}:
+          all_normal_abs_false(t, suf)
+        case M.CParent{}:
+          {==}
+        case M.CAbs{}:
+          {==}
+        case M.CUnc{}:
+          {==}
+
+def all_normal_unc_false(pre: M.Comps, suf: M.Comps) -> {M.all_normal(M.append_comps(pre, M.CCons{M.CUnc{}, suf})) == False{} : Bool}:
+  match pre:
+    case M.CNil{}:
+      {==}
+    case M.CCons{h, t}:
+      match h:
+        case M.CNormal{}:
+          all_normal_unc_false(t, suf)
+        case M.CParent{}:
+          {==}
+        case M.CAbs{}:
+          {==}
+        case M.CUnc{}:
+          {==}
+
+def Laws.asset_parent_dir_rejected_anywhere(pre, suf, hb):
+  match hb:
+    case True{}:
+      %Equal.sym(Bool, M.all_normal(M.append_comps(pre, M.CCons{M.CParent{}, suf})), False{}, all_normal_parent_false(pre, suf)) : {Bool.and(True{}, Bool.and(_, M.nonempty(M.append_comps(pre, M.CCons{M.CParent{}, suf})))) == False{} : Bool}
+      {==}
+    case False{}:
+      {==}
+
+def Laws.asset_absolute_rejected_anywhere(pre, suf, hb):
+  match hb:
+    case True{}:
+      %Equal.sym(Bool, M.all_normal(M.append_comps(pre, M.CCons{M.CAbs{}, suf})), False{}, all_normal_abs_false(pre, suf)) : {Bool.and(True{}, Bool.and(_, M.nonempty(M.append_comps(pre, M.CCons{M.CAbs{}, suf})))) == False{} : Bool}
+      {==}
+    case False{}:
+      {==}
+
+def Laws.asset_unc_rejected_anywhere(pre, suf, hb):
+  match hb:
+    case True{}:
+      %Equal.sym(Bool, M.all_normal(M.append_comps(pre, M.CCons{M.CUnc{}, suf})), False{}, all_normal_unc_false(pre, suf)) : {Bool.and(True{}, Bool.and(_, M.nonempty(M.append_comps(pre, M.CCons{M.CUnc{}, suf})))) == False{} : Bool}
+      {==}
+    case False{}:
+      {==}
+
+def Laws.rejected_slot_wiped_to_none(s, cs, hb, p, h):
+  %Equal.sym(Bool, M.scheme_resolve(s, cs, hb), False{}, h) : {M.slot_keep(_, p) == None{} : Maybe<Nat>}
   {==}
 
-def Laws.asset_normal_component_preserved(hb, cs):
+def Laws.rejected_uri_emits_asset_path_rejected(s, cs, hb, h):
+  %Equal.sym(Bool, M.scheme_resolve(s, cs, hb), False{}, h) : {M.diag_of(_) == M.AssetPathRejected{} : M.Diag}
   {==}
 
-def Laws.asset_parent_dir_rejected(hb, cs):
+def Laws.accepted_slot_kept(s, cs, hb, p, h):
+  %Equal.sym(Bool, M.scheme_resolve(s, cs, hb), True{}, h) : {M.slot_keep(_, p) == Some{p} : Maybe<Nat>}
   {==}
 
-def Laws.asset_absolute_rejected(hb, cs):
-  {==}
-
-def Laws.asset_unc_rejected(hb, cs):
+def Laws.accepted_uri_emits_ok(s, cs, hb, h):
+  %Equal.sym(Bool, M.scheme_resolve(s, cs, hb), True{}, h) : {M.diag_of(_) == M.Ok{} : M.Diag}
   {==}
 
 # ===========================================================================

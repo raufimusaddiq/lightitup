@@ -159,56 +159,96 @@ law paint_order_parent_before_child:
 # ===========================================================================
 
 law data_uri_allowed:
-  for cs: List<M.Comp>
+  for cs: M.Comps
   for hb: Bool
   {M.scheme_resolve(M.SData{}, cs, hb) == True{} : Bool}
 
 law http_uri_rejected:
-  for cs: List<M.Comp>
+  for cs: M.Comps
   for hb: Bool
   {M.scheme_resolve(M.SHttp{}, cs, hb) == False{} : Bool}
 
 law file_uri_rejected:
-  for cs: List<M.Comp>
+  for cs: M.Comps
   for hb: Bool
   {M.scheme_resolve(M.SFile{}, cs, hb) == False{} : Bool}
 
 law other_uri_rejected:
-  for cs: List<M.Comp>
+  for cs: M.Comps
   for hb: Bool
   {M.scheme_resolve(M.SOther{}, cs, hb) == False{} : Bool}
 
 # Without a base directory nothing is allowed, for every path.
 law asset_requires_base:
-  for cs: List<M.Comp>
+  for cs: M.Comps
   {M.asset_allowed(False{}, cs) == False{} : Bool}
 
 # An empty path (`asset://` / `asset:///` with nothing after the scheme) is
 # rejected even when a base directory exists.
 law asset_empty_path_rejected:
   for hb: Bool
-  {M.asset_allowed(hb, Nil{}) == False{} : Bool}
+  {M.asset_allowed(hb, M.CNil{}) == False{} : Bool}
 
-# A bad component rejects the whole path.
-law asset_normal_component_preserved:
-  for hb: Bool
-  for cs: List<M.Comp>
-  {M.asset_allowed(hb, Con{M.CNormal{}, cs}) == Bool.and(hb, M.asset_allowed(hb, cs)) : Bool}
+# Acceptance: a non-empty path whose components are all normal is allowed when
+# a base directory exists, for every such path.
+law asset_accepts_valid_path:
+  for cs: M.Comps
+  for hne: {M.nonempty(cs) == True{} : Bool}
+  for hok: {M.all_normal(cs) == True{} : Bool}
+  {M.asset_allowed(True{}, cs) == True{} : Bool}
 
-law asset_parent_dir_rejected:
+# A `..` component rejects the whole path wherever it occurs, not only first.
+law asset_parent_dir_rejected_anywhere:
+  for pre: M.Comps
+  for suf: M.Comps
   for hb: Bool
-  for cs: List<M.Comp>
-  {M.asset_allowed(hb, Con{M.CParent{}, cs}) == False{} : Bool}
+  {M.asset_allowed(hb, M.append_comps(pre, M.CCons{M.CParent{}, suf})) == False{} : Bool}
 
-law asset_absolute_rejected:
+# An absolute component rejects the whole path wherever it occurs.
+law asset_absolute_rejected_anywhere:
+  for pre: M.Comps
+  for suf: M.Comps
   for hb: Bool
-  for cs: List<M.Comp>
-  {M.asset_allowed(hb, Con{M.CAbs{}, cs}) == False{} : Bool}
+  {M.asset_allowed(hb, M.append_comps(pre, M.CCons{M.CAbs{}, suf})) == False{} : Bool}
 
-law asset_unc_rejected:
+# A UNC component rejects the whole path wherever it occurs.
+law asset_unc_rejected_anywhere:
+  for pre: M.Comps
+  for suf: M.Comps
   for hb: Bool
-  for cs: List<M.Comp>
-  {M.asset_allowed(hb, Con{M.CUnc{}, cs}) == False{} : Bool}
+  {M.asset_allowed(hb, M.append_comps(pre, M.CCons{M.CUnc{}, suf})) == False{} : Bool}
+
+# A rejected URI wipes the slot to `None` and emits `asset_path_rejected`.
+law rejected_slot_wiped_to_none:
+  for s: M.Scheme
+  for cs: M.Comps
+  for hb: Bool
+  for p: Nat
+  for h: {M.scheme_resolve(s, cs, hb) == False{} : Bool}
+  {M.slot_resolve(s, cs, hb, p) == None{} : Maybe<Nat>}
+
+law rejected_uri_emits_asset_path_rejected:
+  for s: M.Scheme
+  for cs: M.Comps
+  for hb: Bool
+  for h: {M.scheme_resolve(s, cs, hb) == False{} : Bool}
+  {M.slot_diag(s, cs, hb) == M.AssetPathRejected{} : M.Diag}
+
+# An accepted URI keeps its payload and emits `Ok`.
+law accepted_slot_kept:
+  for s: M.Scheme
+  for cs: M.Comps
+  for hb: Bool
+  for p: Nat
+  for h: {M.scheme_resolve(s, cs, hb) == True{} : Bool}
+  {M.slot_resolve(s, cs, hb, p) == Some{p} : Maybe<Nat>}
+
+law accepted_uri_emits_ok:
+  for s: M.Scheme
+  for cs: M.Comps
+  for hb: Bool
+  for h: {M.scheme_resolve(s, cs, hb) == True{} : Bool}
+  {M.slot_diag(s, cs, hb) == M.Ok{} : M.Diag}
 
 # ===========================================================================
 # 5. WCAG relative luminance (channels and luminance scaled by 1000)

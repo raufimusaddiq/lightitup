@@ -48,10 +48,20 @@ def Laws.list_index_zero(v, rest):
 
 def Laws.list_index_out_of_bounds(xs):
   match xs:
-    case Nil{}:
-      {==}
-    case Con{h, t}:
+    case M.TCons{_, t}:
       %Equal.sym(M.Tree, M.list_get(t, M.list_len(t)), M.TNull{}, Laws.list_index_out_of_bounds(t)) : {_ == M.TNull{} : M.Tree}
+      {==}
+    case M.TStr{_}:
+      {==}
+    case M.TNum{_}:
+      {==}
+    case M.TObj{_, _}:
+      {==}
+    case M.TArr{_}:
+      {==}
+    case M.TEnd{}:
+      {==}
+    case M.TNull{}:
       {==}
 
 def Laws.non_numeric_index_absent(xs):
@@ -59,13 +69,17 @@ def Laws.non_numeric_index_absent(xs):
 
 def Laws.empty_path_is_identity(t):
   match t:
-    case M.TStr{s}:
+    case M.TStr{_}:
       {==}
-    case M.TNum{n}:
+    case M.TNum{_}:
       {==}
-    case M.TObj{keys, vals}:
+    case M.TObj{_, _}:
       {==}
-    case M.TArr{items}:
+    case M.TArr{_}:
+      {==}
+    case M.TCons{_, _}:
+      {==}
+    case M.TEnd{}:
       {==}
     case M.TNull{}:
       {==}
@@ -91,6 +105,42 @@ def Laws.literal_passes_through(s, parts):
 
 def Laws.hole_inserts_value_verbatim(v, f, parts):
   {==}
+
+# ---------------------------------------------------------------------------
+# Structural substitution
+# ---------------------------------------------------------------------------
+
+def Laws.subst_preserves_object_keys(keys, vals):
+  {==}
+
+def Laws.subst_preserves_chain_length(items):
+  match items:
+    case M.TCons{_, t}:
+      %Equal.sym(Nat, M.list_len(M.subst_tree(t)), M.list_len(t), Laws.subst_preserves_chain_length(t)) : {Nat.add(1n, _) == Nat.add(1n, M.list_len(t)) : Nat}
+      {==}
+    case M.TStr{_}:
+      {==}
+    case M.TNum{_}:
+      {==}
+    case M.TObj{_, _}:
+      {==}
+    case M.TArr{_}:
+      {==}
+    case M.TEnd{}:
+      {==}
+    case M.TNull{}:
+      {==}
+
+def Laws.subst_preserves_array_length(items):
+  %Equal.sym(Nat, M.list_len(M.subst_tree(items)), M.list_len(items), Laws.subst_preserves_chain_length(items)) : {_ == M.list_len(items) : Nat}
+  {==}
+
+def Laws.subst_preserves_scalars(sc):
+  match sc:
+    case M.SNum{n}:
+      {==}
+    case M.SNull{}:
+      {==}
 
 # ---------------------------------------------------------------------------
 # Longest-prefix dotted-key resolution
@@ -184,70 +234,192 @@ def Laws.placement_without_head(b):
 # WebView2 widget-id confinement
 # ---------------------------------------------------------------------------
 
-def Laws.slash_id_rejected(a, t):
-  match a:
-    case M.IChar{}:
+def Laws.bad_shapes_rejected(sh):
+  match sh:
+    case M.BEmpty{}:
       {==}
-    case M.ISlash{}:
+    case M.BDot{}:
       {==}
-    case M.IBackslash{}:
-      {==}
-    case M.IColon{}:
-      {==}
-    case M.IDot{}:
+    case M.BDotDot{}:
       {==}
 
-def Laws.backslash_id_rejected(a, t):
-  match a:
-    case M.IChar{}:
+def Laws.id_ok_tail_slash_anywhere(pre, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.ISlash{}:
+    case Con{h, t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.ISlash{}, suf})), False{}, Laws.id_ok_tail_slash_anywhere(t, suf)) : {_ == False{} : Bool}
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.ISlash{}, suf})), False{}, Laws.id_ok_tail_slash_anywhere(t, suf)) : {_ == False{} : Bool}
+          {==}
+
+def Laws.id_ok_tail_backslash_anywhere(pre, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.IBackslash{}:
+    case Con{h, t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IBackslash{}, suf})), False{}, Laws.id_ok_tail_backslash_anywhere(t, suf)) : {_ == False{} : Bool}
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IBackslash{}, suf})), False{}, Laws.id_ok_tail_backslash_anywhere(t, suf)) : {_ == False{} : Bool}
+          {==}
+
+def Laws.id_ok_tail_colon_anywhere(pre, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.IColon{}:
+    case Con{h, t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IColon{}, suf})), False{}, Laws.id_ok_tail_colon_anywhere(t, suf)) : {_ == False{} : Bool}
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IColon{}, suf})), False{}, Laws.id_ok_tail_colon_anywhere(t, suf)) : {_ == False{} : Bool}
+          {==}
+
+def Laws.ids_nil_append_any(pre, h, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.IDot{}:
+    case Con{_, t}:
       {==}
 
-def Laws.drive_colon_id_rejected(a, t):
-  match a:
-    case M.IChar{}:
+def Laws.ids_single_dot_slash_append(pre, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.ISlash{}:
-      {==}
-    case M.IBackslash{}:
-      {==}
-    case M.IColon{}:
-      {==}
-    case M.IDot{}:
-      {==}
+    case Con{h, t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.ids_nil(M.Ids{M.kapp_id(t, Con{M.ISlash{}, suf})}), False{}, Laws.ids_nil_append_any(t, M.ISlash{}, suf)) : {_ == False{} : Bool}
+          {==}
 
-def Laws.dot_id_rejected(a):
-  match a:
-    case M.IChar{}:
+def Laws.ids_single_dot_backslash_append(pre, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.ISlash{}:
-      {==}
-    case M.IBackslash{}:
-      {==}
-    case M.IColon{}:
-      {==}
-    case M.IDot{}:
-      {==}
+    case Con{h, t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.ids_nil(M.Ids{M.kapp_id(t, Con{M.IBackslash{}, suf})}), False{}, Laws.ids_nil_append_any(t, M.IBackslash{}, suf)) : {_ == False{} : Bool}
+          {==}
 
-def Laws.dotdot_id_rejected(a):
-  match a:
-    case M.IChar{}:
+def Laws.ids_single_dot_colon_append(pre, suf):
+  match pre:
+    case Nil{}:
       {==}
-    case M.ISlash{}:
-      {==}
-    case M.IBackslash{}:
-      {==}
-    case M.IColon{}:
-      {==}
-    case M.IDot{}:
-      {==}
+    case Con{h, t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.ids_nil(M.Ids{M.kapp_id(t, Con{M.IColon{}, suf})}), False{}, Laws.ids_nil_append_any(t, M.IColon{}, suf)) : {_ == False{} : Bool}
+          {==}
 
-def Laws.ordinary_char_keeps_validity(t):
-  {==}
+def Laws.slash_rejected_anywhere(pre, suf):
+  match pre:
+    case Nil{}:
+      {==}
+    case Con{+h, +t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.ISlash{}, M.ids_list(suf)})), False{}, Laws.id_ok_tail_slash_anywhere(t, M.ids_list(suf))) : {_ == False{} : Bool}
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.ids_nil(M.Ids{M.kapp_id(t, Con{M.ISlash{}, M.ids_list(suf)})}), False{}, Laws.ids_nil_append_any(t, M.ISlash{}, M.ids_list(suf))) : {M.ids_after_nil(_, M.Ids{M.kapp_id(t, Con{M.ISlash{}, M.ids_list(suf)})}) == False{} : Bool}
+          %Equal.sym(Bool, M.ids_single_dot(M.Ids{M.kapp_id(t, Con{M.ISlash{}, M.ids_list(suf)})}), False{}, Laws.ids_single_dot_slash_append(t, M.ids_list(suf))) : {M.ids_after_single(_, M.Ids{M.kapp_id(t, Con{M.ISlash{}, M.ids_list(suf)})}) == False{} : Bool}
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.ISlash{}, M.ids_list(suf)})), False{}, Laws.id_ok_tail_slash_anywhere(t, M.ids_list(suf))) : {_ == False{} : Bool}
+          {==}
+
+def Laws.backslash_rejected_anywhere(pre, suf):
+  match pre:
+    case Nil{}:
+      {==}
+    case Con{+h, +t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IBackslash{}, M.ids_list(suf)})), False{}, Laws.id_ok_tail_backslash_anywhere(t, M.ids_list(suf))) : {_ == False{} : Bool}
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.ids_nil(M.Ids{M.kapp_id(t, Con{M.IBackslash{}, M.ids_list(suf)})}), False{}, Laws.ids_nil_append_any(t, M.IBackslash{}, M.ids_list(suf))) : {M.ids_after_nil(_, M.Ids{M.kapp_id(t, Con{M.IBackslash{}, M.ids_list(suf)})}) == False{} : Bool}
+          %Equal.sym(Bool, M.ids_single_dot(M.Ids{M.kapp_id(t, Con{M.IBackslash{}, M.ids_list(suf)})}), False{}, Laws.ids_single_dot_backslash_append(t, M.ids_list(suf))) : {M.ids_after_single(_, M.Ids{M.kapp_id(t, Con{M.IBackslash{}, M.ids_list(suf)})}) == False{} : Bool}
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IBackslash{}, M.ids_list(suf)})), False{}, Laws.id_ok_tail_backslash_anywhere(t, M.ids_list(suf))) : {_ == False{} : Bool}
+          {==}
+
+def Laws.colon_rejected_anywhere(pre, suf):
+  match pre:
+    case Nil{}:
+      {==}
+    case Con{+h, +t}:
+      match h:
+        case M.ISlash{}:
+          {==}
+        case M.IBackslash{}:
+          {==}
+        case M.IColon{}:
+          {==}
+        case M.IChar{}:
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IColon{}, M.ids_list(suf)})), False{}, Laws.id_ok_tail_colon_anywhere(t, M.ids_list(suf))) : {_ == False{} : Bool}
+          {==}
+        case M.IDot{}:
+          %Equal.sym(Bool, M.ids_nil(M.Ids{M.kapp_id(t, Con{M.IColon{}, M.ids_list(suf)})}), False{}, Laws.ids_nil_append_any(t, M.IColon{}, M.ids_list(suf))) : {M.ids_after_nil(_, M.Ids{M.kapp_id(t, Con{M.IColon{}, M.ids_list(suf)})}) == False{} : Bool}
+          %Equal.sym(Bool, M.ids_single_dot(M.Ids{M.kapp_id(t, Con{M.IColon{}, M.ids_list(suf)})}), False{}, Laws.ids_single_dot_colon_append(t, M.ids_list(suf))) : {M.ids_after_single(_, M.Ids{M.kapp_id(t, Con{M.IColon{}, M.ids_list(suf)})}) == False{} : Bool}
+          %Equal.sym(Bool, M.id_ok_tail(M.kapp_id(t, Con{M.IColon{}, M.ids_list(suf)})), False{}, Laws.id_ok_tail_colon_anywhere(t, M.ids_list(suf))) : {_ == False{} : Bool}
+          {==}

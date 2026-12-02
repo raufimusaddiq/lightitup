@@ -1,24 +1,32 @@
 use lightitup_protocol::{Anchor, CoordSpec, MonitorInfo, MonitorTarget, Rect, WindowConfig};
 
 /// Resolves a coordinate spec (`px` or percentage string like `"100%"` / `"-10%"`) against `span`.
+///
+/// Always finite: a non-finite spec (`NaN`/`Inf`, or a percentage that overflows
+/// `f32`) resolves to `0.0` instead of poisoning downstream anchor arithmetic.
 pub fn resolve_coord(spec: &CoordSpec, span: f32) -> f32 {
-    match spec {
+    let value = match spec {
         CoordSpec::Px(v) => *v,
         CoordSpec::Expr(raw) => {
             let trimmed = raw.trim();
             if let Some(pct) = trimmed.strip_suffix('%') {
                 if let Ok(val) = pct.trim().parse::<f32>() {
-                    return span * (val / 100.0);
+                    return finite_or_zero(span * (val / 100.0));
                 }
             }
             if let Some(px) = trimmed.strip_suffix("px") {
                 if let Ok(val) = px.trim().parse::<f32>() {
-                    return val;
+                    return finite_or_zero(val);
                 }
             }
             trimmed.parse::<f32>().unwrap_or(0.0)
         }
-    }
+    };
+    finite_or_zero(value)
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 /// Selects the target monitor for a widget window config, falling back to primary or first.
@@ -115,11 +123,14 @@ pub fn resolve_widget_rect(
 }
 
 /// Clamps `rect` so it stays completely inside `bounds` (when `bounds` is at least as large).
+///
+/// Arithmetic is done in `i64` so `i32::MIN`/`i32::MAX` bounds cannot overflow; the
+/// final narrowing saturates instead of wrapping.
 pub fn clamp_to_rect(mut rect: Rect, bounds: &Rect) -> Rect {
-    let max_x = bounds.x + (bounds.width - rect.width).max(0);
-    let max_y = bounds.y + (bounds.height - rect.height).max(0);
-    rect.x = rect.x.clamp(bounds.x, max_x);
-    rect.y = rect.y.clamp(bounds.y, max_y);
+    let max_x = bounds.x as i64 + (bounds.width as i64 - rect.width as i64).max(0);
+    let max_y = bounds.y as i64 + (bounds.height as i64 - rect.height as i64).max(0);
+    rect.x = (rect.x as i64).clamp(bounds.x as i64, max_x) as i32;
+    rect.y = (rect.y as i64).clamp(bounds.y as i64, max_y) as i32;
     rect
 }
 
@@ -145,39 +156,53 @@ pub fn is_target_monitor_connected(target: &MonitorTarget, monitors: &[MonitorIn
 }
 
 /// Magnetically snaps `rect` to monitor work-area edges and sibling widget edges within `threshold` px.
+///
+/// Candidate edges are computed in `i64` and saturated to `i32`, and distances are
+/// measured in `i64`, so extreme coordinates (`i32::MIN`/`i32::MAX`) cannot overflow.
 pub fn snap_rect_to_edges(
     mut rect: Rect,
     work_area: &Rect,
     siblings: &[Rect],
     threshold: i32,
 ) -> Rect {
-    let mut x_candidates = vec![work_area.x, work_area.x + work_area.width - rect.width];
-    let mut y_candidates = vec![work_area.y, work_area.y + work_area.height - rect.height];
+    let w = rect.width as i64;
+    let h = rect.height as i64;
+    let sat = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
+    let mut x_candidates = vec![
+        work_area.x,
+        sat(work_area.x as i64 + work_area.width as i64 - w),
+    ];
+    let mut y_candidates = vec![
+        work_area.y,
+        sat(work_area.y as i64 + work_area.height as i64 - h),
+    ];
 
     for sib in siblings {
         x_candidates.push(sib.x);
-        x_candidates.push(sib.x + sib.width);
-        x_candidates.push(sib.x - rect.width);
-        x_candidates.push(sib.x + sib.width - rect.width);
+        x_candidates.push(sat(sib.x as i64 + sib.width as i64));
+        x_candidates.push(sat(sib.x as i64 - w));
+        x_candidates.push(sat(sib.x as i64 + sib.width as i64 - w));
 
         y_candidates.push(sib.y);
-        y_candidates.push(sib.y + sib.height);
-        y_candidates.push(sib.y - rect.height);
-        y_candidates.push(sib.y + sib.height - rect.height);
+        y_candidates.push(sat(sib.y as i64 + sib.height as i64));
+        y_candidates.push(sat(sib.y as i64 - h));
+        y_candidates.push(sat(sib.y as i64 + sib.height as i64 - h));
     }
 
+    let threshold = threshold as i64;
     if let Some(best_x) = x_candidates
         .into_iter()
-        .min_by_key(|&c| (rect.x - c).abs())
-        && (rect.x - best_x).abs() <= threshold
+        .min_by_key(|&c| (rect.x as i64 - c as i64).abs())
+        && (rect.x as i64 - best_x as i64).abs() <= threshold
     {
         rect.x = best_x;
     }
 
     if let Some(best_y) = y_candidates
         .into_iter()
-        .min_by_key(|&c| (rect.y - c).abs())
-        && (rect.y - best_y).abs() <= threshold
+        .min_by_key(|&c| (rect.y as i64 - c as i64).abs())
+        && (rect.y as i64 - best_y as i64).abs() <= threshold
     {
         rect.y = best_y;
     }

@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use lightitup_daemon::{DEFAULT_PIPE_NAME, PipeClient};
+pub use lightitup_daemon::policy::is_loopback_http_origin;
 use lightitup_sources::{
     BuiltinCollector, fetch_http_source, read_fs_source, read_shm_source, run_command_source,
     test_stream_source,
@@ -41,8 +42,10 @@ pub fn handle_mcp_message(msg: &Value, cfg: &McpServerConfig) -> Option<Value> {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Notifications (no `id`) do not expect a JSON-RPC response.
-    if method.starts_with("notifications/") || id.is_none() {
+    // A JSON-RPC notification is exactly a message without an `id`; a message
+    // with an `id` is a request and always gets a response (even when its
+    // method name starts with `notifications/`).
+    if id.is_none() {
         return None;
     }
     let id = id.unwrap();
@@ -858,6 +861,39 @@ pub fn serve_mcp_stdio(cfg: McpServerConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// Gate for one raw HTTP request head: a loopback `Origin` and, when auth is
+/// configured, an exact `Bearer` token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpGate {
+    Allow,
+    ForbiddenOrigin,
+    Unauthorized,
+}
+
+pub fn check_mcp_http_request(head: &str, token: &str) -> HttpGate {
+    let mut auth_ok = false;
+    let mut origin_bad = false;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "authorization" && val == format!("Bearer {token}") {
+                auth_ok = true;
+            }
+            if key == "origin" && !is_loopback_http_origin(val) {
+                origin_bad = true;
+            }
+        }
+    }
+    if origin_bad {
+        HttpGate::ForbiddenOrigin
+    } else if !auth_ok {
+        HttpGate::Unauthorized
+    } else {
+        HttpGate::Allow
+    }
+}
+
 /// Runs a hardened localhost-only Streamable HTTP MCP server (`127.0.0.1` only, bearer token auth,
 /// and strict `Origin` header validation to prevent browser CSRF / DNS rebinding).
 pub async fn serve_mcp_http(
@@ -896,31 +932,16 @@ pub async fn serve_mcp_http(
                 return;
             };
 
-            let mut auth_ok = false;
-            let mut origin_bad = false;
-            for line in head.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim();
-                    if key == "authorization" && val == format!("Bearer {}", *token) {
-                        auth_ok = true;
-                    }
-                    if key == "origin"
-                        && !val.starts_with("http://127.0.0.1")
-                        && !val.starts_with("http://localhost")
-                    {
-                        origin_bad = true;
-                    }
+            match check_mcp_http_request(head, &token) {
+                HttpGate::ForbiddenOrigin => {
+                    let _ = write_http(&mut socket, "403 Forbidden", r#"{"error":"invalid origin"}"#).await;
+                    return;
                 }
-            }
-
-            if origin_bad {
-                let _ = write_http(&mut socket, "403 Forbidden", r#"{"error":"invalid origin"}"#).await;
-                return;
-            }
-            if !auth_ok {
-                let _ = write_http(&mut socket, "401 Unauthorized", r#"{"error":"missing bearer token"}"#).await;
-                return;
+                HttpGate::Unauthorized => {
+                    let _ = write_http(&mut socket, "401 Unauthorized", r#"{"error":"missing bearer token"}"#).await;
+                    return;
+                }
+                HttpGate::Allow => {}
             }
 
             let resp_body = match serde_json::from_str::<Value>(body.trim()) {

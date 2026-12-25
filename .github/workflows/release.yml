@@ -86,19 +86,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
+      - name: Install Blood v0.0.22 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip -o /tmp/blood.zip
+          mkdir -p "$HOME/.blood"
+          unzip -q /tmp/blood.zip -d "$HOME/.blood"
+          BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood.exe | head -n 1)"
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Run full Blood workspace test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg lock
+          blood check --all-errors packages/lightitup-*/src/ vendor/psychoscript/src/
+          for p in packages/lightitup-*; do
+            blood test "$p/src/"
+          done
+          blood test vendor/psychoscript/src/runtime_tests.blood
 
-      - name: Run full workspace test suite
-        run: cargo test --workspace
-
-      - name: Build release binary (LTO-stripped)
-        run: cargo build --release -p lightitup-cli
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build lightitup.cli.main -o dist/lightitup.exe
 
       - name: Digitally sign lightitup.exe (zero-leak PFX or ephemeral Authenticode)
         shell: pwsh
@@ -107,7 +122,7 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path 'target\release\lightitup.exe').Path
+          $exe = (Resolve-Path 'dist\lightitup.exe').Path
 
           $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending |
@@ -187,8 +202,8 @@ jobs:
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          Copy-Item 'target\release\lightitup.exe' 'dist\lightitup-windows-x86_64.exe'
-          Copy-Item 'target\release\lightitup.exe' (Join-Path $stage 'lightitup.exe')
+          Copy-Item 'dist\lightitup.exe' 'dist\lightitup-windows-x86_64.exe'
+          Copy-Item 'dist\lightitup.exe' (Join-Path $stage 'lightitup.exe')
           $stageExamples = Join-Path $stage 'examples'
           New-Item -ItemType Directory -Force -Path $stageExamples | Out-Null
           Get-ChildItem -Directory 'examples' | Where-Object { $_.Name -notlike 'eval-*' } | ForEach-Object {

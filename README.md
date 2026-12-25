@@ -3,14 +3,14 @@
   LightItUp
 </h1>
 
-**A native Windows desktop widget engine built in Rust** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets on your wallpaper — with zero Electron or Chromium overhead. 🖥️
+**A desktop widget engine built in Blood `v0.0.22` and `anomalyco/psychoscript`** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets — with zero Electron, Chromium, or Rust overhead. 🖥️
 
-> **🎉 Release `v0.2.2`** adds **Bend 2 formal verification** (`450` universally quantified Lean-kernel-verified laws across `11` domains in `specs/`), Bend-first CI & release gating, security hardening (loopback `Origin`/URL authority, WebView2 XSS & session confinement, `asset://` confinement, atomic bundle import cap), and `381` passing workspace & conformance tests. **`v0.2.1`** added the app/tray icon; **`v0.2.0`** introduced the native **`wgpu` DirectX 12 3D engine** with zero-copy DX12↔D3D11 interop, PBR/shadows/IBL/bloom, glTF 2.0, procedural 3D sculpting, raycast picking, and the upgraded **Widget Showcase**.
+> **🎉 Full Blood + Psychoscript Rewrite (`v0.3.0`)** replaces the original Rust workspace completely with **8 Blood `v0.0.22` packages** (`packages/lightitup-*`), **`anomalyco/psychoscript`** (`vendor/psychoscript/`) powering **both** Tier 1 TSX/JS widgets + `script` datasources **and** Code Mode (`engine.*` via native `ps.Host.resolve`), a **pure-Blood headless 2D/3D software renderer** (runnable on Linux & Windows), and **C11 Windows native FFI backend shims** (`Ffi.windows`). All **11 Bend 2 formal proof domains** in `specs/`, curated `examples/`, and `showcase/index.html` are preserved.
 
 <p align="center">
-  <img src="examples/lunar-observatory/preview.png" alt="Lunar Observatory 3D Moon widget rendered natively by LightItUp Direct2D and wgpu DX12" width="480" />
+  <img src="examples/lunar-observatory/preview.png" alt="Lunar Observatory 3D Moon widget rendered by LightItUp" width="480" />
   <br />
-  <sub>🌙 <code>examples/lunar-observatory</code> — physically lit 3D cratered moon &amp; WGSL starfield sky rendered natively on Direct2D + <code>wgpu</code> DX12 (zero browser engine).</sub>
+  <sub>🌙 <code>examples/lunar-observatory</code> — physically lit 3D cratered moon &amp; WGSL starfield sky (zero browser engine).</sub>
 </p>
 
 ---
@@ -87,17 +87,7 @@ See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for previews and full technical specs
 - **Single Native Engine (`Direct2D` + `wgpu` DX12):** Renders frosted acrylic 2D glass (`HostBackdropBrush`) and lazy hardware-accelerated 3D scenes (zero-copy DX12↔D3D11 shared textures, pooled GPU buffers, 4× MSAA, PCF shadows, IBL reflections, alpha-aware bloom, and glTF 2.0) in one lightweight Windows process.
 - **Zero-Idle Wakeup & Game-Aware:** Sleeps cleanly when idle, wakes on OS telemetry changes or 60fps 3D/spring animations, and automatically pauses widgets when fullscreen apps or games run.
 - **15 Built-in OS Sensors & Actions:** Time, CPU, memory, disk, network, battery, GPU/VRAM, volume & WASAPI audio FFT, monitor brightness, media now-playing, active window, Recycle Bin, Wi-Fi, and Bluetooth — plus custom `fs`, `http` (`ETag` + DPAPI encrypted secrets), `stream` (WebSocket/SSE), `shm`, and `command` datasources.
-- **Multi-Runtime Widgets:** Author widgets in TSX/JSX (`oxc` + QuickJS-NG sandbox), polyglot NDJSON processes (Python, PowerShell, Go, etc.), or zero-VM TOML/JSON declarative templates.
-
----
-
-## 📦 Release Summary (`v0.2.0`)
-
-| Metric | Measured (`v0.2.0`) | Notes |
-|---|---|---|
-| **Release Binary (`lightitup.exe`)** | **20.96 MB** | Single LTO-stripped Windows x64 binary (`21,979,648` bytes; CLI + daemon + Showcase + MCP + Direct2D + `wgpu` DX12 + QuickJS-NG + `oxc`) |
-| **Workspace Test Suite** | **197 passed, 0 failed** | Across all 8 workspace crates (`+ 2` opt-in ignored GPU soak/frame-budget benchmarks), including `proptest` math invariants |
-| **Release Integrity** | **Signed + `SHA256SUMS.txt`** | Tagged releases attach Authenticode-signed executables, curated `examples/`, and SHA-256 checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml) |
+- **Multi-Runtime Widgets:** Author widgets in TSX/JSX (pure-Blood JSX transpiler + `anomalyco/psychoscript` sandbox with erasable TypeScript), polyglot NDJSON processes (Python, PowerShell, Go, etc.), or zero-VM TOML/JSON declarative templates.
 
 ---
 
@@ -105,43 +95,49 @@ See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for previews and full technical specs
 
 ### Build from Source
 
-- **Prerequisites:** Windows 10/11 (`x86_64-pc-windows-msvc`), [Rust](https://rustup.rs/) (Edition 2024), Visual Studio Build Tools / Windows SDK.
+- **Prerequisites:** [Blood `v0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22) (Linux x86_64 or Windows x86_64), plus C11 compiler for host/Windows FFI shims.
 
-```powershell
-# Run unit tests, property tests, and live Named Pipe integration tests
-cargo test --workspace
+```bash
+# Lock workspace dependencies and check all packages + Psychoscript
+blood pkg lock
+blood check --all-errors packages/lightitup-*/src/ vendor/psychoscript/src/
 
-# Build optimized single-file release executable
-cargo build --release -p lightitup-cli
+# Run unit, conformance, and property tests across all 8 packages + Psychoscript
+for p in packages/lightitup-*; do blood test "$p/src/"; done
+blood test vendor/psychoscript/src/runtime_tests.blood
+
+# Build unified CLI + daemon + MCP + Code Mode binary
+blood build lightitup.cli.main -o ./lightitup
 ```
 
 ### CLI Quick Reference
 
-```powershell
-lightitup showcase --open                                  # Start daemon (if needed) & open Web Showcase
-lightitup daemon autostart enable                          # Start automatically with Windows sign-in
-lightitup widget upsert examples\lunar-observatory         # Deploy a widget bundle onto the desktop
-lightitup widget preview examples\orbital-3d --frames 4 --dt 0.12 --out strip.png
-lightitup mcp --http 127.0.0.1:7777 --token dev-secret     # Streamable HTTP MCP server
-lightitup sdk                                              # Print Widget Authoring Guide & .d.ts types
-lightitup exec --inline "return engine.desktop.context().monitors.length;"
-lightitup doctor                                           # Check desktop host, monitors & DX12 readiness
+```bash
+./lightitup showcase --open                                  # Start daemon (if needed) & open Web Showcase
+./lightitup daemon autostart enable                          # Start automatically with Windows sign-in
+./lightitup widget upsert examples/lunar-observatory         # Deploy a widget bundle onto the daemon
+./lightitup widget preview examples/orbital-3d --frames 4 --dt 0.12 --out strip.png
+./lightitup mcp --http 7777 --token dev-secret               # Loopback HTTP MCP server
+./lightitup sdk                                              # Print Widget Authoring Guide & .d.ts types
+./lightitup exec --inline "return engine.desktop.context().monitors.length;"
+./lightitup doctor                                           # Check desktop host, monitors & renderer readiness
 ```
 
-### Workspace Crates
+### Workspace Packages
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture details, [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for the widget gallery & 2D/3D API reference, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
-| Crate | Responsibility |
+| Package | Responsibility |
 |---|---|
-| `lightitup-protocol` | `WidgetManifest`, `WidgetNode`, `Scene3dSpec`, animation/picking types, JSON-RPC / NDJSON schemas |
-| `lightitup-win` | Win32 desktop host (`SHELLDLL_DefView`), `IDesktopWallpaper`, Helper-Window `Win+D`, direct drag & corner resize, right-click context menu, `WM_MOVING` snapping, hotkeys, tray, autostart |
-| `lightitup-render` | Taffy Flexbox/Grid layout, Direct2D/DirectWrite/WIC/Svg renderer, `WidgetSpringAnimator`, zero-copy DX12↔D3D11 interop, `wgpu` 3D PBR/shadows/IBL/bloom/fog/glTF/WGSL hooks/picking, property tests |
-| `lightitup-sources` | Topic bus, 15 built-in OS sensors, shared `source.toml`, `fs`/`http`/`stream`/`shm`/`command` sources, `[[actions]]`, DPAPI secret vault |
-| `lightitup-runtime` | `oxc` + warm QuickJS-NG pool (`useState`, `usePersistedState`, `useAction`, `<canvas3d>` recorder/orbit), polyglot `process` NDJSON, `declarative` runtime, lazy `webview` bridge |
-| `lightitup-daemon` | Single-GPU STA engine, Named Pipe IPC + SDDL DACL, policy engine, 60fps 3D & spring loop, HMR watcher, group/stage management, HTTP Showcase console, webhook server |
-| `lightitup-agent` | Agent SDK guides & `.d.ts`, headless draft & multi-state matrix previews, native MCP server, confined QuickJS Codemode |
-| `lightitup-cli` | Unified `lightitup` binary (`showcase`, `widget`, `daemon`, `sdk`, `mcp`, `exec`, `doctor`, `desktop`, `hotkey`, `sensor`, `source`, `data`, `group`, `policy`, `secret`, `theme`, `monitor`) |
+| `vendor/psychoscript` (`ps`) | Vendored pure-Blood JS/TS engine powering Tier 1 widgets, `script` datasources, and Code Mode (`engine.*` via `ps.Host.resolve`) |
+| `packages/lightitup-protocol` | `WidgetManifest`, `WidgetNode`, `Scene3dSpec`, animation/picking types, TOML/JSON codecs, JSON-RPC / NDJSON schemas |
+| `packages/lightitup-win` | Monitor placement/snapping, hotkeys/tray/autostart, POSIX stubs + C11 `Ffi.windows` desktop host (`SHELLDLL_DefView`, `Win+D`) |
+| `packages/lightitup-render` | Pure-Blood headless 2D/3D software rasterizer, layout, SVG paths, springs, glTF/picking/WGSL hooks, PNG encoder, C11 `Ffi.windows` D2D shim |
+| `packages/lightitup-sources` | Topic bus, 15 built-in OS sensors, `fs` (incl. `bsqlite`), `http` (ETag + secret redaction), `stream` (SSE), `shm`, `command` (timeout kill), `[[actions]]`, `SecretVault` |
+| `packages/lightitup-runtime` | Pure-Blood JSX-to-`__h`/`__Frag` transpiler + warm Psychoscript session pool, `script` transformer, `declarative` runtime, polyglot `process` NDJSON, lazy `webview` bridge |
+| `packages/lightitup-daemon` | Single daemon engine with 28 RPCs, owner-only Named Pipe / `AF_UNIX` `0600` IPC, policy lattice, mtime HMR, 20-deep rollback, atomic `.liup` bundles, Showcase & webhook routers |
+| `packages/lightitup-agent` | Embedded SDK guides & `.d.ts`, draft & multi-state filmstrip previewer, native JSON-RPC 2.0 MCP server (21 tools, 8 static + dynamic resources, 3 prompts), Psychoscript Code Mode with Levenshtein hints |
+| `packages/lightitup-cli` | Unified `lightitup` binary covering all 17 commands (`doctor`, `monitor`, `sensor`, `source`, `data`, `group`, `daemon`, `widget`, `sdk`, `mcp`, `exec`, `secret`, `theme`, `policy`, `desktop`, `hotkey`, `showcase`) |
 
 ---
 

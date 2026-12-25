@@ -1,0 +1,123 @@
+/// Pure-Blood 512-point radix-2 Cooley-Tukey FFT with Hann window and log-spaced
+/// audio spectrum bands mirroring `crates/lightitup-sources/src/audio_fft.rs`.
+namespace lightitup.sources
+
+pub fn compute_fft_bands(samples: [f32], num_bands_in: u64) -> Vec<f32> {
+    let n: u64 = 512u64
+    let num_bands: u64 = if num_bands_in == 0u64 { 1u64 } else { num_bands_in }
+    if samples.len() == 0u64 {
+        let z: Vec<f32> = Vec.with_capacity<f32>(num_bands)
+        let zi: u64 = 0u64
+        while zi < num_bands { z.push(0.0f32); zi = zi + 1u64 }
+        return move z
+    }
+
+    let re: Vec<f32> = Vec.with_capacity<f32>(n)
+    let im: Vec<f32> = Vec.with_capacity<f32>(n)
+    let z0: u64 = 0u64
+    while z0 < n { re.push(0.0f32); im.push(0.0f32); z0 = z0 + 1u64 }
+
+    let start: u64 = if samples.len() > n { samples.len() - n } else { 0u64 }
+    let len: u64 = samples.len() - start
+    let i: u64 = 0u64
+    while i < len {
+        let w: f32 = if len > 1u64 {
+            0.5f32 * (1.0f32 - std.f32.cos((2.0f32 * std.f32.PI * i.to_f32()) / (len - 1u64).to_f32()))
+        } else {
+            1.0f32
+        }
+        let s_raw: f32 = samples[start + i]
+        let s: f32 = if std.f32.is_finite(s_raw) { s_raw } else { 0.0f32 }
+        re[i] = s * w
+        i = i + 1u64
+    }
+
+    // Bit-reversal permutation
+    let j: u64 = 0u64
+    let bi: u64 = 1u64
+    while bi < n {
+        let bit: u64 = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if bi < j {
+            let tr: f32 = re[bi]; re[bi] = re[j]; re[j] = tr
+            let ti: f32 = im[bi]; im[bi] = im[j]; im[j] = ti
+        }
+        bi = bi + 1u64
+    }
+
+    // Cooley-Tukey butterflies
+    let step: u64 = 2u64
+    while step <= n {
+        let half: u64 = step / 2u64
+        let angle: f32 = -2.0f32 * std.f32.PI / step.to_f32()
+        let w_sin: f32 = std.f32.sin(angle)
+        let w_cos: f32 = std.f32.cos(angle)
+        let start_idx: u64 = 0u64
+        while start_idx < n {
+            let ur: f32 = 1.0f32
+            let ui: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < half {
+                let even: u64 = start_idx + k
+                let odd: u64 = even + half
+                let tr: f32 = ur * re[odd] - ui * im[odd]
+                let ti: f32 = ur * im[odd] + ui * re[odd]
+                re[odd] = re[even] - tr
+                im[odd] = im[even] - ti
+                re[even] = re[even] + tr
+                im[even] = im[even] + ti
+                let next_ur: f32 = ur * w_cos - ui * w_sin
+                ui = ur * w_sin + ui * w_cos
+                ur = next_ur
+                k = k + 1u64
+            }
+            start_idx = start_idx + step
+        }
+        step = step << 1u64
+    }
+
+    // Magnitudes excluding DC bin 0
+    let half_bins: u64 = n / 2u64
+    let mags: Vec<f32> = Vec.with_capacity<f32>(half_bins)
+    let norm: f32 = 2.0f32 / n.to_f32()
+    let mi: u64 = 1u64
+    while mi < half_bins {
+        let mag: f32 = std.f32.sqrt(re[mi] * re[mi] + im[mi] * im[mi]) * norm
+        mags.push(mag)
+        mi = mi + 1u64
+    }
+
+    let max_bin: f32 = (if mags.len() > 0u64 { mags.len() } else { 1u64 }).to_f32()
+    let denom: f64 = std.f64.ln(25.0)
+    let bands: Vec<f32> = Vec.with_capacity<f32>(num_bands)
+    let b: u64 = 0u64
+    while b < num_bands {
+        let f0: u64 = std.f32.floor(std.f32.pow(max_bin, b.to_f32() / num_bands.to_f32())).to_u64()
+        let f1: u64 = std.f32.ceil(std.f32.pow(max_bin, (b + 1u64).to_f32() / num_bands.to_f32())).to_u64()
+        let lo: u64 = if b == 0u64 {
+            0u64
+        } else if f0 < mags.len() {
+            f0
+        } else {
+            mags.len() - 1u64
+        }
+        let hi_raw: u64 = if f1 > lo + 1u64 { f1 } else { lo + 1u64 }
+        let hi: u64 = if hi_raw < mags.len() { hi_raw } else { mags.len() }
+        let peak: f32 = 0.0f32
+        let p: u64 = lo
+        while p < hi {
+            if mags[p] > peak { peak = mags[p] }
+            p = p + 1u64
+        }
+        let shaped_64: f64 = std.f64.ln(1.0 + peak.to_f64() * 24.0) / denom
+        let shaped: f32 = shaped_64.to_f32()
+        let cl: f32 = if !std.f32.is_finite(shaped) || shaped < 0.0f32 { 0.0f32 } else if shaped > 1.0f32 { 1.0f32 } else { shaped }
+        bands.push(std.f32.round(cl * 1000.0f32) / 1000.0f32)
+        b = b + 1u64
+    }
+    move bands
+}

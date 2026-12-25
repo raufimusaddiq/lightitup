@@ -1,0 +1,248 @@
+/// Shadow camera fitting, PCF sampling, texture mip generation, Radiance HDR decoding,
+/// WGSL hook assembly/validation, and 3D scene diagnostics.
+namespace lightitup.render
+
+pub const MAX_TEXTURE_BYTES: u64 = 268_435_456u64
+pub const MAX_HDR_W: u32 = 8192u32
+pub const MAX_HDR_H: u32 = 4096u32
+
+pub struct TextureCacheStats {
+    pub resident_bytes: u64
+    pub budget_bytes: u64
+    pub entry_count: u64
+}
+
+pub fn texture_cache_fits(current_bytes: u64, added_bytes: u64) -> bool {
+    current_bytes <= MAX_TEXTURE_BYTES && added_bytes <= MAX_TEXTURE_BYTES - current_bytes
+}
+
+/// Box-filter 2x2 mipmap downsampler for RGBA8 buffers.
+pub fn build_mip_rgba8(src: [u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw: u32 = if w <= 1u32 { 1u32 } else { w / 2u32 }
+    let nh: u32 = if h <= 1u32 { 1u32 } else { h / 2u32 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(nw.to_u64() * nh.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < nh {
+        let sy0: u32 = y * 2u32
+        let sy1: u32 = if sy0 + 1u32 < h { sy0 + 1u32 } else { sy0 }
+        let x: u32 = 0u32
+        while x < nw {
+            let sx0: u32 = x * 2u32
+            let sx1: u32 = if sx0 + 1u32 < w { sx0 + 1u32 } else { sx0 }
+            let i00: u64 = (sy0.to_u64() * w.to_u64() + sx0.to_u64()) * 4u64
+            let i10: u64 = (sy0.to_u64() * w.to_u64() + sx1.to_u64()) * 4u64
+            let i01: u64 = (sy1.to_u64() * w.to_u64() + sx0.to_u64()) * 4u64
+            let i11: u64 = (sy1.to_u64() * w.to_u64() + sx1.to_u64()) * 4u64
+            let c: u64 = 0u64
+            while c < 4u64 {
+                let sum: u32 = src[i00 + c].to_u32() + src[i10 + c].to_u32() + src[i01 + c].to_u32() + src[i11 + c].to_u32()
+                out.push(((sum + 2u32) / 4u32).to_u8())
+                c = c + 1u64
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    (nw, nh, move out)
+}
+
+pub fn build_mips_rgba8(src: [u8], w: u32, h: u32) -> Vec<(u32, u32, Vec<u8>)> {
+    let levels: Vec<(u32, u32, Vec<u8>)> = []
+    let cw: u32 = w
+    let ch: u32 = h
+    let cur: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() { cur.push(src[i]); i = i + 1u64 }
+    levels.push((cw, ch, cur.clone()))
+    while cw > 1u32 || ch > 1u32 {
+        let (nw, nh, next): (u32, u32, Vec<u8>) = build_mip_rgba8(cur.view_of(), cw, ch)
+        levels.push((nw, nh, next.clone()))
+        cw = nw
+        ch = nh
+        cur = move next
+    }
+    move levels
+}
+
+/// Shadow frustum view-projection matrix for a directional light.
+pub fn shadow_light_vp(light: lightitup.protocol.Light3dSpec, scene_radius: f32) -> [f32; 16] {
+    let r: f32 = if std.f32.is_finite(scene_radius) && scene_radius > 0.5f32 { scene_radius } else { 4.0f32 }
+    let eye: [f32; 3] = sanitize_vec3(light.position, [3.0f32, 5.0f32, 4.0f32])
+    let tgt: [f32; 3] = sanitize_vec3(light.target, [0.0f32, 0.0f32, 0.0f32])
+    let view: [f32; 16] = look_at(eye, tgt, [0.0f32, 1.0f32, 0.0f32])
+    let proj: [f32; 16] = ortho_01(r, 1.0f32, 0.1f32, r * 6.0f32)
+    mat4_mul(proj, view)
+}
+
+/// Radiance `.hdr` RGBE image decoded to linear RGB f32 triples.
+pub struct HdrImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<f32>
+}
+
+priv fn rgbe_to_linear(r: u8, g: u8, b: u8, e: u8) -> (f32, f32, f32) {
+    if e == 0u8 { return (0.0f32, 0.0f32, 0.0f32) }
+    let exp_val: i32 = e.to_i32() - 128i32 - 8i32
+    let scale: f32 = std.f32.pow(2.0f32, exp_val.to_f32())
+    (r.to_f32() * scale, g.to_f32() * scale, b.to_f32() * scale)
+}
+
+/// Decodes Radiance RGBE `.hdr` (both flat and RLE scanlines) with strict `8192x4096` cap.
+pub fn decode_radiance_hdr(data: [u8]) -> Result<HdrImage, str> {
+    let pos: u64 = 0u64
+    let is_hdr: bool = data.len() >= 11u64
+        && (slice_ascii(data, 0u64, 11u64) == "#?RADIANCE\n"
+            || (data.len() >= 7u64 && slice_ascii(data, 0u64, 7u64) == "#?RGBE\n"))
+    if !is_hdr {
+        return .Err("not a Radiance .hdr file")
+    }
+    // Skip header lines until empty line
+    while pos < data.len() {
+        let nl: u64 = pos
+        while nl < data.len() && data[nl] != 10u8 { nl = nl + 1u64 }
+        let line: str = trim_ascii(slice_ascii(data, pos, nl))
+        pos = if nl < data.len() { nl + 1u64 } else { nl }
+        if line.len() == 0u64 { break }
+    }
+    // Resolution line: e.g. `-Y 512 +X 1024`
+    let rnl: u64 = pos
+    while rnl < data.len() && data[rnl] != 10u8 { rnl = rnl + 1u64 }
+    let res_line: str = trim_ascii(slice_ascii(data, pos, rnl))
+    pos = if rnl < data.len() { rnl + 1u64 } else { rnl }
+    let rparts: Vec<str> = split_whitespace_ascii(res_line)
+    if rparts.len() != 4u64 {
+        return .Err("invalid HDR resolution line")
+    }
+    let h_opt: Option<u32> = try std.num.parse_u32(rparts[1u64].clone())
+    let w_opt: Option<u32> = try std.num.parse_u32(rparts[3u64].clone())
+    let (w, h): (u32, u32) = match (w_opt, h_opt) {
+        (.Some(wv), .Some(hv)) => (wv, hv),
+        _ => return .Err("invalid HDR dimensions"),
+    }
+    if w == 0u32 || h == 0u32 || w > MAX_HDR_W || h > MAX_HDR_H {
+        return .Err("HDR dimensions ${w}x${h} exceed 8192x4096 limit")
+    }
+    let pixels: Vec<f32> = Vec.with_capacity<f32>(w.to_u64() * h.to_u64() * 3u64)
+    let row: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * 4u64)
+    let k: u64 = 0u64
+    while k < w.to_u64() * 4u64 { row.push(0u8); k = k + 1u64 }
+    let y: u32 = 0u32
+    while y < h {
+        if pos + 4u64 > data.len() { return .Err("truncated HDR scanline") }
+        let is_new_rle: bool = w >= 8u32 && w <= 32767u32
+            && data[pos] == 2u8 && data[pos + 1u64] == 2u8
+            && (((data[pos + 2u64].to_u32() << 8u32) | data[pos + 3u64].to_u32()) == w)
+        if is_new_rle {
+            pos = pos + 4u64
+            let ch: u64 = 0u64
+            while ch < 4u64 {
+                let x: u64 = 0u64
+                while x < w.to_u64() {
+                    if pos >= data.len() { return .Err("truncated HDR RLE stream") }
+                    let code: u8 = data[pos]; pos = pos + 1u64
+                    if code > 128u8 {
+                        let count: u64 = (code - 128u8).to_u64()
+                        if pos >= data.len() || x + count > w.to_u64() { return .Err("invalid HDR RLE run") }
+                        let val: u8 = data[pos]; pos = pos + 1u64
+                        let c: u64 = 0u64
+                        while c < count { row[x * 4u64 + ch] = val; x = x + 1u64; c = c + 1u64 }
+                    } else {
+                        let count: u64 = code.to_u64()
+                        if count == 0u64 || pos + count > data.len() || x + count > w.to_u64() { return .Err("invalid HDR RLE literal") }
+                        let c: u64 = 0u64
+                        while c < count { row[x * 4u64 + ch] = data[pos]; pos = pos + 1u64; x = x + 1u64; c = c + 1u64 }
+                    }
+                }
+                ch = ch + 1u64
+            }
+        } else {
+            let need: u64 = w.to_u64() * 4u64
+            if pos + need > data.len() { return .Err("truncated flat HDR scanline") }
+            let x: u64 = 0u64
+            while x < need { row[x] = data[pos + x]; x = x + 1u64 }
+            pos = pos + need
+        }
+        let px: u64 = 0u64
+        while px < w.to_u64() {
+            let (r, g, b): (f32, f32, f32) = rgbe_to_linear(row[px * 4u64], row[px * 4u64 + 1u64], row[px * 4u64 + 2u64], row[px * 4u64 + 3u64])
+            pixels.push(r); pixels.push(g); pixels.push(b)
+            px = px + 1u64
+        }
+        y = y + 1u32
+    }
+    .Ok(HdrImage { width: w, height: h, pixels: move pixels })
+}
+
+/// Validates WGSL hook code contains the required entry contract and balanced braces.
+pub fn validate_wgsl_contract(code: str, required_fn: str) -> Vec<lightitup.protocol.Diagnostic> {
+    let diags: Vec<lightitup.protocol.Diagnostic> = []
+    if !str_contains(code, required_fn) {
+        let d: lightitup.protocol.Diagnostic = lightitup.protocol.diagnostic_error(
+            "wgsl_contract_missing",
+            "WGSL hook must define `${required_fn}`",
+        )
+        diags.push(lightitup.protocol.diagnostic_with_hint(move d, "add `${required_fn}` matching the LightItUp shader contract"))
+    }
+    let bv: Vec<u8> = std.bytes.of_str(code)
+    let b: [u8] = bv.view_of()
+    let depth: i32 = 0i32
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 123u8 { depth = depth + 1i32 }
+        else if b[i] == 125u8 {
+            depth = depth - 1i32
+            if depth < 0i32 {
+                diags.push(lightitup.protocol.diagnostic_error("wgsl_syntax_error", "unexpected closing brace `}` in WGSL"))
+                return move diags
+            }
+        }
+        i = i + 1u64
+    }
+    if depth != 0i32 {
+        diags.push(lightitup.protocol.diagnostic_error("wgsl_syntax_error", "unclosed brace `{` in WGSL"))
+    }
+    move diags
+}
+
+/// Scene 3D diagnostics (lights, degenerate scales, camera, budgets).
+pub fn diagnose_scene_3d(scene: lightitup.protocol.Scene3dSpec) -> Vec<lightitup.protocol.Diagnostic> {
+    let diags: Vec<lightitup.protocol.Diagnostic> = []
+    if scene.meshes.len() > 0u64 && scene.lights.len() == 0u64 && (scene.environment is .None) && (scene.shader is .None) {
+        diags.push(lightitup.protocol.diagnostic_warning("scene3d_no_lights", "3D scene has meshes but no lights or environment map"))
+    }
+    let d_cam: [f32; 3] = sub3(scene.camera.position, scene.camera.target)
+    if len3(d_cam) < 1.0e-4f32 {
+        diags.push(lightitup.protocol.diagnostic_warning("scene3d_degenerate_camera", "camera position coincides with target"))
+    }
+    let i: u64 = 0u64
+    while i < scene.meshes.len() {
+        let m: lightitup.protocol.Mesh3dSpec = scene.meshes[i].clone()
+        let who: str = m.key.clone() ?? "mesh:${i}"
+        if std.f32.abs(m.scale[0u64]) < 1.0e-5f32 || std.f32.abs(m.scale[1u64]) < 1.0e-5f32 || std.f32.abs(m.scale[2u64]) < 1.0e-5f32 {
+            let d: lightitup.protocol.Diagnostic = lightitup.protocol.diagnostic_warning("scene3d_zero_scale", "mesh `${who}` has zero scale axis")
+            diags.push(lightitup.protocol.diagnostic_with_source(move d, who))
+        }
+        match m.wgsl {
+            .Some(code) => {
+                let w_diags: Vec<lightitup.protocol.Diagnostic> = validate_wgsl_contract(code, "fn shade(")
+                let k: u64 = 0u64
+                while k < w_diags.len() { diags.push(w_diags[k].clone()); k = k + 1u64 }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    match scene.environment {
+        .Some(env) => match env.wgsl {
+            .Some(code) => {
+                let w_diags: Vec<lightitup.protocol.Diagnostic> = validate_wgsl_contract(code, "fn sky(")
+                let k: u64 = 0u64
+                while k < w_diags.len() { diags.push(w_diags[k].clone()); k = k + 1u64 }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    move diags
+}

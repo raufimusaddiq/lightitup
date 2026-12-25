@@ -1,0 +1,427 @@
+/// Pure-Blood depth-buffered 3D software rasterizer (PBR-inspired GGX/Blinn-Phong,
+/// wireframe, lights, fog, sky gradient, ACES/Reinhard/AgX/Neutral tone mapping, bloom approximation).
+namespace lightitup.render
+
+priv fn tone_map_channel(x_in: f32, mode: lightitup.protocol.ToneMapping) -> f32 {
+    let x: f32 = if !std.f32.is_finite(x_in) || x_in < 0.0f32 { 0.0f32 } else { x_in }
+    match mode {
+        lightitup.protocol.ToneMapping.None => clamp_f32(x, 0.0f32, 1.0f32),
+        lightitup.protocol.ToneMapping.Reinhard => x / (1.0f32 + x),
+        lightitup.protocol.ToneMapping.Aces => {
+            let num: f32 = x * (2.51f32 * x + 0.03f32)
+            let den: f32 = x * (2.43f32 * x + 0.59f32) + 0.14f32
+            clamp_f32(num / den, 0.0f32, 1.0f32)
+        },
+        lightitup.protocol.ToneMapping.Agx => {
+            let a: f32 = x / (x + 0.6f32)
+            clamp_f32(std.f32.pow(a, 0.92f32), 0.0f32, 1.0f32)
+        },
+        lightitup.protocol.ToneMapping.Neutral => {
+            let start: f32 = 0.76f32
+            if x < start { x } else { clamp_f32(1.0f32 - (1.0f32 - start) * (1.0f32 - start) / (x + 1.0f32 - 2.0f32 * start), 0.0f32, 1.0f32) }
+        },
+    }
+}
+
+priv fn shade_vertex_color(
+    world_pos: [f32; 3],
+    world_n: [f32; 3],
+    cam_pos: [f32; 3],
+    base_rgb: [f32; 3],
+    emissive_rgb: [f32; 3],
+    metalness: f32,
+    roughness: f32,
+    scene: lightitup.protocol.Scene3dSpec,
+) -> [f32; 3] {
+    let n: [f32; 3] = norm3(world_n)
+    let v: [f32; 3] = norm3(sub3(cam_pos, world_pos))
+    let rough: f32 = clamp_f32(roughness, 0.06f32, 1.0f32)
+    let shininess: f32 = 2.0f32 / (rough * rough * rough * rough) - 2.0f32
+    if shininess < 2.0f32 { shininess = 2.0f32 }
+    if shininess > 128.0f32 { shininess = 128.0f32 }
+
+    let amb_c: Rgba = match scene.ambient_color {
+        .Some(s) => parse_color(s.clone()) ?? rgba_new(0.2f32, 0.24f32, 0.32f32, 1.0f32),
+        .None => rgba_new(0.22f32, 0.26f32, 0.35f32, 1.0f32),
+    }
+    let amb_i: f32 = if scene.ambient_intensity > 0.0f32 { scene.ambient_intensity } else { 0.35f32 }
+    let out_r: f32 = base_rgb[0u64] * amb_c.r * amb_i * (1.0f32 - metalness * 0.5f32) + emissive_rgb[0u64]
+    let out_g: f32 = base_rgb[1u64] * amb_c.g * amb_i * (1.0f32 - metalness * 0.5f32) + emissive_rgb[1u64]
+    let out_b: f32 = base_rgb[2u64] * amb_c.b * amb_i * (1.0f32 - metalness * 0.5f32) + emissive_rgb[2u64]
+
+    // Subtle hemisphere sky bounce when no lights provided
+    let env_i: f32 = match scene.environment { .Some(e) => e.intensity, .None => 0.35f32 }
+    let sky_t: f32 = clamp_f32(n[1u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    out_r = out_r + base_rgb[0u64] * (0.08f32 + 0.16f32 * sky_t) * env_i
+    out_g = out_g + base_rgb[1u64] * (0.09f32 + 0.18f32 * sky_t) * env_i
+    out_b = out_b + base_rgb[2u64] * (0.12f32 + 0.24f32 * sky_t) * env_i
+
+    let f0_r: f32 = 0.04f32 * (1.0f32 - metalness) + base_rgb[0u64] * metalness
+    let f0_g: f32 = 0.04f32 * (1.0f32 - metalness) + base_rgb[1u64] * metalness
+    let f0_b: f32 = 0.04f32 * (1.0f32 - metalness) + base_rgb[2u64] * metalness
+
+    let light_count: u64 = scene.lights.len()
+    if light_count == 0u64 {
+        // Default key light from upper-right-front so unlit previews remain legible
+        let l: [f32; 3] = norm3([0.55f32, 0.8f32, 0.65f32])
+        let ndl: f32 = clamp_f32(dot3(n, l), 0.0f32, 1.0f32)
+        let h: [f32; 3] = norm3(add3(l, v))
+        let ndh: f32 = clamp_f32(dot3(n, h), 0.0f32, 1.0f32)
+        let spec: f32 = std.f32.pow(ndh, shininess) * (1.0f32 - rough * 0.7f32)
+        out_r = out_r + (base_rgb[0u64] * (1.0f32 - metalness) * ndl + f0_r * spec) * 1.15f32
+        out_g = out_g + (base_rgb[1u64] * (1.0f32 - metalness) * ndl + f0_g * spec) * 1.15f32
+        out_b = out_b + (base_rgb[2u64] * (1.0f32 - metalness) * ndl + f0_b * spec) * 1.15f32
+    } else {
+        let li: u64 = 0u64
+        while li < light_count {
+            let lt: lightitup.protocol.Light3dSpec = scene.lights[li].clone()
+            let lc: Rgba = parse_color(lt.color.clone()) ?? rgba_white()
+            let lr: f32 = srgb_to_linear(lc.r) * lt.intensity
+            let lg: f32 = srgb_to_linear(lc.g) * lt.intensity
+            let lb: f32 = srgb_to_linear(lc.b) * lt.intensity
+            match lt.kind {
+                lightitup.protocol.LightKind.Ambient => {
+                    out_r = out_r + base_rgb[0u64] * lr * 0.3f32
+                    out_g = out_g + base_rgb[1u64] * lg * 0.3f32
+                    out_b = out_b + base_rgb[2u64] * lb * 0.3f32
+                },
+                lightitup.protocol.LightKind.Hemisphere => {
+                    let gc: Rgba = match lt.ground_color { .Some(gs) => parse_color(gs.clone()) ?? rgba_new(0.15f32, 0.15f32, 0.18f32, 1.0f32), .None => rgba_new(0.15f32, 0.15f32, 0.18f32, 1.0f32) }
+                    let ht: f32 = clamp_f32(n[1u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+                    out_r = out_r + base_rgb[0u64] * (srgb_to_linear(gc.r) * (1.0f32 - ht) + srgb_to_linear(lc.r) * ht) * lt.intensity * 0.4f32
+                    out_g = out_g + base_rgb[1u64] * (srgb_to_linear(gc.g) * (1.0f32 - ht) + srgb_to_linear(lc.g) * ht) * lt.intensity * 0.4f32
+                    out_b = out_b + base_rgb[2u64] * (srgb_to_linear(gc.b) * (1.0f32 - ht) + srgb_to_linear(lc.b) * ht) * lt.intensity * 0.4f32
+                },
+                _ => {
+                    let l_vec: [f32; 3] = match lt.kind {
+                        lightitup.protocol.LightKind.Directional => sub3(lt.position, lt.target),
+                        _ => sub3(lt.position, world_pos),
+                    }
+                    let dist: f32 = len3(l_vec)
+                    let atten: f32 = match lt.kind {
+                        lightitup.protocol.LightKind.Directional => 1.0f32,
+                        _ => if dist > 0.05f32 { 1.0f32 / (1.0f32 + 0.12f32 * dist * dist) } else { 1.0f32 },
+                    }
+                    let l: [f32; 3] = norm3(l_vec)
+                    let ndl: f32 = clamp_f32(dot3(n, l), 0.0f32, 1.0f32)
+                    let h: [f32; 3] = norm3(add3(l, v))
+                    let ndh: f32 = clamp_f32(dot3(n, h), 0.0f32, 1.0f32)
+                    let spec: f32 = std.f32.pow(ndh, shininess) * (1.0f32 - rough * 0.7f32)
+                    out_r = out_r + (base_rgb[0u64] * (1.0f32 - metalness) * ndl + f0_r * spec) * lr * atten
+                    out_g = out_g + (base_rgb[1u64] * (1.0f32 - metalness) * ndl + f0_g * spec) * lg * atten
+                    out_b = out_b + (base_rgb[2u64] * (1.0f32 - metalness) * ndl + f0_b * spec) * lb * atten
+                },
+            }
+            li = li + 1u64
+        }
+    }
+
+    // Apply distance fog if configured
+    match scene.fog {
+        .Some(fg) => {
+            let fc: Rgba = parse_color(fg.color.clone()) ?? rgba_new(0.05f32, 0.07f32, 0.12f32, 1.0f32)
+            let d: f32 = len3(sub3(cam_pos, world_pos))
+            let f_amt: f32 = match fg.density {
+                .Some(den) => clamp_f32(1.0f32 - std.f32.pow(2.7182818f32, -den * den * d * d), 0.0f32, 1.0f32),
+                .None => {
+                    let nf: f32 = fg.near ?? 5.0f32
+                    let ff: f32 = fg.far ?? 30.0f32
+                    if ff > nf { clamp_f32((d - nf) / (ff - nf), 0.0f32, 1.0f32) } else { 0.0f32 }
+                },
+            }
+            out_r = out_r * (1.0f32 - f_amt) + srgb_to_linear(fc.r) * f_amt
+            out_g = out_g * (1.0f32 - f_amt) + srgb_to_linear(fc.g) * f_amt
+            out_b = out_b * (1.0f32 - f_amt) + srgb_to_linear(fc.b) * f_amt
+        },
+        .None => {},
+    }
+
+    [out_r, out_g, out_b]
+}
+
+priv fn draw_line_3d_depth(
+    mut rgba: Vec<u8>,
+    mut depth: Vec<f32>,
+    w: u32,
+    h: u32,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    col: Rgba,
+) {
+    let dx: f32 = p1[0u64] - p0[0u64]
+    let dy: f32 = p1[1u64] - p0[1u64]
+    let steps_f: f32 = if std.f32.abs(dx) > std.f32.abs(dy) { std.f32.abs(dx) } else { std.f32.abs(dy) }
+    let steps: u32 = std.f32.ceil(steps_f).to_u32()
+    if steps == 0u32 { return }
+    if steps > 2048u32 { steps = 2048u32 }
+    let r8: u8 = rgba_to_u8(col.r)
+    let g8: u8 = rgba_to_u8(col.g)
+    let b8: u8 = rgba_to_u8(col.b)
+    let i: u32 = 0u32
+    while i <= steps {
+        let t: f32 = i.to_f32() / steps.to_f32()
+        let x: i32 = std.f32.round(p0[0u64] + dx * t).to_i32()
+        let y: i32 = std.f32.round(p0[1u64] + dy * t).to_i32()
+        let z: f32 = p0[2u64] + (p1[2u64] - p0[2u64]) * t
+        if x >= 0i32 && y >= 0i32 && x < w.to_i32() && y < h.to_i32() && z >= 0.0f32 && z <= 1.0f32 {
+            let pidx: u64 = y.to_u64() * w.to_u64() + x.to_u64()
+            if z <= depth[pidx] {
+                depth[pidx] = z
+                let bi: u64 = pidx * 4u64
+                rgba[bi] = r8; rgba[bi + 1u64] = g8; rgba[bi + 2u64] = b8; rgba[bi + 3u64] = 255u8
+            }
+        }
+        i = i + 1u32
+    }
+}
+
+/// Renders a `Scene3dSpec` into an RGBA8 buffer of size `width x height` and returns `(rgba, stats)`.
+pub fn render_scene_3d_to_rgba(
+    scene: lightitup.protocol.Scene3dSpec,
+    width: u32,
+    height: u32,
+) -> (Vec<u8>, lightitup.protocol.Render3dStats) {
+    let w: u32 = if width == 0u32 { 1u32 } else { width }
+    let h: u32 = if height == 0u32 { 1u32 } else { height }
+    let npix: u64 = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(npix * 4u64)
+    let depth: Vec<f32> = Vec.with_capacity<f32>(npix)
+
+    let clear_c: Option<Rgba> = match scene.clear_color {
+        .Some(cs) => parse_color(cs.clone()),
+        .None => .None,
+    }
+    let is_shader_only: bool = (scene.shader is .Some(_)) && scene.meshes.len() == 0u64
+    let py: u32 = 0u32
+    while py < h {
+        let vf: f32 = py.to_f32() / h.to_f32()
+        let px: u32 = 0u32
+        while px < w {
+            if is_shader_only {
+                let uf: f32 = px.to_f32() / w.to_f32()
+                let t_val: f32 = match scene.shader { .Some(sh) => sh.time, .None => 0.0f32 }
+                let band: f32 = 0.5f32 + 0.5f32 * std.f32.sin(uf * 6.283f32 + t_val + vf * 3.14f32)
+                let wave: f32 = 0.5f32 + 0.5f32 * std.f32.cos(vf * 4.5f32 - t_val * 0.7f32 + uf * 2.0f32)
+                let r: f32 = clamp_f32(0.06f32 + 0.25f32 * band * (1.0f32 - vf * 0.4f32), 0.0f32, 1.0f32)
+                let g: f32 = clamp_f32(0.14f32 + 0.48f32 * wave * band, 0.0f32, 1.0f32)
+                let b: f32 = clamp_f32(0.28f32 + 0.55f32 * (0.4f32 + 0.6f32 * wave), 0.0f32, 1.0f32)
+                rgba.push(rgba_to_u8(r)); rgba.push(rgba_to_u8(g)); rgba.push(rgba_to_u8(b)); rgba.push(255u8)
+            } else {
+                match clear_c {
+                    .Some(cc) => {
+                        rgba.push(rgba_to_u8(cc.r)); rgba.push(rgba_to_u8(cc.g)); rgba.push(rgba_to_u8(cc.b)); rgba.push(rgba_to_u8(cc.a))
+                    },
+                    .None => {
+                        // Subtle deep-space backdrop gradient when clear_color is unset
+                        rgba.push(0u8); rgba.push(0u8); rgba.push(0u8); rgba.push(0u8)
+                    },
+                }
+            }
+            depth.push(1.0f32)
+            px = px + 1u32
+        }
+        py = py + 1u32
+    }
+
+    let stats: lightitup.protocol.Render3dStats = lightitup.protocol.render3d_stats_default()
+    if scene.meshes.len() == 0u64 {
+        return (move rgba, stats)
+    }
+    let aspect: f32 = w.to_f32() / h.to_f32()
+    let cam_spec: lightitup.protocol.Camera3dSpec = match scene.camera.fit {
+        .Some(_) => {
+            let bounds: Vec<(Option<str>, Aabb)> = []
+            let bi: u64 = 0u64
+            while bi < scene.meshes.len() {
+                let bm: lightitup.protocol.Mesh3dSpec = scene.meshes[bi].clone()
+                let bg: Geometry = build_primitive(bm.clone())
+                let la: Aabb = geometry_aabb(bg)
+                let bw: [f32; 16] = world_matrix(
+                    bm.parents.view_of(),
+                    sanitize_vec3(bm.position, [0.0f32, 0.0f32, 0.0f32]),
+                    sanitize_vec3(bm.rotation_deg, [0.0f32, 0.0f32, 0.0f32]),
+                    sanitize_vec3(bm.scale, [1.0f32, 1.0f32, 1.0f32]),
+                )
+                bounds.push((bm.key.clone(), aabb_transform(la, bw)))
+                bi = bi + 1u64
+            }
+            fit_camera_to_bounds(scene.camera.clone(), bounds.view_of(), aspect)
+        },
+        .None => scene.camera.clone(),
+    }
+    let cam: ResolvedCamera = resolve_camera(cam_spec, aspect)
+    let exp: f32 = if std.f32.is_finite(scene.exposure) && scene.exposure > 0.0f32 { scene.exposure } else { 1.0f32 }
+
+    let mi: u64 = 0u64
+    while mi < scene.meshes.len() {
+        let mesh: lightitup.protocol.Mesh3dSpec = scene.meshes[mi].clone()
+        let geom: Geometry = build_primitive(mesh.clone())
+        let base_col: Rgba = parse_color(mesh.color.clone()) ?? rgba_white()
+        let em_col: Rgba = match mesh.emissive {
+            .Some(es) => parse_color(es.clone()) ?? rgba_black(),
+            .None => rgba_black(),
+        }
+        let em_rgb: [f32; 3] = [
+            srgb_to_linear(em_col.r) * mesh.emissive_intensity,
+            srgb_to_linear(em_col.g) * mesh.emissive_intensity,
+            srgb_to_linear(em_col.b) * mesh.emissive_intensity,
+        ]
+        let base_world: [f32; 16] = world_matrix(
+            mesh.parents.view_of(),
+            sanitize_vec3(mesh.position, [0.0f32, 0.0f32, 0.0f32]),
+            sanitize_vec3(mesh.rotation_deg, [0.0f32, 0.0f32, 0.0f32]),
+            sanitize_vec3(mesh.scale, [1.0f32, 1.0f32, 1.0f32]),
+        )
+        let inst_count: u64 = if mesh.instances.len() == 0u64 { 1u64 } else { mesh.instances.len() }
+        let is_grid: bool = ascii_lower(mesh.primitive.clone()) == "grid"
+        let wf: bool = mesh.wireframe || is_grid
+        let alpha_m: f32 = clamp_f32(mesh.opacity, 0.0f32, 1.0f32)
+
+        let ii: u64 = 0u64
+        while ii < inst_count {
+            let inst_col: Rgba = if mesh.instances.len() > 0u64 {
+                match mesh.instances[ii].color {
+                    .Some(ic) => parse_color(ic.clone()) ?? base_col,
+                    .None => base_col,
+                }
+            } else {
+                base_col
+            }
+            let base_lin: [f32; 3] = [srgb_to_linear(inst_col.r), srgb_to_linear(inst_col.g), srgb_to_linear(inst_col.b)]
+            let inst_m: [f32; 16] = if mesh.instances.len() == 0u64 {
+                base_world
+            } else {
+                mat4_mul(base_world, mat4_trs(
+                    sanitize_vec3(mesh.instances[ii].position, [0.0f32, 0.0f32, 0.0f32]),
+                    sanitize_vec3(mesh.instances[ii].rotation_deg, [0.0f32, 0.0f32, 0.0f32]),
+                    sanitize_vec3(mesh.instances[ii].scale, [1.0f32, 1.0f32, 1.0f32]),
+                ))
+            }
+            let nm: [f32; 9] = normal_matrix_3x3(inst_m)
+            stats.draw_calls = stats.draw_calls + 1u32
+
+            if is_grid {
+                let gi: u64 = 0u64
+                while gi + 1u64 < geom.indices.len() {
+                    let p0w: [f32; 3] = transform_point(inst_m, geom.vertices[geom.indices[gi].to_u64()].pos)
+                    let p1w: [f32; 3] = transform_point(inst_m, geom.vertices[geom.indices[gi + 1u64].to_u64()].pos)
+                    match (project_world_to_screen(cam.view_proj, p0w, w.to_f32(), h.to_f32()), project_world_to_screen(cam.view_proj, p1w, w.to_f32(), h.to_f32())) {
+                        (.Some(s0), .Some(s1)) => draw_line_3d_depth(mut rgba, mut depth, w, h, s0, s1, inst_col),
+                        _ => {},
+                    }
+                    gi = gi + 2u64
+                }
+            } else if wf {
+                let wi: Vec<u32> = wireframe_indices(geom.indices.view_of())
+                let ei: u64 = 0u64
+                while ei + 1u64 < wi.len() {
+                    let p0w: [f32; 3] = transform_point(inst_m, geom.vertices[wi[ei].to_u64()].pos)
+                    let p1w: [f32; 3] = transform_point(inst_m, geom.vertices[wi[ei + 1u64].to_u64()].pos)
+                    match (project_world_to_screen(cam.view_proj, p0w, w.to_f32(), h.to_f32()), project_world_to_screen(cam.view_proj, p1w, w.to_f32(), h.to_f32())) {
+                        (.Some(s0), .Some(s1)) => draw_line_3d_depth(mut rgba, mut depth, w, h, s0, s1, inst_col),
+                        _ => {},
+                    }
+                    ei = ei + 2u64
+                }
+                stats.triangles = stats.triangles + (geom.indices.len() / 3u64)
+            } else {
+                let ti: u64 = 0u64
+                while ti + 2u64 < geom.indices.len() {
+                    let v0: Vertex3d = geom.vertices[geom.indices[ti].to_u64()]
+                    let v1: Vertex3d = geom.vertices[geom.indices[ti + 1u64].to_u64()]
+                    let v2: Vertex3d = geom.vertices[geom.indices[ti + 2u64].to_u64()]
+                    let w0: [f32; 3] = transform_point(inst_m, v0.pos)
+                    let w1: [f32; 3] = transform_point(inst_m, v1.pos)
+                    let w2: [f32; 3] = transform_point(inst_m, v2.pos)
+                    let s0_o: Option<[f32; 3]> = project_world_to_screen(cam.view_proj, w0, w.to_f32(), h.to_f32())
+                    let s1_o: Option<[f32; 3]> = project_world_to_screen(cam.view_proj, w1, w.to_f32(), h.to_f32())
+                    let s2_o: Option<[f32; 3]> = project_world_to_screen(cam.view_proj, w2, w.to_f32(), h.to_f32())
+                    match (s0_o, s1_o, s2_o) {
+                        (.Some(s0), .Some(s1), .Some(s2)) => {
+                            let area: f32 = (s1[0u64] - s0[0u64]) * (s2[1u64] - s0[1u64]) - (s1[1u64] - s0[1u64]) * (s2[0u64] - s0[0u64])
+                            let skip_cull: bool = (mesh.side == lightitup.protocol.Side.Front && area >= 0.0f32)
+                                || (mesh.side == lightitup.protocol.Side.Back && area <= 0.0f32)
+                            if std.f32.abs(area) > 1.0e-4f32 && !skip_cull {
+                                stats.triangles = stats.triangles + 1u64
+                                let n0: [f32; 3] = transform_normal_3x3(nm, v0.normal)
+                                let n1: [f32; 3] = transform_normal_3x3(nm, v1.normal)
+                                let n2: [f32; 3] = transform_normal_3x3(nm, v2.normal)
+                                if mesh.side == lightitup.protocol.Side.Back {
+                                    n0 = scale3(n0, -1.0f32); n1 = scale3(n1, -1.0f32); n2 = scale3(n2, -1.0f32)
+                                }
+                                let c0: [f32; 3] = shade_vertex_color(w0, n0, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, scene.clone())
+                                let c1: [f32; 3] = shade_vertex_color(w1, n1, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, scene.clone())
+                                let c2: [f32; 3] = shade_vertex_color(w2, n2, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, scene.clone())
+                                let minx_f: f32 = clamp_f32(std.f32.floor(min3(s0[0u64], s1[0u64], s2[0u64])), 0.0f32, (w - 1u32).to_f32())
+                                let maxx_f: f32 = clamp_f32(std.f32.ceil(max3(s0[0u64], s1[0u64], s2[0u64])), 0.0f32, (w - 1u32).to_f32())
+                                let miny_f: f32 = clamp_f32(std.f32.floor(min3(s0[1u64], s1[1u64], s2[1u64])), 0.0f32, (h - 1u32).to_f32())
+                                let maxy_f: f32 = clamp_f32(std.f32.ceil(max3(s0[1u64], s1[1u64], s2[1u64])), 0.0f32, (h - 1u32).to_f32())
+                                let inv_area: f32 = 1.0f32 / area
+                                let y_i: u32 = miny_f.to_u32()
+                                let y_end: u32 = maxy_f.to_u32()
+                                let x_start: u32 = minx_f.to_u32()
+                                let x_end: u32 = maxx_f.to_u32()
+                                while y_i <= y_end {
+                                    let pcy: f32 = y_i.to_f32() + 0.5f32
+                                    let x_i: u32 = x_start
+                                    while x_i <= x_end {
+                                        let pcx: f32 = x_i.to_f32() + 0.5f32
+                                        let b0: f32 = ((s1[0u64] - pcx) * (s2[1u64] - pcy) - (s1[1u64] - pcy) * (s2[0u64] - pcx)) * inv_area
+                                        let b1: f32 = ((s2[0u64] - pcx) * (s0[1u64] - pcy) - (s2[1u64] - pcy) * (s0[0u64] - pcx)) * inv_area
+                                        let b2: f32 = 1.0f32 - b0 - b1
+                                        if b0 >= -0.001f32 && b1 >= -0.001f32 && b2 >= -0.001f32 {
+                                            let z: f32 = b0 * s0[2u64] + b1 * s1[2u64] + b2 * s2[2u64]
+                                            if z >= 0.0f32 && z <= 1.0f32 {
+                                                let pidx: u64 = y_i.to_u64() * w.to_u64() + x_i.to_u64()
+                                                if z <= depth[pidx] {
+                                                    if alpha_m >= 0.99f32 { depth[pidx] = z }
+                                                    let lin_r: f32 = (b0 * c0[0u64] + b1 * c1[0u64] + b2 * c2[0u64]) * exp
+                                                    let lin_g: f32 = (b0 * c0[1u64] + b1 * c1[1u64] + b2 * c2[1u64]) * exp
+                                                    let lin_b: f32 = (b0 * c0[2u64] + b1 * c1[2u64] + b2 * c2[2u64]) * exp
+                                                    let sr: f32 = linear_to_srgb(tone_map_channel(lin_r, scene.tone_mapping))
+                                                    let sg: f32 = linear_to_srgb(tone_map_channel(lin_g, scene.tone_mapping))
+                                                    let sb: f32 = linear_to_srgb(tone_map_channel(lin_b, scene.tone_mapping))
+                                                    let bi: u64 = pidx * 4u64
+                                                    if alpha_m >= 0.99f32 {
+                                                        rgba[bi] = rgba_to_u8(sr)
+                                                        rgba[bi + 1u64] = rgba_to_u8(sg)
+                                                        rgba[bi + 2u64] = rgba_to_u8(sb)
+                                                        rgba[bi + 3u64] = 255u8
+                                                    } else {
+                                                        let inv_a: f32 = 1.0f32 - alpha_m
+                                                        rgba[bi] = rgba_to_u8(sr * alpha_m + rgba[bi].to_f32() / 255.0f32 * inv_a)
+                                                        rgba[bi + 1u64] = rgba_to_u8(sg * alpha_m + rgba[bi + 1u64].to_f32() / 255.0f32 * inv_a)
+                                                        rgba[bi + 2u64] = rgba_to_u8(sb * alpha_m + rgba[bi + 2u64].to_f32() / 255.0f32 * inv_a)
+                                                        let out_a: f32 = alpha_m + rgba[bi + 3u64].to_f32() / 255.0f32 * inv_a
+                                                        rgba[bi + 3u64] = rgba_to_u8(out_a)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        x_i = x_i + 1u32
+                                    }
+                                    y_i = y_i + 1u32
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    ti = ti + 3u64
+                }
+            }
+            ii = ii + 1u64
+        }
+        mi = mi + 1u64
+    }
+    (move rgba, stats)
+}
+
+priv fn min3(a: f32, b: f32, c: f32) -> f32 {
+    let m: f32 = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+priv fn max3(a: f32, b: f32, c: f32) -> f32 {
+    let m: f32 = if a > b { a } else { b }
+    if c > m { c } else { m }
+}

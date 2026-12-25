@@ -1,0 +1,226 @@
+/// Conformance tests for window placement, monitor selection, clamping, edge snapping,
+/// hotkey chord parsing, ICO selection, and hit-testing mirroring `specs/window_placement/LAWS.bend`.
+namespace lightitup.win
+
+priv fn rect(x: i32, y: i32, w: i32, h: i32) -> lightitup.protocol.Rect {
+    lightitup.protocol.Rect { x: x, y: y, width: w, height: h }
+}
+
+priv fn mon(index: u64, id: str, is_primary: bool, wa: lightitup.protocol.Rect) -> lightitup.protocol.MonitorInfo {
+    lightitup.protocol.MonitorInfo {
+        index: index,
+        id: id.clone(),
+        name: id.clone(),
+        is_primary: is_primary,
+        bounds: wa,
+        work_area: wa,
+        dpi_x: 96u32,
+        dpi_y: 96u32,
+        scale_factor: 1.0f32,
+    }
+}
+
+priv fn sample_monitors() -> Vec<lightitup.protocol.MonitorInfo> {
+    [
+        mon(0u64, "\\\\.\\DISPLAY1", false, rect(0i32, 0i32, 1920i32, 1080i32)),
+        mon(1u64, "\\\\.\\DISPLAY2", true, rect(1920i32, 0i32, 1280i32, 1024i32)),
+    ]
+}
+
+priv fn all_anchors() -> Vec<lightitup.protocol.Anchor> {
+    [
+        lightitup.protocol.Anchor.TopLeft,
+        lightitup.protocol.Anchor.Top,
+        lightitup.protocol.Anchor.TopRight,
+        lightitup.protocol.Anchor.Left,
+        lightitup.protocol.Anchor.Center,
+        lightitup.protocol.Anchor.Right,
+        lightitup.protocol.Anchor.BottomLeft,
+        lightitup.protocol.Anchor.Bottom,
+        lightitup.protocol.Anchor.BottomRight,
+    ]
+}
+
+test "placement: resolve_coord px, percent, suffix, and non-finite recovery" {
+    assert resolve_coord(lightitup.protocol.CoordSpec.Px { value: 42.0f32 }, 1920.0f32) == 42.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "50%" }, 1920.0f32) == 960.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "100%" }, 1920.0f32) == 1920.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "-10%" }, 1000.0f32) == -100.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "24px" }, 1000.0f32) == 24.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "-24 px" }, 1000.0f32) == -24.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "garbage" }, 1000.0f32) == 0.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "" }, 1000.0f32) == 0.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Px { value: std.f32.NAN }, 1920.0f32) == 0.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Px { value: std.f32.INFINITY }, 1920.0f32) == 0.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "NaN%" }, 1920.0f32) == 0.0f32
+    assert resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "inf" }, 1920.0f32) == 0.0f32
+    assert std.f32.is_finite(resolve_coord(lightitup.protocol.CoordSpec.Expr { text: "1e40%" }, 1920.0f32))
+}
+
+test "placement: select_monitor totality and fallback vs strict connected" {
+    let ms: Vec<lightitup.protocol.MonitorInfo> = sample_monitors()
+    let empty: Vec<lightitup.protocol.MonitorInfo> = []
+    assert select_monitor(lightitup.protocol.MonitorTarget.Index { index: 99u64 }, ms.view_of()).is_some()
+    assert select_monitor(lightitup.protocol.MonitorTarget.Name { name: "missing" }, ms.view_of()).is_some()
+    assert select_monitor(lightitup.protocol.MonitorTarget.Name { name: "primary" }, empty.view_of()).is_none()
+
+    let m2: lightitup.protocol.MonitorInfo = match select_monitor(lightitup.protocol.MonitorTarget.Name { name: "\\\\.\\display2" }, ms.view_of()) {
+        .Some(x) => x,
+        .None => { assert false; return },
+    }
+    assert m2.id == "\\\\.\\DISPLAY2"
+    let fb: lightitup.protocol.MonitorInfo = match select_monitor(lightitup.protocol.MonitorTarget.Name { name: "nope" }, ms.view_of()) {
+        .Some(x) => x,
+        .None => { assert false; return },
+    }
+    assert fb.id == "\\\\.\\DISPLAY2"
+
+    assert is_target_monitor_connected(lightitup.protocol.MonitorTarget.Name { name: "\\\\.\\display2" }, ms.view_of())
+    assert !is_target_monitor_connected(lightitup.protocol.MonitorTarget.Name { name: "missing" }, ms.view_of())
+    assert is_target_monitor_connected(lightitup.protocol.MonitorTarget.Index { index: 0u64 }, ms.view_of())
+    assert !is_target_monitor_connected(lightitup.protocol.MonitorTarget.Index { index: 2u64 }, ms.view_of())
+    assert is_target_monitor_connected(lightitup.protocol.MonitorTarget.Name { name: "ALL" }, ms.view_of())
+    assert !is_target_monitor_connected(lightitup.protocol.MonitorTarget.Name { name: "primary" }, empty.view_of())
+}
+
+test "placement: resolve_widget_rect positive dims and keep_on_screen for all 9 anchors" {
+    let ms: Vec<lightitup.protocol.MonitorInfo> = sample_monitors()
+    let anchors: Vec<lightitup.protocol.Anchor> = all_anchors()
+    for i in 0u64..anchors.len() {
+        let cfg: lightitup.protocol.WindowConfig = lightitup.protocol.window_config_default()
+        cfg.monitor = lightitup.protocol.MonitorTarget.Name { name: "\\\\.\\DISPLAY2" }
+        cfg.anchor = anchors[i]
+        cfg.keep_on_screen = true
+        let r: lightitup.protocol.Rect = resolve_widget_rect(cfg, 100i32, 50i32, ms.view_of())
+        assert r.width == 100i32 && r.height == 50i32
+        assert r.x >= 1920i32 && r.y >= 0i32
+        assert r.x + r.width <= 3200i32 && r.y + r.height <= 1024i32
+
+        let r0: lightitup.protocol.Rect = resolve_widget_rect(cfg, -10i32, -2147483648i32, ms.view_of())
+        assert r0.width == 1i32 && r0.height == 1i32
+    }
+    let cfg_tr: lightitup.protocol.WindowConfig = lightitup.protocol.window_config_default()
+    cfg_tr.anchor = lightitup.protocol.Anchor.TopRight
+    cfg_tr.self_anchor_x = lightitup.protocol.CoordSpec.Expr { text: "100%" }
+    cfg_tr.self_anchor_y = lightitup.protocol.CoordSpec.Expr { text: "0%" }
+    cfg_tr.offset_x = lightitup.protocol.CoordSpec.Px { value: -28.0f32 }
+    cfg_tr.offset_y = lightitup.protocol.CoordSpec.Px { value: 28.0f32 }
+    let single: Vec<lightitup.protocol.MonitorInfo> = [mon(0u64, "D1", true, rect(0i32, 0i32, 1920i32, 1040i32))]
+    let tr: lightitup.protocol.Rect = resolve_widget_rect(cfg_tr, 360i32, 176i32, single.view_of())
+    assert tr.x == 1532i32 && tr.y == 28i32
+}
+
+test "placement: clamp_to_rect idempotent, containment, oversized, i32 extremes" {
+    let bounds: lightitup.protocol.Rect = rect(-100i32, -50i32, 800i32, 600i32)
+    let cases: Vec<lightitup.protocol.Rect> = [
+        rect(-1000i32, -1000i32, 800i32, 600i32),
+        rect(5000i32, 5000i32, 100i32, 100i32),
+        rect(700i32, 550i32, 800i32, 600i32),
+        rect(0i32, 0i32, 0i32, 0i32),
+        rect(-2147483648i32, -2147483648i32, 2147483647i32, 2147483647i32),
+    ]
+    for i in 0u64..cases.len() {
+        let once: lightitup.protocol.Rect = clamp_to_rect(cases[i], bounds)
+        let twice: lightitup.protocol.Rect = clamp_to_rect(once, bounds)
+        assert once == twice
+        assert once.width == cases[i].width && once.height == cases[i].height
+    }
+    let small: lightitup.protocol.Rect = clamp_to_rect(rect(9999i32, -9999i32, 300i32, 200i32), bounds)
+    assert small.x >= -100i32 && small.y >= -50i32 && small.x + 300i32 <= 700i32 && small.y + 200i32 <= 550i32
+    let big: lightitup.protocol.Rect = clamp_to_rect(rect(5000i32, 5000i32, 1000i32, 1000i32), rect(10i32, 20i32, 100i32, 80i32))
+    assert big.x == 10i32 && big.y == 20i32
+}
+
+test "placement: clamp_to_rect property idempotence" {
+    let b: lightitup.protocol.Rect = rect(-200i32, -100i32, 1280i32, 720i32)
+    verify.property(seed: 202u64, trials: 120u64) { mut t =>
+        let r: lightitup.protocol.Rect = rect(
+            t.int_span(-2000i64, 2000i64).to_i32(),
+            t.int_span(-2000i64, 2000i64).to_i32(),
+            t.int_span(1i64, 1500i64).to_i32(),
+            t.int_span(1i64, 1000i64).to_i32(),
+        )
+        let once: lightitup.protocol.Rect = clamp_to_rect(r, b)
+        let twice: lightitup.protocol.Rect = clamp_to_rect(once, b)
+        once == twice && once.width == r.width && once.height == r.height
+    }
+}
+
+test "placement: snap_rect_to_edges matching edges, negative threshold, extremes" {
+    let work: lightitup.protocol.Rect = rect(0i32, 0i32, 1920i32, 1040i32)
+    let sibs: Vec<lightitup.protocol.Rect> = [rect(400i32, 100i32, 200i32, 150i32)]
+    let r: lightitup.protocol.Rect = rect(607i32, 106i32, 180i32, 120i32)
+    let s: lightitup.protocol.Rect = snap_rect_to_edges(r, work, sibs.view_of(), 12i32)
+    assert s.x == 600i32 && s.y == 100i32
+    assert snap_rect_to_edges(s, work, sibs.view_of(), 12i32) == s
+    assert snap_rect_to_edges(r, work, sibs.view_of(), -1i32) == r
+    assert snap_rect_to_edges(r, work, sibs.view_of(), -2147483648i32) == r
+    let ex: lightitup.protocol.Rect = snap_rect_to_edges(
+        rect(-2147483648i32, -2147483648i32, 2147483647i32, 2147483647i32),
+        rect(-2147483648i32, 0i32, 0i32, 2147483647i32),
+        sibs.view_of(),
+        2147483647i32,
+    )
+    assert ex.width == 2147483647i32 && ex.height == 2147483647i32
+}
+
+test "hotkey: commutativity, idempotence, MOD_NOREPEAT, single key, ranges" {
+    let a: (u32, u32) = match parse_hotkey_chord("Alt+Ctrl+K") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let b: (u32, u32) = match parse_hotkey_chord("Ctrl+Alt+k") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert a == b
+    assert a.0 == (MOD_ALT | MOD_CONTROL | MOD_NOREPEAT)
+    assert a.1 == 75u32
+
+    let dup: (u32, u32) = match parse_hotkey_chord("Ctrl+Ctrl+Shift+Shift+K") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let sng: (u32, u32) = match parse_hotkey_chord("Ctrl+Shift+K") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert dup == sng
+
+    let all1: (u32, u32) = match parse_hotkey_chord("win+SHIFT+Control+ALT+K") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let all2: (u32, u32) = match parse_hotkey_chord("Alt+Ctrl+Shift+Super+k") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert all1 == all2
+    assert all1.0 == (MOD_WIN | MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_NOREPEAT)
+
+    assert parse_hotkey_chord("").is_err()
+    assert parse_hotkey_chord("Ctrl+Alt").is_err()
+    assert parse_hotkey_chord("Ctrl+K+L").is_err()
+    assert parse_hotkey_chord("Ctrl+K+K").is_err()
+    assert parse_hotkey_chord("F1+F2").is_err()
+    assert parse_hotkey_chord("Ctrl+F0").is_err()
+    assert parse_hotkey_chord("Ctrl+F13").is_err()
+    assert parse_hotkey_chord("Ctrl+-").is_err()
+    assert parse_hotkey_chord("Ctrl+UnknownKey").is_err()
+
+    assert (parse_hotkey_chord("Ctrl+f5").ok() ?? (0u32, 0u32)).1 == 116u32
+    assert (parse_hotkey_chord("Ctrl+F12").ok() ?? (0u32, 0u32)).1 == 123u32
+    assert (parse_hotkey_chord("Ctrl+Space").ok() ?? (0u32, 0u32)).1 == 32u32
+    assert (parse_hotkey_chord("Ctrl+TAB").ok() ?? (0u32, 0u32)).1 == 9u32
+    assert (parse_hotkey_chord("Ctrl+Return").ok() ?? (0u32, 0u32)).1 == 13u32
+    assert (parse_hotkey_chord("Ctrl+ESCAPE").ok() ?? (0u32, 0u32)).1 == 27u32
+    assert (parse_hotkey_chord("Ctrl+7").ok() ?? (0u32, 0u32)).1 == 55u32
+}
+
+test "window: corner hit-test, reverse hit-test, autostart format, and ICO selection" {
+    assert format_autostart_command("C:\\LightItUp\\lightitup.exe") == "\"C:\\LightItUp\\lightitup.exe\" daemon run"
+    assert corner_hit_test(2i32, 2i32, 100i32, 100i32) == .Some(HTTOPLEFT)
+    assert corner_hit_test(95i32, 2i32, 100i32, 100i32) == .Some(HTTOPRIGHT)
+    assert corner_hit_test(2i32, 95i32, 100i32, 100i32) == .Some(HTBOTTOMLEFT)
+    assert corner_hit_test(95i32, 95i32, 100i32, 100i32) == .Some(HTBOTTOMRIGHT)
+    assert corner_hit_test(50i32, 50i32, 100i32, 100i32) == .None
+    assert corner_hit_test(0i32, 0i32, 20i32, 20i32) == .None
+
+    let rects: Vec<HitRect> = [
+        HitRect { x: 0.0f32, y: 0.0f32, width: 100.0f32, height: 100.0f32, key: .Some("bg"), interactive: false, pickable: false },
+        HitRect { x: 10.0f32, y: 10.0f32, width: 40.0f32, height: 40.0f32, key: .Some("btn"), interactive: true, pickable: false },
+    ]
+    let h: (bool, Option<HitRect>) = hit_test_full(rects.view_of(), 20.0f32, 20.0f32)
+    assert h.0 && (match h.1 { .Some(r) => r.key == .Some("btn"), .None => false })
+
+    // Minimal valid 1-entry ICO (16x16, size=4, offset=22).
+    let ico: Vec<u8> = [
+        0u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+        16u8, 16u8, 0u8, 0u8, 1u8, 0u8, 32u8, 0u8, 4u8, 0u8, 0u8, 0u8, 22u8, 0u8, 0u8, 0u8,
+        1u8, 2u8, 3u8, 4u8,
+    ]
+    assert select_best_ico_range(ico.view_of(), 16i32, 16i32) == .Some((22u64, 4u64))
+    assert (provide { WinHostAbi } { list_monitors() }).len() >= 1u64
+}

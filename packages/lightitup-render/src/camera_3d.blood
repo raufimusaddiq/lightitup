@@ -1,0 +1,496 @@
+/// Column-major 4x4 matrix math, three.js-compatible Euler XYZ transforms, camera projection, and AABBs
+/// mirroring `crates/lightitup-render/src/wgpu_3d/camera.rs`.
+namespace lightitup.render
+
+pub struct Aabb {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+pub fn m4_identity() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+pub fn deg_to_rad(d: f32) -> f32 {
+    d * (std.f32.PI / 180.0f32)
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn all_finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+pub fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if all_finite3(v) { v } else { fallback }
+}
+
+pub fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+pub fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s]
+}
+
+pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+pub fn len3(v: [f32; 3]) -> f32 {
+    std.f32.sqrt(dot3(v, v))
+}
+
+pub fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l: f32 = len3(v)
+    if std.f32.is_finite(l) && l > 1.0e-6f32 {
+        [v[0u64] / l, v[1u64] / l, v[2u64] / l]
+    } else {
+        [0.0f32, 1.0f32, 0.0f32]
+    }
+}
+
+pub fn asin_f32(x: f32) -> f32 {
+    let c: f32 = clamp_f32(x, -1.0f32, 1.0f32)
+    std.f32.PI * 0.5f32 - std.f32.acos(c)
+}
+
+pub fn atan2_f32(y: f32, x: f32) -> f32 {
+    let r: f32 = std.f32.sqrt(x * x + y * y)
+    if r < 1.0e-12f32 { return 0.0f32 }
+    let ang: f32 = std.f32.acos(clamp_f32(x / r, -1.0f32, 1.0f32))
+    if y < 0.0f32 { -ang } else { ang }
+}
+
+pub fn tan_f32(rad: f32) -> f32 {
+    let c: f32 = std.f32.cos(rad)
+    if std.f32.abs(c) < 1.0e-6f32 { 1.0e6f32 } else { std.f32.sin(rad) / c }
+}
+
+/// Column-major 4x4 matrix multiply: index `c * 4 + r`.
+pub fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let r: u64 = 0u64
+        while r < 4u64 {
+            let sum: f32 = a[r] * b[c * 4u64]
+                + a[4u64 + r] * b[c * 4u64 + 1u64]
+                + a[8u64 + r] * b[c * 4u64 + 2u64]
+                + a[12u64 + r] * b[c * 4u64 + 3u64]
+            out.push(sum)
+            r = r + 1u64
+        }
+        c = c + 1u64
+    }
+    [
+        out[0u64], out[1u64], out[2u64], out[3u64],
+        out[4u64], out[5u64], out[6u64], out[7u64],
+        out[8u64], out[9u64], out[10u64], out[11u64],
+        out[12u64], out[13u64], out[14u64], out[15u64],
+    ]
+}
+
+pub fn is_finite_m4(m: [f32; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(m[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// General 4x4 cofactor inverse; singular or non-finite returns identity.
+pub fn mat4_inverse(a: [f32; 16]) -> [f32; 16] {
+    let i0: f32 = a[5u64] * a[10u64] * a[15u64] - a[5u64] * a[11u64] * a[14u64] - a[9u64] * a[6u64] * a[15u64] + a[9u64] * a[7u64] * a[14u64] + a[13u64] * a[6u64] * a[11u64] - a[13u64] * a[7u64] * a[10u64]
+    let i4: f32 = -a[4u64] * a[10u64] * a[15u64] + a[4u64] * a[11u64] * a[14u64] + a[8u64] * a[6u64] * a[15u64] - a[8u64] * a[7u64] * a[14u64] - a[12u64] * a[6u64] * a[11u64] + a[12u64] * a[7u64] * a[10u64]
+    let i8: f32 = a[4u64] * a[9u64] * a[15u64] - a[4u64] * a[11u64] * a[13u64] - a[8u64] * a[5u64] * a[15u64] + a[8u64] * a[7u64] * a[13u64] + a[12u64] * a[5u64] * a[11u64] - a[12u64] * a[7u64] * a[9u64]
+    let i12: f32 = -a[4u64] * a[9u64] * a[14u64] + a[4u64] * a[10u64] * a[13u64] + a[8u64] * a[5u64] * a[14u64] - a[8u64] * a[6u64] * a[13u64] - a[12u64] * a[5u64] * a[10u64] + a[12u64] * a[6u64] * a[9u64]
+    let i1: f32 = -a[1u64] * a[10u64] * a[15u64] + a[1u64] * a[11u64] * a[14u64] + a[9u64] * a[2u64] * a[15u64] - a[9u64] * a[3u64] * a[14u64] - a[13u64] * a[2u64] * a[11u64] + a[13u64] * a[3u64] * a[10u64]
+    let i5: f32 = a[0u64] * a[10u64] * a[15u64] - a[0u64] * a[11u64] * a[14u64] - a[8u64] * a[2u64] * a[15u64] + a[8u64] * a[3u64] * a[14u64] + a[12u64] * a[2u64] * a[11u64] - a[12u64] * a[3u64] * a[10u64]
+    let i9: f32 = -a[0u64] * a[9u64] * a[15u64] + a[0u64] * a[11u64] * a[13u64] + a[8u64] * a[1u64] * a[15u64] - a[8u64] * a[3u64] * a[13u64] - a[12u64] * a[1u64] * a[11u64] + a[12u64] * a[3u64] * a[9u64]
+    let i13: f32 = a[0u64] * a[9u64] * a[14u64] - a[0u64] * a[10u64] * a[13u64] - a[8u64] * a[1u64] * a[14u64] + a[8u64] * a[2u64] * a[13u64] + a[12u64] * a[1u64] * a[10u64] - a[12u64] * a[2u64] * a[9u64]
+    let i2: f32 = a[1u64] * a[6u64] * a[15u64] - a[1u64] * a[7u64] * a[14u64] - a[5u64] * a[2u64] * a[15u64] + a[5u64] * a[3u64] * a[14u64] + a[13u64] * a[2u64] * a[7u64] - a[13u64] * a[3u64] * a[6u64]
+    let i6: f32 = -a[0u64] * a[6u64] * a[15u64] + a[0u64] * a[7u64] * a[14u64] + a[4u64] * a[2u64] * a[15u64] - a[4u64] * a[3u64] * a[14u64] - a[12u64] * a[2u64] * a[7u64] + a[12u64] * a[3u64] * a[6u64]
+    let i10: f32 = a[0u64] * a[5u64] * a[15u64] - a[0u64] * a[7u64] * a[13u64] - a[4u64] * a[1u64] * a[15u64] + a[4u64] * a[3u64] * a[13u64] + a[12u64] * a[1u64] * a[7u64] - a[12u64] * a[3u64] * a[5u64]
+    let i14: f32 = -a[0u64] * a[5u64] * a[14u64] + a[0u64] * a[6u64] * a[13u64] + a[4u64] * a[1u64] * a[14u64] - a[4u64] * a[2u64] * a[13u64] - a[12u64] * a[1u64] * a[6u64] + a[12u64] * a[2u64] * a[5u64]
+    let i3: f32 = -a[1u64] * a[6u64] * a[11u64] + a[1u64] * a[7u64] * a[10u64] + a[5u64] * a[2u64] * a[11u64] - a[5u64] * a[3u64] * a[10u64] - a[9u64] * a[2u64] * a[7u64] + a[9u64] * a[3u64] * a[6u64]
+    let i7: f32 = a[0u64] * a[6u64] * a[11u64] - a[0u64] * a[7u64] * a[10u64] - a[4u64] * a[2u64] * a[11u64] + a[4u64] * a[3u64] * a[10u64] + a[8u64] * a[2u64] * a[7u64] - a[8u64] * a[3u64] * a[6u64]
+    let i11: f32 = -a[0u64] * a[5u64] * a[11u64] + a[0u64] * a[7u64] * a[9u64] + a[4u64] * a[1u64] * a[11u64] - a[4u64] * a[3u64] * a[9u64] - a[8u64] * a[1u64] * a[7u64] + a[8u64] * a[3u64] * a[5u64]
+    let i15: f32 = a[0u64] * a[5u64] * a[10u64] - a[0u64] * a[6u64] * a[9u64] - a[4u64] * a[1u64] * a[10u64] + a[4u64] * a[2u64] * a[9u64] + a[8u64] * a[1u64] * a[6u64] - a[8u64] * a[2u64] * a[5u64]
+    let det: f32 = a[0u64] * i0 + a[1u64] * i4 + a[2u64] * i8 + a[3u64] * i12
+    if !std.f32.is_finite(det) || std.f32.abs(det) < 1.0e-20f32 {
+        return m4_identity()
+    }
+    let s: f32 = 1.0f32 / det
+    let out: [f32; 16] = [
+        i0 * s, i1 * s, i2 * s, i3 * s,
+        i4 * s, i5 * s, i6 * s, i7 * s,
+        i8 * s, i9 * s, i10 * s, i11 * s,
+        i12 * s, i13 * s, i14 * s, i15 * s,
+    ]
+    if is_finite_m4(out) { out } else { m4_identity() }
+}
+
+pub fn transform_point(m: [f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * p[0u64] + m[4u64] * p[1u64] + m[8u64] * p[2u64] + m[12u64],
+        m[1u64] * p[0u64] + m[5u64] * p[1u64] + m[9u64] * p[2u64] + m[13u64],
+        m[2u64] * p[0u64] + m[6u64] * p[1u64] + m[10u64] * p[2u64] + m[14u64],
+    ]
+}
+
+pub fn transform_point4(m: [f32; 16], x: f32, y: f32, z: f32, w_in: f32) -> [f32; 3] {
+    let rx: f32 = m[0u64] * x + m[4u64] * y + m[8u64] * z + m[12u64] * w_in
+    let ry: f32 = m[1u64] * x + m[5u64] * y + m[9u64] * z + m[13u64] * w_in
+    let rz: f32 = m[2u64] * x + m[6u64] * y + m[10u64] * z + m[14u64] * w_in
+    let rw: f32 = m[3u64] * x + m[7u64] * y + m[11u64] * z + m[15u64] * w_in
+    if std.f32.abs(rw) > 1.0e-8f32 { [rx / rw, ry / rw, rz / rw] } else { [rx, ry, rz] }
+}
+
+pub fn transform_vec3(m: [f32; 16], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * v[0u64] + m[4u64] * v[1u64] + m[8u64] * v[2u64],
+        m[1u64] * v[0u64] + m[5u64] * v[1u64] + m[9u64] * v[2u64],
+        m[2u64] * v[0u64] + m[6u64] * v[1u64] + m[10u64] * v[2u64],
+    ]
+}
+
+pub fn mat4_trs(pos: [f32; 3], rot_deg: [f32; 3], scale: [f32; 3]) -> [f32; 16] {
+    let rx: f32 = deg_to_rad(rot_deg[0u64])
+    let ry: f32 = deg_to_rad(rot_deg[1u64])
+    let rz: f32 = deg_to_rad(rot_deg[2u64])
+    let a: f32 = std.f32.cos(rx)
+    let b: f32 = std.f32.sin(rx)
+    let c: f32 = std.f32.cos(ry)
+    let d: f32 = std.f32.sin(ry)
+    let e: f32 = std.f32.cos(rz)
+    let f: f32 = std.f32.sin(rz)
+    let ae: f32 = a * e
+    let af: f32 = a * f
+    let be: f32 = b * e
+    let bf: f32 = b * f
+    let sx: f32 = scale[0u64]
+    let sy: f32 = scale[1u64]
+    let sz: f32 = scale[2u64]
+    // Three.js Euler XYZ: R = Rx * Ry * Rz, column-major
+    [
+        c * e * sx, (af + be * d) * sx, (bf - ae * d) * sx, 0.0f32,
+        (-c * f) * sy, (ae - bf * d) * sy, (be + af * d) * sy, 0.0f32,
+        d * sz, (-b * c) * sz, (a * c) * sz, 0.0f32,
+        pos[0u64], pos[1u64], pos[2u64], 1.0f32,
+    ]
+}
+
+pub fn world_matrix(
+    parents: [lightitup.protocol.Transform3dSpec],
+    pos: [f32; 3],
+    rot_deg: [f32; 3],
+    scale: [f32; 3],
+) -> [f32; 16] {
+    let m: [f32; 16] = m4_identity()
+    let i: u64 = 0u64
+    while i < parents.len() {
+        m = mat4_mul(m, mat4_trs(parents[i].position, parents[i].rotation_deg, parents[i].scale))
+        i = i + 1u64
+    }
+    mat4_mul(m, mat4_trs(pos, rot_deg, scale))
+}
+
+pub fn normal_matrix_3x3(m: [f32; 16]) -> [f32; 9] {
+    let a0: [f32; 3] = [m[0u64], m[1u64], m[2u64]]
+    let a1: [f32; 3] = [m[4u64], m[5u64], m[6u64]]
+    let a2: [f32; 3] = [m[8u64], m[9u64], m[10u64]]
+    let c0: [f32; 3] = cross3(a1, a2)
+    let c1: [f32; 3] = cross3(a2, a0)
+    let c2: [f32; 3] = cross3(a0, a1)
+    let det: f32 = dot3(a0, c0)
+    if std.f32.abs(det) <= 1.0e-12f32 {
+        return [a0[0u64], a0[1u64], a0[2u64], a1[0u64], a1[1u64], a1[2u64], a2[0u64], a2[1u64], a2[2u64]]
+    }
+    let s: f32 = 1.0f32 / det
+    [
+        c0[0u64] * s, c0[1u64] * s, c0[2u64] * s,
+        c1[0u64] * s, c1[1u64] * s, c1[2u64] * s,
+        c2[0u64] * s, c2[1u64] * s, c2[2u64] * s,
+    ]
+}
+
+pub fn transform_normal_3x3(nm: [f32; 9], n: [f32; 3]) -> [f32; 3] {
+    norm3([
+        nm[0u64] * n[0u64] + nm[3u64] * n[1u64] + nm[6u64] * n[2u64],
+        nm[1u64] * n[0u64] + nm[4u64] * n[1u64] + nm[7u64] * n[2u64],
+        nm[2u64] * n[0u64] + nm[5u64] * n[1u64] + nm[8u64] * n[2u64],
+    ])
+}
+
+pub fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+    let d: [f32; 3] = sub3(target, eye)
+    let f: [f32; 3] = if !all_finite3(d) || dot3(d, d) < 1.0e-12f32 { [0.0f32, 0.0f32, -1.0f32] } else { norm3(d) }
+    let r_raw: [f32; 3] = cross3(f, up)
+    if !all_finite3(r_raw) || dot3(r_raw, r_raw) < 1.0e-6f32 {
+        let fb: [f32; 3] = if std.f32.abs(f[1u64]) < 0.99f32 { [0.0f32, 1.0f32, 0.0f32] } else { [0.0f32, 0.0f32, 1.0f32] }
+        r_raw = cross3(f, fb)
+    }
+    let r: [f32; 3] = norm3(r_raw)
+    let u: [f32; 3] = cross3(r, f)
+    [
+        r[0u64], u[0u64], -f[0u64], 0.0f32,
+        r[1u64], u[1u64], -f[1u64], 0.0f32,
+        r[2u64], u[2u64], -f[2u64], 0.0f32,
+        -dot3(r, eye), -dot3(u, eye), dot3(f, eye), 1.0f32,
+    ]
+}
+
+pub fn perspective_01(fov_deg: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let safe_fov: f32 = clamp_f32(if std.f32.is_finite(fov_deg) { fov_deg } else { 50.0f32 }, 1.0f32, 175.0f32)
+    let safe_asp: f32 = if std.f32.is_finite(aspect) && aspect > 0.01f32 { aspect } else { 1.0f32 }
+    let n: f32 = if std.f32.is_finite(near) && near > 0.001f32 { near } else { 0.05f32 }
+    let f: f32 = if std.f32.is_finite(far) && far > n + 0.01f32 { far } else { n + 100.0f32 }
+    let fy: f32 = 1.0f32 / tan_f32(deg_to_rad(safe_fov) * 0.5f32)
+    let fx: f32 = fy / safe_asp
+    let nf: f32 = 1.0f32 / (n - f)
+    [
+        fx, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, fy, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, f * nf, -1.0f32,
+        0.0f32, 0.0f32, f * n * nf, 0.0f32,
+    ]
+}
+
+pub fn ortho_01(half_h: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let hh: f32 = if std.f32.is_finite(half_h) && half_h > 0.001f32 { half_h } else { 1.0f32 }
+    let safe_asp: f32 = if std.f32.is_finite(aspect) && aspect > 0.01f32 { aspect } else { 1.0f32 }
+    let hw: f32 = hh * safe_asp
+    let n: f32 = if std.f32.is_finite(near) { near } else { 0.05f32 }
+    let f: f32 = if std.f32.is_finite(far) && far > n + 0.01f32 { far } else { n + 100.0f32 }
+    let nf: f32 = 1.0f32 / (n - f)
+    [
+        1.0f32 / hw, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32 / hh, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, nf, 0.0f32,
+        0.0f32, 0.0f32, n * nf, 1.0f32,
+    ]
+}
+
+pub struct ResolvedCamera {
+    pub view: [f32; 16]
+    pub proj: [f32; 16]
+    pub view_proj: [f32; 16]
+    pub position: [f32; 3]
+    pub target: [f32; 3]
+}
+
+pub fn resolve_camera(cam: lightitup.protocol.Camera3dSpec, aspect: f32) -> ResolvedCamera {
+    let pos: [f32; 3] = sanitize_vec3(cam.position, [0.0f32, 0.0f32, 5.0f32])
+    let tgt: [f32; 3] = sanitize_vec3(cam.target, [0.0f32, 0.0f32, 0.0f32])
+    let up: [f32; 3] = sanitize_vec3(cam.up, [0.0f32, 1.0f32, 0.0f32])
+    let view: [f32; 16] = look_at(pos, tgt, up)
+    let proj: [f32; 16] = match cam.kind {
+        lightitup.protocol.CameraKind.Orthographic => ortho_01(cam.ortho_height * 0.5f32, aspect, cam.near, cam.far),
+        lightitup.protocol.CameraKind.Perspective => perspective_01(cam.fov_deg, aspect, cam.near, cam.far),
+    }
+    let vp: [f32; 16] = mat4_mul(proj, view)
+    ResolvedCamera { view, proj, view_proj: vp, position: pos, target: tgt }
+}
+
+pub fn aabb_empty() -> Aabb {
+    let inf: f32 = std.f32.INFINITY
+    Aabb { min: [inf, inf, inf], max: [-inf, -inf, -inf] }
+}
+
+pub fn aabb_grow(a: Aabb, p: [f32; 3]) -> Aabb {
+    Aabb {
+        min: [
+            if p[0u64] < a.min[0u64] { p[0u64] } else { a.min[0u64] },
+            if p[1u64] < a.min[1u64] { p[1u64] } else { a.min[1u64] },
+            if p[2u64] < a.min[2u64] { p[2u64] } else { a.min[2u64] },
+        ],
+        max: [
+            if p[0u64] > a.max[0u64] { p[0u64] } else { a.max[0u64] },
+            if p[1u64] > a.max[1u64] { p[1u64] } else { a.max[1u64] },
+            if p[2u64] > a.max[2u64] { p[2u64] } else { a.max[2u64] },
+        ],
+    }
+}
+
+pub fn aabb_is_valid(a: Aabb) -> bool {
+    all_finite3(a.min) && all_finite3(a.max)
+        && a.min[0u64] <= a.max[0u64]
+        && a.min[1u64] <= a.max[1u64]
+        && a.min[2u64] <= a.max[2u64]
+}
+
+pub fn aabb_union(a: Aabb, b: Aabb) -> Aabb {
+    if !aabb_is_valid(a) { return b }
+    if !aabb_is_valid(b) { return a }
+    Aabb {
+        min: [
+            if a.min[0u64] < b.min[0u64] { a.min[0u64] } else { b.min[0u64] },
+            if a.min[1u64] < b.min[1u64] { a.min[1u64] } else { b.min[1u64] },
+            if a.min[2u64] < b.min[2u64] { a.min[2u64] } else { b.min[2u64] },
+        ],
+        max: [
+            if a.max[0u64] > b.max[0u64] { a.max[0u64] } else { b.max[0u64] },
+            if a.max[1u64] > b.max[1u64] { a.max[1u64] } else { b.max[1u64] },
+            if a.max[2u64] > b.max[2u64] { a.max[2u64] } else { b.max[2u64] },
+        ],
+    }
+}
+
+pub fn aabb_transform(local: Aabb, m: [f32; 16]) -> Aabb {
+    if !aabb_is_valid(local) { return local }
+    let out: Aabb = aabb_empty()
+    let xi: u32 = 0u32
+    while xi < 2u32 {
+        let px: f32 = if xi == 0u32 { local.min[0u64] } else { local.max[0u64] }
+        let yi: u32 = 0u32
+        while yi < 2u32 {
+            let py: f32 = if yi == 0u32 { local.min[1u64] } else { local.max[1u64] }
+            let zi: u32 = 0u32
+            while zi < 2u32 {
+                let pz: f32 = if zi == 0u32 { local.min[2u64] } else { local.max[2u64] }
+                out = aabb_grow(out, transform_point(m, [px, py, pz]))
+                zi = zi + 1u32
+            }
+            yi = yi + 1u32
+        }
+        xi = xi + 1u32
+    }
+    out
+}
+
+pub fn fit_camera_to_bounds(
+    cam: lightitup.protocol.Camera3dSpec,
+    bounds: [(Option<str>, Aabb)],
+    aspect: f32,
+) -> lightitup.protocol.Camera3dSpec {
+    let fit: lightitup.protocol.CameraFit = match cam.fit.clone() {
+        .Some(f) => move f,
+        .None => return cam.clone(),
+    }
+    let combined: Aabb = aabb_empty()
+    let i: u64 = 0u64
+    while i < bounds.len() {
+        let (key_opt, box_b): (Option<str>, Aabb) = bounds[i].clone()
+        let matches: bool = if fit.targets.len() == 0u64 {
+            true
+        } else {
+            match key_opt {
+                .Some(k) => {
+                    let found: bool = false
+                    let j: u64 = 0u64
+                    while j < fit.targets.len() {
+                        if fit.targets[j] == k { found = true; break }
+                        j = j + 1u64
+                    }
+                    found
+                },
+                .None => false,
+            }
+        }
+        if matches { combined = aabb_union(combined, box_b) }
+        i = i + 1u64
+    }
+    let out: lightitup.protocol.Camera3dSpec = cam.clone()
+    if !aabb_is_valid(combined) { return move out }
+    let center: [f32; 3] = [
+        (combined.min[0u64] + combined.max[0u64]) * 0.5f32,
+        (combined.min[1u64] + combined.max[1u64]) * 0.5f32,
+        (combined.min[2u64] + combined.max[2u64]) * 0.5f32,
+    ]
+    let diag: [f32; 3] = sub3(combined.max, combined.min)
+    let r_raw: f32 = len3(diag) * 0.5f32
+    let r: f32 = if r_raw < 0.001f32 { 0.001f32 } else { r_raw }
+    let pos_s: [f32; 3] = sanitize_vec3(cam.position, [0.0f32, 0.0f32, 5.0f32])
+    let tgt_s: [f32; 3] = sanitize_vec3(cam.target, [0.0f32, 0.0f32, 0.0f32])
+    let fwd_d: [f32; 3] = sub3(tgt_s, pos_s)
+    let f: [f32; 3] = if !all_finite3(fwd_d) || dot3(fwd_d, fwd_d) < 1.0e-12f32 { [0.0f32, 0.0f32, -1.0f32] } else { norm3(fwd_d) }
+    let pad: f32 = 1.0f32 + (if fit.padding < 0.0f32 { 0.0f32 } else { fit.padding })
+    let safe_asp: f32 = if std.f32.is_finite(aspect) && aspect > 0.01f32 { aspect } else { 1.0f32 }
+    let fov_rad: f32 = deg_to_rad(clamp_f32(if std.f32.is_finite(cam.fov_deg) { cam.fov_deg } else { 50.0f32 }, 1.0f32, 175.0f32))
+    let dist: f32 = match cam.kind {
+        lightitup.protocol.CameraKind.Perspective => {
+            let hfov: f32 = 2.0f32 * atan2_f32(tan_f32(fov_rad * 0.5f32) * safe_asp, 1.0f32)
+            let min_fov: f32 = if fov_rad < hfov { fov_rad } else { hfov }
+            let sn: f32 = std.f32.sin(min_fov * 0.5f32)
+            if sn > 1.0e-4f32 { r * pad / sn } else { r * pad * 2.0f32 }
+        },
+        lightitup.protocol.CameraKind.Orthographic => {
+            let inv_asp: f32 = 1.0f32 / safe_asp
+            let scale_asp: f32 = if inv_asp > 1.0f32 { inv_asp } else { 1.0f32 }
+            let oh: f32 = 2.0f32 * r * pad * scale_asp
+            out.ortho_height = if oh > 0.01f32 { oh } else { 1.0f32 }
+            let n_s: f32 = if std.f32.is_finite(cam.near) && cam.near > 0.001f32 { cam.near } else { 0.1f32 }
+            r * 2.0f32 + n_s + 1.0f32
+        },
+    }
+    out.target = center
+    out.position = sub3(center, scale3(f, dist))
+    let min_far: f32 = dist + r * 2.0f32 + 1.0f32
+    if !std.f32.is_finite(out.far) || out.far < min_far {
+        out.far = min_far
+    }
+    move out
+}
+
+pub fn project_world_to_screen(vp: [f32; 16], p: [f32; 3], width: f32, height: f32) -> Option<[f32; 3]> {
+    let rx: f32 = vp[0u64] * p[0u64] + vp[4u64] * p[1u64] + vp[8u64] * p[2u64] + vp[12u64]
+    let ry: f32 = vp[1u64] * p[0u64] + vp[5u64] * p[1u64] + vp[9u64] * p[2u64] + vp[13u64]
+    let rz: f32 = vp[2u64] * p[0u64] + vp[6u64] * p[1u64] + vp[10u64] * p[2u64] + vp[14u64]
+    let rw: f32 = vp[3u64] * p[0u64] + vp[7u64] * p[1u64] + vp[11u64] * p[2u64] + vp[15u64]
+    if !std.f32.is_finite(rw) || rw <= 1.0e-5f32 { return .None }
+    let nx: f32 = rx / rw
+    let ny: f32 = ry / rw
+    let nz: f32 = rz / rw
+    .Some([(nx * 0.5f32 + 0.5f32) * width, (0.5f32 - ny * 0.5f32) * height, nz])
+}
+
+pub fn quat_slerp(a: [f32; 4], b_in: [f32; 4], t: f32) -> [f32; 4] {
+    let dot: f32 = a[0u64] * b_in[0u64] + a[1u64] * b_in[1u64] + a[2u64] * b_in[2u64] + a[3u64] * b_in[3u64]
+    let b: [f32; 4] = if dot < 0.0f32 {
+        dot = -dot
+        [-b_in[0u64], -b_in[1u64], -b_in[2u64], -b_in[3u64]]
+    } else {
+        b_in
+    }
+    if dot > 0.9995f32 {
+        let rx: f32 = a[0u64] + (b[0u64] - a[0u64]) * t
+        let ry: f32 = a[1u64] + (b[1u64] - a[1u64]) * t
+        let rz: f32 = a[2u64] + (b[2u64] - a[2u64]) * t
+        let rw: f32 = a[3u64] + (b[3u64] - a[3u64]) * t
+        let l: f32 = std.f32.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        return if l > 1.0e-6f32 { [rx / l, ry / l, rz / l, rw / l] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    }
+    let theta0: f32 = std.f32.acos(clamp_f32(dot, -1.0f32, 1.0f32))
+    let theta: f32 = theta0 * t
+    let sin0: f32 = std.f32.sin(theta0)
+    let sint: f32 = std.f32.sin(theta)
+    let s0: f32 = std.f32.cos(theta) - dot * sint / sin0
+    let s1: f32 = sint / sin0
+    [
+        s0 * a[0u64] + s1 * b[0u64],
+        s0 * a[1u64] + s1 * b[1u64],
+        s0 * a[2u64] + s1 * b[2u64],
+        s0 * a[3u64] + s1 * b[3u64],
+    ]
+}

@@ -1,0 +1,54 @@
+/// Confined Psychoscript transformer for derived datasource topics (`kind = "script"`),
+/// mirroring `crates/lightitup-runtime/src/script_source.rs` with 8 MiB heap cap.
+namespace lightitup.runtime
+
+pub const SCRIPT_MAX_HEAP_BYTES: u64 = 8_388_608u64
+
+/// Runs a pure JS/TS transformer module (`export default function transform(inputs) { ... }`)
+/// in an isolated Psychoscript sandbox (`typescript: true`, 8 MiB heap cap, timeout watchdog).
+pub fn run_script_transformer(
+    script_code: str,
+    entry_name: str,
+    inputs: [(str, lightitup.protocol.JsonValue)],
+    timeout_ms: u64,
+) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Clock } {
+    let transpiled: str = match transpile_tsx(script_code, entry_name.clone()) {
+        .Ok(js) => move js,
+        .Err(e) => return .Err("script transpile failed: ${e}"),
+    }
+    let inputs_entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        inputs_entries.push((inputs[i].0.clone(), inputs[i].1.clone()))
+        i = i + 1u64
+    }
+    let inputs_json: str = lightitup.protocol.json_encode(lightitup.protocol.json_object(move inputs_entries))
+    let wrapped: str = "${transpiled}\nconst __liup_fn = globalThis.__widget_default;\nif (typeof __liup_fn !== 'function') { throw new Error('script must `export default function transform(inputs)`'); }\nconst __liup_res = __liup_fn(${inputs_json});\nreturn JSON.stringify(__liup_res === undefined ? null : __liup_res);"
+
+    let lim: ps.Limits = ps.limits_default()
+    lim.timeout_ms = .Some(if timeout_ms < 10u64 { 10u64 } else { timeout_ms })
+    lim.max_heap_bytes = .Some(SCRIPT_MAX_HEAP_BYTES)
+    lim.max_steps = .Some(5_000_000u64)
+    lim.max_value_depth = .Some(64u64)
+    lim.max_output_bytes = .Some(1_048_576u64)
+
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.limits = move lim
+    spec.typescript = true
+
+    let outcome: ps.Outcome = provide { ps.NoHost, ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: entry_name.clone(), code: wrapped })
+    }
+    match outcome.result {
+        ps.RunResult.Done { value } => {
+            match value.text() {
+                .Some(raw_json) => match lightitup.protocol.json_parse(raw_json) {
+                    .Ok(jv) => .Ok(move jv),
+                    .Err(e) => .Err("script returned invalid JSON: ${e}"),
+                },
+                .None => .Ok(lightitup.protocol.json_null()),
+            }
+        },
+        ps.RunResult.Failed { error } => .Err("script error (${error.kind}): ${error.message}"),
+    }
+}

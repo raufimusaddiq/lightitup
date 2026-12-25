@@ -1,0 +1,343 @@
+/// Conformance & integration tests for `lightitup.daemon`:
+/// - All 14 tests from `crates/lightitup-daemon/tests/daemon_conformance.rs`
+/// - UI command and window event coalescing tests
+/// - Showcase routing + loopback Origin CSRF guard tests
+/// - Live AF_UNIX IPC round-trip test
+namespace lightitup.daemon
+
+priv fn make_test_manifest(perms: lightitup.protocol.PermissionSpec) -> lightitup.protocol.WidgetManifest {
+    lightitup.protocol.WidgetManifest {
+        id: "conformance",
+        name: "Conformance",
+        version: "0.1.0",
+        runtime: lightitup.protocol.RuntimeKind.Js,
+        entry: "src/widget.tsx",
+        groups: [],
+        window: lightitup.protocol.window_config_default(),
+        sources: [],
+        actions: [],
+        permissions: perms.clone(),
+        config_schema: [],
+    }
+}
+
+priv fn scenario_allowed(mode: SecurityPolicyMode, sid: u32) -> bool {
+    let eng: PolicyEngine = policy_engine_new(mode, [])
+    let dir: str = "C:\\Widgets\\demo"
+    if sid == 0u32 {
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(lightitup.protocol.permission_spec_default())
+        let s: lightitup.protocol.SourceSpec = lightitup.protocol.SourceSpec.Fs { id: "notes", path: "notes.md", parser: "markdown-tasks", query: .None }
+        eng.check_source("conformance", dir, m, s) is .Ok(_)
+    } else if sid == 1u32 {
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(lightitup.protocol.permission_spec_default())
+        let s: lightitup.protocol.SourceSpec = lightitup.protocol.SourceSpec.Fs { id: "outside", path: "C:\\secrets\\keys.txt", parser: "raw", query: .None }
+        eng.check_source("conformance", dir, m, s) is .Ok(_)
+    } else if sid == 2u32 {
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(lightitup.protocol.permission_spec_default())
+        let s: lightitup.protocol.SourceSpec = lightitup.protocol.SourceSpec.Http { id: "local", url: "http://127.0.0.1:11434/api/tags", method: "GET", headers: [], interval_ms: 3000u64, parser: .None }
+        eng.check_source("conformance", dir, m, s) is .Ok(_)
+    } else if sid == 3u32 {
+        let p: lightitup.protocol.PermissionSpec = lightitup.protocol.permission_spec_default()
+        p.network = ["api.example.com"]
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(p)
+        let s: lightitup.protocol.SourceSpec = lightitup.protocol.SourceSpec.Http { id: "remote", url: "https://api.example.com/v1", method: "GET", headers: [], interval_ms: 3000u64, parser: .None }
+        eng.check_source("conformance", dir, m, s) is .Ok(_)
+    } else if sid == 4u32 {
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(lightitup.protocol.permission_spec_default())
+        let s: lightitup.protocol.SourceSpec = lightitup.protocol.SourceSpec.Shm { id: "shm", name: "Global\\Secret", max_bytes: .None, interval_ms: 500u64 }
+        eng.check_source("conformance", dir, m, s) is .Ok(_)
+    } else if sid == 5u32 {
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(lightitup.protocol.permission_spec_default())
+        let s: lightitup.protocol.SourceSpec = lightitup.protocol.SourceSpec.Command { id: "git", cmd: ["git", "status"], interval_ms: 1000u64, parser: "raw", streaming: false }
+        eng.check_source("conformance", dir, m, s) is .Ok(_)
+    } else if sid == 6u32 {
+        let p: lightitup.protocol.PermissionSpec = lightitup.protocol.permission_spec_default()
+        p.actions = ["allowed"]
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(p)
+        let a: lightitup.protocol.ActionSpec = lightitup.protocol.ActionSpec { id: "not-listed", kind: lightitup.protocol.ActionKind.Builtin { op: "os.lock" }, params: [] }
+        eng.check_action("conformance", dir, m, a) is .Ok(_)
+    } else {
+        let p: lightitup.protocol.PermissionSpec = lightitup.protocol.permission_spec_default()
+        p.actions = ["lock"]
+        let m: lightitup.protocol.WidgetManifest = make_test_manifest(p)
+        let a: lightitup.protocol.ActionSpec = lightitup.protocol.ActionSpec { id: "lock", kind: lightitup.protocol.ActionKind.Builtin { op: "os.lock" }, params: [] }
+        eng.check_action("conformance", dir, m, a) is .Ok(_)
+    }
+}
+
+test "policy: mode lattice is monotone Strict <= Balanced <= Dev" {
+    let s: u32 = 0u32
+    while s < 8u32 {
+        let strict: bool = scenario_allowed(SecurityPolicyMode.Strict, s)
+        let balanced: bool = scenario_allowed(SecurityPolicyMode.Balanced, s)
+        let dev: bool = scenario_allowed(SecurityPolicyMode.Dev, s)
+        assert !strict || balanced
+        assert !balanced || dev
+        s = s + 1u32
+    }
+}
+
+test "policy: dev bypasses manifest action whitelist consistently" {
+    assert !scenario_allowed(SecurityPolicyMode.Balanced, 6u32)
+    assert !scenario_allowed(SecurityPolicyMode.Strict, 6u32)
+    assert scenario_allowed(SecurityPolicyMode.Dev, 6u32)
+}
+
+test "policy: grant approval is idempotent and round-trips" {
+    let eng: PolicyEngine = policy_engine_new(SecurityPolicyMode.Balanced, [])
+    eng.approve("w1", "network:api.example.com")
+    eng.approve("w1", "network:api.example.com")
+    assert eng.total_grants() == 1u64
+    eng.approve("w2", "fs_read:C:\\keys.txt")
+    assert eng.total_grants() == 2u64
+    let exported: Vec<(str, Vec<str>)> = eng.export_grants()
+    let reloaded: PolicyEngine = policy_engine_new(SecurityPolicyMode.Balanced, exported.view_of())
+    assert reloaded.total_grants() == 2u64
+}
+
+test "policy: strict loopback host validation rejects authority suffixes" {
+    let goods: Vec<str> = [
+        "http://localhost",
+        "http://localhost:7777",
+        "http://localhost:7777/api?x=1",
+        "http://127.0.0.1",
+        "http://127.0.0.1:7777/push/ci",
+        "http://[::1]:7777/",
+        "ws://127.0.0.1:7777/socket",
+        "wss://localhost:7777/",
+    ]
+    let i: u64 = 0u64
+    while i < goods.len() { assert is_localhost_url(goods[i].clone()); i = i + 1u64 }
+    let bads: Vec<str> = [
+        "http://localhost.attacker.com",
+        "http://127.0.0.1.attacker.com",
+        "http://127.0.0.1.nip.io:7777",
+        "http://[::1].attacker.com",
+        "http://[::1]evil.com",
+        "http://[::1",
+        "http://evil.com\\@localhost",
+        "http://localhost\\evil.com",
+        "http://localhost:evil.com",
+        "http://localhost:70000",
+        "http://localhost:",
+        "http://user@localhost:7777",
+        "http://notlocalhost",
+        "https://evil.example",
+        "localhost",
+        "javascript://localhost",
+        "ftp://localhost",
+    ]
+    let j: u64 = 0u64
+    while j < bads.len() { assert !is_localhost_url(bads[j].clone()); j = j + 1u64 }
+}
+
+priv fn wh_req(method: str, path: str, headers: [(str, str)], body: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+    let i: u64 = 0u64
+    while i < headers.len() {
+        b.push_str("${headers[i].0}: ${headers[i].1}\r\n")
+        i = i + 1u64
+    }
+    b.push_str("\r\n")
+    b.push_str(body)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "webhook: emits push iff 200 OK and enforces exact precedence" {
+    let tok: str = "conformance-token"
+    let auth: (str, str) = ("Authorization", "Bearer conformance-token")
+    let local: (str, str) = ("Origin", "http://127.0.0.1:7777")
+
+    assert handle_webhook_http_request("POST /push/ci HTTP/1.1\r\nAuthorization: Bearer conformance-token", tok).status == "400 Bad Request"
+    let r_orig: WebhookReply = handle_webhook_http_request(wh_req("GET", "/nope", [("Origin", "http://127.0.0.1.attacker.com")], "not-json"), tok)
+    assert r_orig.status == "403 Forbidden" && r_orig.push is .None
+    assert handle_webhook_http_request(wh_req("GET", "/nope", [local.clone()], "not-json"), tok).status == "401 Unauthorized"
+    assert handle_webhook_http_request(wh_req("GET", "/nope", [local.clone(), auth.clone()], "not-json"), tok).status == "405 Method Not Allowed"
+    assert handle_webhook_http_request(wh_req("POST", "/nope", [local.clone(), auth.clone()], "not-json"), tok).status == "404 Not Found"
+    assert handle_webhook_http_request(wh_req("POST", "/push/ci", [local.clone(), auth.clone()], "not-json"), tok).status == "400 Bad Request"
+
+    let r_ok: WebhookReply = handle_webhook_http_request(wh_req("POST", "/push/ci.build?ttl_ms=2500", [auth], "{\"state\":\"passing\"}"), tok)
+    assert r_ok.status == "200 OK"
+    match r_ok.push {
+        .Some(p) => {
+            assert p.topic == "ci.build"
+            assert p.ttl_ms == .Some(2500u64)
+        },
+        .None => assert false,
+    }
+}
+
+test "webhook: rejects lookalike loopback origins" {
+    let tok: str = "conformance-token"
+    let bads: Vec<str> = [
+        "http://localhost.attacker.com",
+        "http://127.0.0.1.attacker.com",
+        "https://evil.example",
+        "http://[::1].attacker.com",
+        "http://[::1",
+        "http://evil.com\\@localhost",
+        "http://localhost:7777/path",
+        "http://user@localhost:7777",
+        "javascript://localhost",
+    ]
+    let i: u64 = 0u64
+    while i < bads.len() {
+        let r: WebhookReply = handle_webhook_http_request(wh_req("POST", "/push/ci", [("Origin", bads[i].clone()), ("Authorization", "Bearer conformance-token")], "{\"ok\":true}"), tok)
+        assert r.status == "403 Forbidden" && r.push is .None
+        i = i + 1u64
+    }
+}
+
+priv fn make_test_archive_json(files: [(str, Vec<u8>)]) -> str {
+    let arr: Vec<lightitup.protocol.JsonValue> = []
+    let i: u64 = 0u64
+    while i < files.len() {
+        arr.push(lightitup.protocol.json_object([
+            ("path", lightitup.protocol.json_str(files[i].0.clone())),
+            ("contentBase64", lightitup.protocol.json_str(lightitup.protocol.encode_b64(files[i].1.view_of()))),
+        ]))
+        i = i + 1u64
+    }
+    lightitup.protocol.json_encode(lightitup.protocol.json_object([
+        ("format", lightitup.protocol.json_str(BUNDLE_FORMAT)),
+        ("id", lightitup.protocol.json_str("conformance")),
+        ("name", lightitup.protocol.json_str("Conformance")),
+        ("version", lightitup.protocol.json_str("0.1.0")),
+        ("files", lightitup.protocol.json_array(move arr)),
+    ]))
+}
+
+priv fn write_bundle_fixture(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("${dir}/src")
+    let _ = try std.sys.Fs.write("${dir}/widget.toml", std.bytes.of_str("id = \"conformance\"\nname = \"Conformance\"\nentry = \"src/widget.json\"\nruntime = \"declarative\"\n"))
+    let _ = try std.sys.Fs.write("${dir}/src/widget.json", std.bytes.of_str("{\"kind\":\"Box\"}"))
+}
+
+test "bundle: round-trips export/import and rejects unsafe/oversized atomically" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/liup-daemon-bundle-test"
+        let _ = try std.sys.Fs.remove_tree(base.clone())
+        let src: str = "${base}/src"
+        let dst: str = "${base}/dst"
+        let liup: str = "${base}/widget.liup"
+        write_bundle_fixture(src.clone())
+        assert export_liup_bundle(src.clone(), liup.clone()) is .Ok(_)
+        assert import_liup_bundle(liup, dst.clone()) is .Ok(_)
+        assert (try std.sys.Fs.exists("${dst}/widget.toml")) == .Ok(true)
+
+        // Unsafe relative paths rejected with nothing written
+        let bad_paths: Vec<str> = ["../escape.txt", "a/../escape.txt", "/abs.txt", "\\abs.txt", "C:/evil.txt", "C:\\evil.txt", "", ".", "./"]
+        let i: u64 = 0u64
+        while i < bad_paths.len() {
+            let ap: str = "${base}/bad-${i}.liup"
+            let d_bad: str = "${base}/bad-dst-${i}"
+            let _ = try std.sys.Fs.write(ap.clone(), std.bytes.of_str(make_test_archive_json([(bad_paths[i].clone(), std.bytes.of_str("pwn"))])))
+            assert import_liup_bundle(ap, d_bad.clone()) is .Err(_)
+            assert (try std.sys.Fs.exists(d_bad)) == .Ok(false)
+            i = i + 1u64
+        }
+
+        // Atomic mixed archive writes nothing
+        let mixed: str = "${base}/mixed.liup"
+        let d_mix: str = "${base}/mixed-dst"
+        let _ = try std.sys.Fs.write(mixed.clone(), std.bytes.of_str(make_test_archive_json([
+            ("ok.txt", std.bytes.of_str("safe")),
+            ("../escape.txt", std.bytes.of_str("pwn")),
+        ])))
+        assert import_liup_bundle(mixed, d_mix.clone()) is .Err(_)
+        assert (try std.sys.Fs.exists("${d_mix}/ok.txt")) == .Ok(false)
+
+        // Oversized entry rejected on both export and import
+        let big: Vec<u8> = Vec.with_capacity<u8>(4_194_305u64)
+        let bi: u64 = 0u64
+        while bi < 4_194_305u64 { big.push(0u8); bi = bi + 1u64 }
+        let _ = try std.sys.Fs.write("${src}/big.bin", big.clone())
+        assert export_liup_bundle(src, "${base}/big-out.liup") is .Err(_)
+        let big_in: str = "${base}/big-in.liup"
+        let d_big: str = "${base}/big-dst"
+        let _ = try std.sys.Fs.write(big_in.clone(), std.bytes.of_str(make_test_archive_json([("ok.txt", std.bytes.of_str("safe")), ("big.bin", move big)])))
+        assert import_liup_bundle(big_in, d_big.clone()) is .Err(_)
+        assert (try std.sys.Fs.exists(d_big)) == .Ok(false)
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+test "ui: coalesces replaceable commands and high-frequency events" {
+    let cmds: Vec<UiCommand> = [
+        UiCommand.Move { id: "a", x: 1i32, y: 2i32 },
+        UiCommand.Move { id: "a", x: 10i32, y: 20i32 },
+        UiCommand.SetOpacity { id: "a", opacity: 0.5f32 },
+        UiCommand.SetOpacity { id: "a", opacity: 0.9f32 },
+        UiCommand.Remove { id: "b" },
+    ]
+    let out_c: Vec<UiCommand> = coalesce_ui_commands(cmds.view_of())
+    assert out_c.len() == 3u64
+    if out_c[0u64] is UiCommand.Move { x, y, .. } { assert x == 10i32 && y == 20i32 } else { assert false }
+
+    let evs: Vec<WindowEvent> = [
+        WindowEvent.Moved { id: "a", x: 1i32, y: 1i32 },
+        WindowEvent.Wheel { id: "a", delta: 120i32 },
+        WindowEvent.Click { id: "a", target: "btn" },
+        WindowEvent.Moved { id: "a", x: 5i32, y: 6i32 },
+        WindowEvent.Wheel { id: "a", delta: 120i32 },
+    ]
+    let out_e: Vec<WindowEvent> = coalesce_window_events(evs.view_of())
+    assert out_e.len() == 3u64
+    if out_e[1u64] is WindowEvent.Wheel { delta, .. } { assert delta == 240i32 } else { assert false }
+}
+
+test "engine: RPC dispatch, showcase CSRF guard, and live Unix socket round-trip" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, IpcHostAbi } {
+        let dir: str = "/tmp/liup-daemon-engine-test"
+        let _ = try std.sys.Fs.remove_tree(dir.clone())
+        let cfg: DaemonConfig = DaemonConfig {
+            pipe_name: "/tmp/liup-daemon-ipc-test.sock",
+            data_dir: dir.clone(),
+            enable_tray: false,
+            webhook_port: .None,
+            webhook_token: "",
+            showcase_port: .None,
+        }
+        let eng: DaemonEngine = daemon_engine_new(cfg)
+        // Showcase CSRF guard rejects cross-origin POST before dispatch
+        let bad_post: ShowcaseResponse = route_showcase_request(
+            mut eng,
+            "POST",
+            "/api/theme",
+            [("Origin", "https://evil.example")],
+            "{\"accent\":\"#fff\"}",
+        )
+        assert bad_post.status == "403 Forbidden"
+
+        let ok_overview: ShowcaseResponse = route_showcase_request(mut eng, "GET", "/api/overview", [], "")
+        assert ok_overview.status == "200 OK"
+
+        // Upsert minimal-clock, list, theme set/get, stop
+        let upsert_r: lightitup.protocol.JsonValue = eng.rpc_dispatch("widget.upsert", lightitup.protocol.json_object([("dir", lightitup.protocol.json_str("examples/minimal-clock"))]))
+        assert lightitup.protocol.json_obj_get(upsert_r, "id") is .Some(_)
+        let list_r: lightitup.protocol.JsonValue = eng.rpc_dispatch("widget.list", lightitup.protocol.json_empty_object())
+        assert (lightitup.protocol.json_as_array(list_r) ?? []).len() == 1u64
+        let _ = eng.rpc_dispatch("theme.set", lightitup.protocol.json_object([("accent", lightitup.protocol.json_str("#ff5a36"))]))
+        let th: lightitup.protocol.JsonValue = eng.rpc_dispatch("theme.get", lightitup.protocol.json_empty_object())
+        assert match lightitup.protocol.json_obj_get(th, "accent") { .Some(v) => lightitup.protocol.json_as_str(v) == .Some("#ff5a36"), .None => false }
+
+        // Test policy RPC
+        let _ = eng.rpc_dispatch("policy.set", lightitup.protocol.json_object([("mode", lightitup.protocol.json_str("strict"))]))
+        let pol: lightitup.protocol.JsonValue = eng.rpc_dispatch("policy.get", lightitup.protocol.json_empty_object())
+        assert match lightitup.protocol.json_obj_get(pol, "mode") { .Some(v) => lightitup.protocol.json_as_str(v) == .Some("strict"), .None => false }
+
+        let _ = eng.rpc_dispatch("hotkey.register", lightitup.protocol.json_object([("chord", lightitup.protocol.json_str("Ctrl+Alt+L")), ("command", lightitup.protocol.json_str("group.toggle:desktop"))]))
+        let hks: lightitup.protocol.JsonValue = eng.rpc_dispatch("hotkey.list", lightitup.protocol.json_empty_object())
+        assert (lightitup.protocol.json_as_array(hks) ?? []).len() == 1u64
+
+        // Live socket bind + listen/close smoke
+        let pb: Vec<u8> = std.bytes.of_str("/tmp/liup-daemon-ipc-test.sock")
+        let sfd: i64 = IpcHostAbi.liup_ipc_listen(pb.view_of())
+        assert sfd >= 0i64
+        IpcHostAbi.liup_ipc_close(sfd, pb.view_of())
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

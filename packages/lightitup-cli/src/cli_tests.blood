@@ -1,0 +1,53 @@
+/// Unit tests for `lightitup.cli` argument parsing, BOM stripping, `--mock` loading, and `--dt` parsing.
+namespace lightitup.cli
+
+test "cli: parse_cli_args handles global --pipe, flags, --mock, and -- passthrough" {
+    let argv: Vec<str> = ["--pipe", "/tmp/x.sock", "source", "test", "command", "--parser", "json", "--", "echo", "hi"]
+    match parse_cli_args(argv.view_of()) {
+        .Ok(a) => {
+            assert a.pipe_override == .Some("/tmp/x.sock")
+            assert args_pos(a.clone(), 0u64) == .Some("source")
+            assert args_pos(a.clone(), 2u64) == .Some("command")
+            assert args_get_flag(a.clone(), "parser") == .Some("json")
+            assert a.passthrough.len() == 2u64
+            assert a.passthrough[0u64] == "echo"
+        },
+        .Err(_) => assert false,
+    }
+    let bad: Vec<str> = ["--pipe"]
+    assert parse_cli_args(bad.view_of()) is .Err(_)
+}
+
+test "cli: parse_dt_to_ms supports seconds and milliseconds" {
+    assert parse_dt_to_ms("0.25") == 250u32
+    assert parse_dt_to_ms("1.5") == 1500u32
+    assert parse_dt_to_ms("100") == 100u32
+    assert parse_dt_to_ms("250") == 250u32
+}
+
+test "cli: apply_cli_mock handles UTF-8 BOM, UTF-16LE BOM, and inline JSON" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/liup-cli-mock-test"
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let all_path: str = "${dir}/mocks.json"
+        let utf8_bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+        let payload: Vec<u8> = std.bytes.of_str("{\"system.time\":{\"timeHm\":\"08:30\"},\"system.memory\":{\"usagePercent\":42}}")
+        let i: u64 = 0u64
+        while i < payload.len() { utf8_bom.push(payload[i]); i = i + 1u64 }
+        let _ = try std.sys.Fs.write(all_path.clone(), utf8_bom)
+
+        let cpu_path: str = "${dir}/cpu.json"
+        let utf16_s: Vec<u8> = std.bytes.of_str("{\"usage\":77}")
+        let utf16_le: Vec<u8> = [0xFFu8, 0xFEu8]
+        let j: u64 = 0u64
+        while j < utf16_s.len() { utf16_le.push(utf16_s[j]); utf16_le.push(0u8); j = j + 1u64 }
+        let _ = try std.sys.Fs.write(cpu_path.clone(), utf16_le)
+
+        let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+        assert apply_cli_mock(mut entries, "@${all_path}") is .Ok(_)
+        assert apply_cli_mock(mut entries, "system.cpu=@${cpu_path}") is .Ok(_)
+        assert apply_cli_mock(mut entries, "audio.volume={\"volume\":65}") is .Ok(_)
+        assert entries.len() == 4u64
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

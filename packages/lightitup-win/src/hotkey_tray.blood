@@ -1,0 +1,234 @@
+/// Hotkey chord parser, tray ICO frame selector, autostart formatter, and hit-test logic.
+namespace lightitup.win
+
+pub const MOD_ALT: u32 = 1u32
+pub const MOD_CONTROL: u32 = 2u32
+pub const MOD_SHIFT: u32 = 4u32
+pub const MOD_WIN: u32 = 8u32
+pub const MOD_NOREPEAT: u32 = 16384u32
+
+pub const MIN_WIDGET_SCALE: f32 = 0.4f32
+pub const MAX_WIDGET_SCALE: f32 = 2.5f32
+pub const RESIZE_GRIP_PX: i32 = 12i32
+
+pub const HTTOPLEFT: i32 = 13i32
+pub const HTTOPRIGHT: i32 = 14i32
+pub const HTBOTTOMLEFT: i32 = 16i32
+pub const HTBOTTOMRIGHT: i32 = 17i32
+
+/// Parses a human-readable hotkey chord (e.g. `"Alt+Shift+L"`, `"Ctrl+Alt+F5"`) into Win32 `(mods, vk)`.
+pub fn parse_hotkey_chord(chord: str) -> Result<(u32, u32), str> {
+    let mods: u32 = MOD_NOREPEAT
+    let key_part: Option<str> = .None
+    let parts: Vec<str> = chord.split("+")
+    for i in 0u64..parts.len() {
+        let tok: str = parts[i].trim()
+        if tok.len() == 0u64 { continue }
+        let low: str = to_ascii_lower(tok)
+        if low == "alt" {
+            mods = mods | MOD_ALT
+        } else if low == "ctrl" || low == "control" {
+            mods = mods | MOD_CONTROL
+        } else if low == "shift" {
+            mods = mods | MOD_SHIFT
+        } else if low == "win" || low == "super" {
+            mods = mods | MOD_WIN
+        } else {
+            if key_part is .Some(_) {
+                return .Err("multiple key tokens in hotkey `${chord}`")
+            }
+            key_part = .Some(move low)
+        }
+    }
+    let k: str = match key_part {
+        .Some(s) => s,
+        .None => return .Err("missing key token in hotkey `${chord}`"),
+    }
+    let vk: u32 = if k.len() == 1u64 {
+        let b: u8 = k.byte(0u64)
+        let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        if (up >= 65u8 && up <= 90u8) || (up >= 48u8 && up <= 57u8) {
+            up.to_u32()
+        } else {
+            return .Err("unsupported hotkey character `${k}`")
+        }
+    } else if k.starts_with("f") && k.len() >= 2u64 {
+        let num_s: str = (try k.strip_prefix("f")).ok() ?? ""
+        let num_opt: Option<u32> = try std.num.parse_u32(num_s)
+        match num_opt {
+            .Some(num) => {
+                if num >= 1u32 && num <= 12u32 {
+                    112u32 + (num - 1u32)
+                } else {
+                    return .Err("unsupported hotkey key `${k}`")
+                }
+            }
+            .None => return .Err("unsupported hotkey key `${k}`"),
+        }
+    } else if k == "space" {
+        32u32
+    } else if k == "tab" {
+        9u32
+    } else if k == "enter" || k == "return" {
+        13u32
+    } else if k == "esc" || k == "escape" {
+        27u32
+    } else {
+        return .Err("unsupported hotkey key `${k}`")
+    }
+    .Ok((mods, vk))
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+pub struct RegisteredHotkey {
+    pub id: i32
+    pub chord: str
+    pub command: str
+}
+
+/// Formats the deterministic auto-start command stored in the HKCU Run value.
+pub fn format_autostart_command(exe_path: str) -> str {
+    "\"${exe_path}\" daemon run"
+}
+
+priv fn read_u16_le(bs: [u8], off: u64) -> u16 {
+    bs[off].to_u16() | (bs[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+}
+
+/// Selects the byte range `(offset, size)` inside a multi-resolution `.ico` buffer
+/// that best fits `target_w` x `target_h`.
+pub fn select_best_ico_range(ico: [u8], target_w: i32, target_h: i32) -> Option<(u64, u64)> {
+    if ico.len() < 6u64 { return .None }
+    let reserved: u16 = read_u16_le(ico, 0u64)
+    let kind: u16 = read_u16_le(ico, 2u64)
+    let count: u64 = read_u16_le(ico, 4u64).to_u64()
+    if reserved != 0u16 || kind != 1u16 || count == 0u64 { return .None }
+    let dir_end: u64 = 6u64 + count * 16u64
+    if ico.len() < dir_end { return .None }
+    let desired: i32 = if target_w > target_h { target_w } else { target_h }
+    if desired < 16i32 { desired = 16i32 }
+    let found: bool = false
+    let best_rank: u8 = 255u8
+    let best_diff: i32 = 2147483647i32
+    let best_off: u64 = 0u64
+    let best_sz: u64 = 0u64
+    for i in 0u64..count {
+        let base: u64 = 6u64 + i * 16u64
+        let w: i32 = if ico[base] == 0u8 { 256i32 } else { ico[base].to_i32() }
+        let h: i32 = if ico[base + 1u64] == 0u8 { 256i32 } else { ico[base + 1u64].to_i32() }
+        let sz: u64 = read_u32_le(ico, base + 8u64).to_u64()
+        let off: u64 = read_u32_le(ico, base + 12u64).to_u64()
+        if off > ico.len() || sz > ico.len() - off { continue }
+        let side: i32 = if w > h { w } else { h }
+        let rank: u8 = 2u8
+        let diff: i32 = desired - side
+        if w == target_w && h == target_h {
+            rank = 0u8
+            diff = 0i32
+        } else if side >= desired {
+            rank = 1u8
+            diff = side - desired
+        }
+        if !found || rank < best_rank || (rank == best_rank && diff < best_diff) {
+            found = true
+            best_rank = rank
+            best_diff = diff
+            best_off = off
+            best_sz = sz
+        }
+    }
+    if found { .Some((best_off, best_sz)) } else { .None }
+}
+
+pub struct HitRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub key: Option<str>
+    pub interactive: bool
+    pub pickable: bool
+}
+
+@derive(Copy, Eq)
+pub enum MenuAction {
+    RefreshWidget,
+    ToggleEditMode,
+    ToggleLock,
+    ToggleTopmost,
+    ResetSize,
+    RemoveWidget,
+    ReloadAll,
+    OpenShowcase,
+    ExitDaemon,
+}
+
+pub enum WindowEvent {
+    Moved { id: str, x: i32, y: i32 },
+    Resized { id: str, x: i32, y: i32, width: i32, height: i32, finished: bool },
+    DpiChanged { id: str, dpi: u32, rect: lightitup.protocol.Rect },
+    Click { id: str, node_key: Option<str>, x: f32, y: f32 },
+    Wheel { id: str, node_key: Option<str>, delta: i16 },
+    HoverChanged { id: str, node_key: Option<str> },
+    PointerMove { id: str, node_key: Option<str>, x: f32, y: f32 },
+    ActiveChanged { id: str, node_key: Option<str> },
+    Drag { id: str, node_key: Option<str>, x: f32, y: f32, value_ratio: f32 },
+    CharInput { id: str, node_key: Option<str>, ch: u32 },
+    Hotkey { chord: str, command: str },
+    DisplayChanged,
+    Menu { id: Option<str>, action: MenuAction },
+}
+
+pub fn corner_hit_test(px: i32, py: i32, cw: i32, ch: i32) -> Option<i32> {
+    if cw < 36i32 || ch < 36i32 { return .None }
+    let left: bool = px >= 0i32 && px <= RESIZE_GRIP_PX
+    let right: bool = px >= cw - RESIZE_GRIP_PX && px <= cw
+    let top: bool = py >= 0i32 && py <= RESIZE_GRIP_PX
+    let bottom: bool = py >= ch - RESIZE_GRIP_PX && py <= ch
+    if top && left { .Some(HTTOPLEFT) }
+    else if top && right { .Some(HTTOPRIGHT) }
+    else if bottom && left { .Some(HTBOTTOMLEFT) }
+    else if bottom && right { .Some(HTBOTTOMRIGHT) }
+    else { .None }
+}
+
+pub fn to_layout_coords(px: i32, py: i32, scale: f32) -> (f32, f32) {
+    let s: f32 = if scale > 0.1f32 { scale } else { 0.1f32 }
+    (px.to_f32() / s, py.to_f32() / s)
+}
+
+/// Reverse paint-order hit-test returning `(hit_any, Option<HitRect>)`, preferring interactive nodes.
+pub fn hit_test_full(rects: [HitRect], lx: f32, ly: f32) -> (bool, Option<HitRect>) {
+    let opaque: bool = false
+    let fallback: Option<HitRect> = .None
+    let i: u64 = rects.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r: HitRect = rects[i].clone()
+        if lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height {
+            if r.interactive {
+                return (true, .Some(move r))
+            }
+            if !opaque {
+                opaque = true
+                fallback = .Some(move r)
+            }
+        }
+    }
+    (opaque, move fallback)
+}

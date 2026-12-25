@@ -1,0 +1,441 @@
+/// Pure-Blood SVG `d` path parser, curve tessellator, and bounding-box calculator
+/// mirroring `crates/lightitup-render/src/svg_path.rs` and `specs/svg_spring`.
+namespace lightitup.render
+
+@derive(Copy)
+pub enum PathSegment {
+    MoveTo { x: f32, y: f32 },
+    LineTo { x: f32, y: f32 },
+    CubicTo { x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32 },
+    QuadTo { x1: f32, y1: f32, x: f32, y: f32 },
+    Close,
+}
+
+pub struct ParsedSvgPath {
+    pub segments: Vec<PathSegment>
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn bytes_contains(bytes: [u8], needle: u8) -> bool {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn push_cur_if_nonempty(mut out: Vec<str>, mut cur: Vec<u8>) {
+    if cur.len() > 0u64 {
+        let s: str = std.text.from_utf8_lossy(cur.view_of())
+        out.push(s)
+        cur.clear()
+    }
+}
+
+priv fn tokenize_svg_path(d: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let bytes_v: Vec<u8> = std.bytes.of_str(d)
+    let bytes: [u8] = bytes_v.view_of()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if is_ascii_ws(b) || b == 44u8 {
+            push_cur_if_nonempty(mut out, mut cur)
+        } else if is_ascii_alpha(b) && b != 101u8 && b != 69u8 {
+            push_cur_if_nonempty(mut out, mut cur)
+            let ch: Vec<u8> = [b]
+            out.push(std.text.from_utf8_lossy(ch.view_of()))
+        } else if b == 46u8 && bytes_contains(cur.view_of(), 46u8) {
+            push_cur_if_nonempty(mut out, mut cur)
+            cur.push(b)
+        } else if (b == 45u8 || b == 43u8) && cur.len() > 0u64
+            && cur[cur.len() - 1u64] != 101u8 && cur[cur.len() - 1u64] != 69u8
+        {
+            push_cur_if_nonempty(mut out, mut cur)
+            cur.push(b)
+        } else {
+            cur.push(b)
+        }
+        i = i + 1u64
+    }
+    push_cur_if_nonempty(mut out, mut cur)
+    move out
+}
+
+pub fn parse_svg_path_data(d: str) -> ParsedSvgPath {
+    let tokens: Vec<str> = tokenize_svg_path(d)
+    let segments: Vec<PathSegment> = []
+    let min_x: f32 = std.f32.INFINITY
+    let min_y: f32 = std.f32.INFINITY
+    let max_x: f32 = std.f32.NEG_INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    let sx: f32 = 0.0f32
+    let sy: f32 = 0.0f32
+    let cubic_x2: f32 = 0.0f32
+    let cubic_y2: f32 = 0.0f32
+    let quad_x1: f32 = 0.0f32
+    let quad_y1: f32 = 0.0f32
+    let prev_cmd: u8 = 0u8
+    let cmd: u8 = 0u8
+    let i: u64 = 0u64
+
+    while i < tokens.len() {
+        let tb_v: Vec<u8> = std.bytes.of_str(tokens[i])
+        let tb: [u8] = tb_v.view_of()
+        if tb.len() == 1u64 && is_ascii_alpha(tb[0u64]) {
+            cmd = tb[0u64]
+            i = i + 1u64
+            if cmd == 90u8 || cmd == 122u8 {
+                segments.push(PathSegment.Close)
+                cx = sx
+                cy = sy
+                prev_cmd = cmd
+                continue
+            }
+        }
+        let need: u64 = if cmd == 77u8 || cmd == 109u8 || cmd == 76u8 || cmd == 108u8 || cmd == 84u8 || cmd == 116u8 { 2u64 }
+            else if cmd == 72u8 || cmd == 104u8 || cmd == 86u8 || cmd == 118u8 { 1u64 }
+            else if cmd == 67u8 || cmd == 99u8 { 6u64 }
+            else if cmd == 83u8 || cmd == 115u8 || cmd == 81u8 || cmd == 113u8 { 4u64 }
+            else if cmd == 65u8 || cmd == 97u8 { 7u64 }
+            else { 0u64 }
+        if need == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if i + need > tokens.len() {
+            break
+        }
+        let nums: Vec<f32> = Vec.with_capacity<f32>(need)
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < need {
+            match parse_finite_f32(tokens[i + j].clone()) {
+                .Some(v) => nums.push(v),
+                .None => {
+                    ok = false
+                    break
+                },
+            }
+            j = j + 1u64
+        }
+        if !ok {
+            i = i + 1u64
+            continue
+        }
+        i = i + need
+
+        let this_cmd: u8 = cmd
+        if cmd == 77u8 || cmd == 109u8 {
+            let nx: f32 = if cmd == 109u8 { cx + nums[0u64] } else { nums[0u64] }
+            let ny: f32 = if cmd == 109u8 { cy + nums[1u64] } else { nums[1u64] }
+            cx = nx
+            cy = ny
+            sx = nx
+            sy = ny
+            if cx < min_x { min_x = cx }
+            if cy < min_y { min_y = cy }
+            if cx > max_x { max_x = cx }
+            if cy > max_y { max_y = cy }
+            segments.push(PathSegment.MoveTo { x: cx, y: cy })
+            cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
+        } else if cmd == 76u8 || cmd == 108u8 {
+            cx = if cmd == 108u8 { cx + nums[0u64] } else { nums[0u64] }
+            cy = if cmd == 108u8 { cy + nums[1u64] } else { nums[1u64] }
+            if cx < min_x { min_x = cx }
+            if cy < min_y { min_y = cy }
+            if cx > max_x { max_x = cx }
+            if cy > max_y { max_y = cy }
+            segments.push(PathSegment.LineTo { x: cx, y: cy })
+        } else if cmd == 72u8 || cmd == 104u8 {
+            cx = if cmd == 104u8 { cx + nums[0u64] } else { nums[0u64] }
+            if cx < min_x { min_x = cx }
+            if cy < min_y { min_y = cy }
+            if cx > max_x { max_x = cx }
+            if cy > max_y { max_y = cy }
+            segments.push(PathSegment.LineTo { x: cx, y: cy })
+        } else if cmd == 86u8 || cmd == 118u8 {
+            cy = if cmd == 118u8 { cy + nums[0u64] } else { nums[0u64] }
+            if cx < min_x { min_x = cx }
+            if cy < min_y { min_y = cy }
+            if cx > max_x { max_x = cx }
+            if cy > max_y { max_y = cy }
+            segments.push(PathSegment.LineTo { x: cx, y: cy })
+        } else if cmd == 67u8 || cmd == 99u8 {
+            let rel: bool = cmd == 99u8
+            let x1: f32 = if rel { cx + nums[0u64] } else { nums[0u64] }
+            let y1: f32 = if rel { cy + nums[1u64] } else { nums[1u64] }
+            let x2: f32 = if rel { cx + nums[2u64] } else { nums[2u64] }
+            let y2: f32 = if rel { cy + nums[3u64] } else { nums[3u64] }
+            let nx: f32 = if rel { cx + nums[4u64] } else { nums[4u64] }
+            let ny: f32 = if rel { cy + nums[5u64] } else { nums[5u64] }
+            if x1 < min_x { min_x = x1 }
+            if y1 < min_y { min_y = y1 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+            if x2 < min_x { min_x = x2 }
+            if y2 < min_y { min_y = y2 }
+            if x2 > max_x { max_x = x2 }
+            if y2 > max_y { max_y = y2 }
+            if nx < min_x { min_x = nx }
+            if ny < min_y { min_y = ny }
+            if nx > max_x { max_x = nx }
+            if ny > max_y { max_y = ny }
+            cx = nx
+            cy = ny
+            cubic_x2 = x2
+            cubic_y2 = y2
+            segments.push(PathSegment.CubicTo { x1, y1, x2, y2, x: cx, y: cy })
+        } else if cmd == 83u8 || cmd == 115u8 {
+            let rel: bool = cmd == 115u8
+            let x2: f32 = if rel { cx + nums[0u64] } else { nums[0u64] }
+            let y2: f32 = if rel { cy + nums[1u64] } else { nums[1u64] }
+            let nx: f32 = if rel { cx + nums[2u64] } else { nums[2u64] }
+            let ny: f32 = if rel { cy + nums[3u64] } else { nums[3u64] }
+            let is_prev_cubic: bool = prev_cmd == 67u8 || prev_cmd == 99u8 || prev_cmd == 83u8 || prev_cmd == 115u8
+            let x1: f32 = if is_prev_cubic { 2.0f32 * cx - cubic_x2 } else { cx }
+            let y1: f32 = if is_prev_cubic { 2.0f32 * cy - cubic_y2 } else { cy }
+            if x1 < min_x { min_x = x1 }
+            if y1 < min_y { min_y = y1 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+            if x2 < min_x { min_x = x2 }
+            if y2 < min_y { min_y = y2 }
+            if x2 > max_x { max_x = x2 }
+            if y2 > max_y { max_y = y2 }
+            if nx < min_x { min_x = nx }
+            if ny < min_y { min_y = ny }
+            if nx > max_x { max_x = nx }
+            if ny > max_y { max_y = ny }
+            cx = nx
+            cy = ny
+            cubic_x2 = x2
+            cubic_y2 = y2
+            segments.push(PathSegment.CubicTo { x1, y1, x2, y2, x: cx, y: cy })
+        } else if cmd == 81u8 || cmd == 113u8 {
+            let rel: bool = cmd == 113u8
+            let x1: f32 = if rel { cx + nums[0u64] } else { nums[0u64] }
+            let y1: f32 = if rel { cy + nums[1u64] } else { nums[1u64] }
+            let nx: f32 = if rel { cx + nums[2u64] } else { nums[2u64] }
+            let ny: f32 = if rel { cy + nums[3u64] } else { nums[3u64] }
+            if x1 < min_x { min_x = x1 }
+            if y1 < min_y { min_y = y1 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+            if nx < min_x { min_x = nx }
+            if ny < min_y { min_y = ny }
+            if nx > max_x { max_x = nx }
+            if ny > max_y { max_y = ny }
+            cx = nx
+            cy = ny
+            quad_x1 = x1
+            quad_y1 = y1
+            segments.push(PathSegment.QuadTo { x1, y1, x: cx, y: cy })
+        } else if cmd == 84u8 || cmd == 116u8 {
+            let rel: bool = cmd == 116u8
+            let nx: f32 = if rel { cx + nums[0u64] } else { nums[0u64] }
+            let ny: f32 = if rel { cy + nums[1u64] } else { nums[1u64] }
+            let is_prev_quad: bool = prev_cmd == 81u8 || prev_cmd == 113u8 || prev_cmd == 84u8 || prev_cmd == 116u8
+            let x1: f32 = if is_prev_quad { 2.0f32 * cx - quad_x1 } else { cx }
+            let y1: f32 = if is_prev_quad { 2.0f32 * cy - quad_y1 } else { cy }
+            if x1 < min_x { min_x = x1 }
+            if y1 < min_y { min_y = y1 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+            if nx < min_x { min_x = nx }
+            if ny < min_y { min_y = ny }
+            if nx > max_x { max_x = nx }
+            if ny > max_y { max_y = ny }
+            cx = nx
+            cy = ny
+            quad_x1 = x1
+            quad_y1 = y1
+            segments.push(PathSegment.QuadTo { x1, y1, x: cx, y: cy })
+        } else if cmd == 65u8 || cmd == 97u8 {
+            let rel: bool = cmd == 97u8
+            let rx: f32 = std.f32.abs(nums[0u64])
+            let ry: f32 = std.f32.abs(nums[1u64])
+            let nx: f32 = if rel { cx + nums[5u64] } else { nums[5u64] }
+            let ny: f32 = if rel { cy + nums[6u64] } else { nums[6u64] }
+            let rot: f32 = nums[2u64] * (std.f32.PI / 180.0f32)
+            let large_arc: bool = nums[3u64] != 0.0f32
+            let sweep: bool = nums[4u64] != 0.0f32
+            let arc_pts: Vec<f32> = tessellate_svg_arc(cx, cy, rx, ry, rot, large_arc, sweep, nx, ny)
+            let k: u64 = 0u64
+            while k + 1u64 < arc_pts.len() {
+                let px: f32 = arc_pts[k]
+                let py: f32 = arc_pts[k + 1u64]
+                if px < min_x { min_x = px }
+                if py < min_y { min_y = py }
+                if px > max_x { max_x = px }
+                if py > max_y { max_y = py }
+                segments.push(PathSegment.LineTo { x: px, y: py })
+                k = k + 2u64
+            }
+            cx = nx
+            cy = ny
+        }
+        prev_cmd = this_cmd
+    }
+
+    if !std.f32.is_finite(min_x) {
+        min_x = 0.0f32
+        min_y = 0.0f32
+        max_x = 1.0f32
+        max_y = 1.0f32
+    }
+    ParsedSvgPath { segments: move segments, min_x, min_y, max_x, max_y }
+}
+
+/// Flattens an SVG elliptical arc endpoint parameterization into polyline x,y pairs.
+priv fn tessellate_svg_arc(
+    x1: f32,
+    y1: f32,
+    rx_in: f32,
+    ry_in: f32,
+    phi: f32,
+    large_arc: bool,
+    sweep: bool,
+    x2: f32,
+    y2: f32,
+) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if rx_in < 1.0e-5f32 || ry_in < 1.0e-5f32 || (std.f32.abs(x2 - x1) < 1.0e-5f32 && std.f32.abs(y2 - y1) < 1.0e-5f32) {
+        out.push(x2)
+        out.push(y2)
+        return move out
+    }
+    let cos_p: f32 = std.f32.cos(phi)
+    let sin_p: f32 = std.f32.sin(phi)
+    let dx: f32 = (x1 - x2) * 0.5f32
+    let dy: f32 = (y1 - y2) * 0.5f32
+    let x1p: f32 = cos_p * dx + sin_p * dy
+    let y1p: f32 = -sin_p * dx + cos_p * dy
+    let rx: f32 = rx_in
+    let ry: f32 = ry_in
+    let lam: f32 = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0f32 {
+        let s: f32 = std.f32.sqrt(lam)
+        rx = rx * s
+        ry = ry * s
+    }
+    let rx2: f32 = rx * rx
+    let ry2: f32 = ry * ry
+    let x1p2: f32 = x1p * x1p
+    let y1p2: f32 = y1p * y1p
+    let num: f32 = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2
+    let den: f32 = rx2 * y1p2 + ry2 * x1p2
+    let factor: f32 = if den > 1.0e-10f32 && num > 0.0f32 { std.f32.sqrt(num / den) } else { 0.0f32 }
+    let sign: f32 = if large_arc == sweep { -1.0f32 } else { 1.0f32 }
+    let cxp: f32 = sign * factor * (rx * y1p / ry)
+    let cyp: f32 = sign * factor * (-(ry * x1p / rx))
+    let cx: f32 = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5f32
+    let cy: f32 = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5f32
+    let ux: f32 = (x1p - cxp) / rx
+    let uy: f32 = (y1p - cyp) / ry
+    let vx: f32 = (-x1p - cxp) / rx
+    let vy: f32 = (-y1p - cyp) / ry
+    let t1: f32 = vec_angle(1.0f32, 0.0f32, ux, uy)
+    let dt: f32 = vec_angle(ux, uy, vx, vy)
+    if !sweep && dt > 0.0f32 { dt = dt - 2.0f32 * std.f32.PI }
+    if sweep && dt < 0.0f32 { dt = dt + 2.0f32 * std.f32.PI }
+    let steps: u32 = 16u32
+    let s: u32 = 1u32
+    while s <= steps {
+        let ang: f32 = t1 + dt * (s.to_f32() / steps.to_f32())
+        let lx: f32 = rx * std.f32.cos(ang)
+        let ly: f32 = ry * std.f32.sin(ang)
+        out.push(cos_p * lx - sin_p * ly + cx)
+        out.push(sin_p * lx + cos_p * ly + cy)
+        s = s + 1u32
+    }
+    move out
+}
+
+priv fn vec_angle(ux: f32, uy: f32, vx: f32, vy: f32) -> f32 {
+    let dot: f32 = ux * vx + uy * vy
+    let len: f32 = std.f32.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    let cos_a: f32 = if len > 1.0e-10f32 {
+        let q: f32 = dot / len
+        if q < -1.0f32 { -1.0f32 } else if q > 1.0f32 { 1.0f32 } else { q }
+    } else {
+        1.0f32
+    }
+    let ang: f32 = std.f32.acos(cos_a)
+    if ux * vy - uy * vx < 0.0f32 { -ang } else { ang }
+}
+
+/// Flattens a parsed SVG path into polylines (each polyline is flat `[x0, y0, x1, y1, ...]`).
+pub fn tessellate_svg_path(parsed: ParsedSvgPath, steps: u32) -> Vec<Vec<f32>> {
+    let polys: Vec<Vec<f32>> = []
+    let cur: Vec<f32> = []
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    let sx: f32 = 0.0f32
+    let sy: f32 = 0.0f32
+    let n: u32 = if steps < 4u32 { 4u32 } else { steps }
+    let i: u64 = 0u64
+    while i < parsed.segments.len() {
+        match parsed.segments[i] {
+            PathSegment.MoveTo { x, y } => {
+                if cur.len() >= 4u64 { polys.push(move cur); cur = [] } else { cur.clear() }
+                cur.push(x)
+                cur.push(y)
+                cx = x; cy = y; sx = x; sy = y
+            },
+            PathSegment.LineTo { x, y } => {
+                cur.push(x)
+                cur.push(y)
+                cx = x; cy = y
+            },
+            PathSegment.QuadTo { x1, y1, x, y } => {
+                let s: u32 = 1u32
+                while s <= n {
+                    let t: f32 = s.to_f32() / n.to_f32()
+                    let mt: f32 = 1.0f32 - t
+                    cur.push(mt * mt * cx + 2.0f32 * mt * t * x1 + t * t * x)
+                    cur.push(mt * mt * cy + 2.0f32 * mt * t * y1 + t * t * y)
+                    s = s + 1u32
+                }
+                cx = x; cy = y
+            },
+            PathSegment.CubicTo { x1, y1, x2, y2, x, y } => {
+                let s: u32 = 1u32
+                while s <= n {
+                    let t: f32 = s.to_f32() / n.to_f32()
+                    let mt: f32 = 1.0f32 - t
+                    let mt2: f32 = mt * mt
+                    let t2: f32 = t * t
+                    cur.push(mt2 * mt * cx + 3.0f32 * mt2 * t * x1 + 3.0f32 * mt * t2 * x2 + t2 * t * x)
+                    cur.push(mt2 * mt * cy + 3.0f32 * mt2 * t * y1 + 3.0f32 * mt * t2 * y2 + t2 * t * y)
+                    s = s + 1u32
+                }
+                cx = x; cy = y
+            },
+            PathSegment.Close => {
+                if cur.len() >= 2u64 {
+                    cur.push(sx)
+                    cur.push(sy)
+                    polys.push(move cur)
+                    cur = []
+                }
+                cx = sx; cy = sy
+            },
+        }
+        i = i + 1u64
+    }
+    if cur.len() >= 4u64 { polys.push(move cur) }
+    move polys
+}

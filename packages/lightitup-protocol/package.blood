@@ -1,0 +1,14 @@
+/// `lightitup.protocol`: shared wire schemas, widget manifest parser/validator,
+/// Scene IR, RPC contracts, and strict RFC 4648 base64 codec.
+Package {
+    name: "lightitup.protocol"
+    src: "src"
+    deps: [
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+    caps: []
+    test_caps: [.Fs]
+}

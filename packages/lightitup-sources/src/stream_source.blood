@@ -1,0 +1,68 @@
+/// SSE / NDJSON / line-framed stream event parsers and exponential reconnect backoff
+/// mirroring `crates/lightitup-sources/src/stream_source.rs`.
+namespace lightitup.sources
+
+pub fn reconnect_backoff_ms(attempt: u32) -> u64 {
+    let capped: u32 = if attempt > 6u32 { 6u32 } else { attempt }
+    500u64 << capped.to_u64()
+}
+
+pub fn parse_stream_payload(raw: str, parser: Option<str>) -> lightitup.protocol.JsonValue {
+    let mode: str = ascii_lower_src(src_trim(parser ?? "auto"))
+    if mode == "raw" || mode == "text" {
+        return lightitup.protocol.json_object([("text", lightitup.protocol.json_str(raw.clone()))])
+    }
+    match lightitup.protocol.json_parse(src_trim(raw.clone())) {
+        .Ok(v) => move v,
+        .Err(_) => lightitup.protocol.json_object([("text", lightitup.protocol.json_str(raw.clone()))]),
+    }
+}
+
+/// Parses an SSE chunk (`data: ...` lines separated by blank lines) into decoded payloads.
+pub fn parse_sse_chunk(chunk: str, parser: Option<str>) -> Vec<lightitup.protocol.JsonValue> {
+    let lines: Vec<str> = split_lines_src(chunk)
+    let events: Vec<lightitup.protocol.JsonValue> = []
+    let cur_data: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let trimmed: str = src_trim(line.clone())
+        if trimmed.len() == 0u64 {
+            if cur_data.len() > 0u64 {
+                events.push(parse_stream_payload(join_nl(cur_data.view_of()), parser.clone()))
+                cur_data.clear()
+            }
+        } else if src_starts_with(line.clone(), "data:") {
+            let payload: str = src_trim(src_substr(line, 5u64, std.bytes.of_str(line.clone()).len()))
+            cur_data.push(payload)
+        }
+        i = i + 1u64
+    }
+    if cur_data.len() > 0u64 {
+        events.push(parse_stream_payload(join_nl(cur_data.view_of()), parser))
+    }
+    move events
+}
+
+pub fn src_starts_with(s: str, prefix: str) -> bool {
+    let sv: Vec<u8> = std.bytes.of_str(s)
+    let pv: Vec<u8> = std.bytes.of_str(prefix)
+    if pv.len() > sv.len() { return false }
+    let i: u64 = 0u64
+    while i < pv.len() {
+        if sv[i] != pv[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn join_nl(parts: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(parts[i].clone())
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

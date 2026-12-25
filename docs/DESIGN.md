@@ -21,10 +21,10 @@ Benchmarked against a live 11-widget Rainmeter `Sonder` suite (~116 MB working s
 |---|---:|---|
 | **Total RAM (12 widgets)** | **15 – 35 MB** | Single native daemon process; 0 Chromium processes unless `webview` opt-in used |
 | **Idle CPU** | **< 0.1%** | Event-driven dirty invalidation; 0 frames rendered when state & springs are idle |
-| **Daemon Cold Start** | **< 50 ms** | Native Rust binary + lazy sensor initialization |
-| **Widget Hot-Reload (HMR)** | **< 5 ms** | Fast `oxc` strip/transpile + QuickJS-NG re-eval + dirty-rect repaint |
-| **Headless PNG Preview** | **~1 – 5 ms** | Direct2D offscreen GPU/bitmap render + PNG encode + `tree.json` |
-| **Release Binary Size** | **~5 – 10 MB** | Lean stable Rust dependencies + Windows inbox graphics/COM APIs |
+| **Daemon Cold Start** | **< 50 ms** | Native Blood binary + lazy sensor initialization |
+| **Widget Hot-Reload (HMR)** | **< 5 ms** | Pure-Blood TSX transpile + Psychoscript re-eval + dirty-rect repaint |
+| **Headless PNG Preview** | **~1 – 15 ms** | Pure-Blood headless 2D/3D software renderer + PNG encode + `tree.json` |
+| **Workspace** | **8 Blood packages + Psychoscript** | `packages/lightitup-*` + `vendor/psychoscript/` + C11 `Ffi.windows` backend shims |
 
 ---
 
@@ -34,37 +34,36 @@ Benchmarked against a live 11-widget Rainmeter `Sonder` suite (~116 MB working s
 flowchart TB
     subgraph Surfaces["Agent and Human Control Surfaces"]
         CLI["CLI: lightitup ... --json"]
-        MCP["MCP Server: stdio and Streamable HTTP"]
-        CM["Codemode Sandbox: engine.* proxy API"]
+        MCP["MCP Server: stdio and Loopback HTTP"]
+        CM["Codemode Sandbox: Psychoscript engine.* via ps.Host.resolve"]
         TRAY["Native Tray and Edit Overlay"]
     end
 
-    IPC["Named Pipe JSON-RPC: lightitup"]
+    IPC["Owner-Only Named Pipe / AF_UNIX 0600 JSON-RPC"]
 
-    subgraph Daemon["lightitup-daemon (Single Native Rust Process)"]
+    subgraph Daemon["lightitup.daemon (Single Native Blood Process)"]
         CTRL["Control Plane: Lifecycle, HMR, Snapshots, Permissions"]
         BUS["Deduplicated Topic Bus and Shared Theme Store"]
 
-        subgraph Sources["lightitup-sources (8 Custom Datasource Kinds + Actions)"]
-            S_BUILTIN["builtin: CPU, GPU, RAM, Net, WASAPI, SMTC"]
-            S_CUSTOM["http, stream, fs, shm, script, command, push + DPAPI Vault"]
+        subgraph Sources["lightitup.sources (8 Custom Datasource Kinds + Actions)"]
+            S_BUILTIN["builtin: 15 OS Sensors (CPU, GPU, RAM, Net, Audio FFT, Media)"]
+            S_CUSTOM["http, stream, fs, shm, script, command, push + SecretVault"]
         end
 
-        subgraph Runtimes["lightitup-runtime (Pluggable Widget Adapters)"]
-            R_JS["Tier 1 Default: QuickJS-NG + JSX/DOM Micro-Runtime"]
+        subgraph Runtimes["lightitup.runtime (Pluggable Widget Adapters)"]
+            R_JS["Tier 1 Default: Psychoscript + Pure-Blood TSX Transpiler"]
             R_PROC["Tier 2 Polyglot: External Process over NDJSON stdio"]
             R_DECL["Tier 3 Zero-VM: Declarative TOML/JSON"]
-            R_WEB["Tier 4 Opt-In Phase 3: Lazy WebView2 Host"]
+            R_WEB["Tier 4 Opt-In: Lazy WebView2 Bridge"]
         end
 
-        subgraph Render["lightitup-render + lightitup-win"]
-            IR["WidgetNode Scene IR + Analytic Spring Engine + Taffy Layout"]
-            D2D["Shared ID3D11Device / ID2D1Device / DirectWrite / Windows.UI.Composition"]
-            WIN["Win32 WndProc: Dynamic SHELLDLL_DefView + Win+D Helper, NCHITTEST, Anchors, DPI"]
-            HEADLESS["Headless Offscreen D2D Capture + Wallpaper Crop + Tree Dump"]
+        subgraph Render["lightitup.render + lightitup.win"]
+            IR["WidgetNode Scene IR + Analytic Spring Engine + Layout"]
+            SW["Pure-Blood Headless 2D/3D Software Rasterizer + PNG Encoder"]
+            WIN["C11 Ffi.windows Shims: SHELLDLL_DefView + Win+D + Direct2D/DXGI"]
         end
 
-        WD["Watchdog: Heap Cap, Slice Interrupt, Crash Backoff, Fullscreen Pause"]
+        WD["Watchdog: Heap Cap, Timeout Interrupt, Crash Backoff, Fullscreen Pause"]
     end
 
     CLI --> IPC
@@ -74,24 +73,24 @@ flowchart TB
     IPC --> CTRL
     CTRL --> BUS
     CTRL --> Runtimes
-    CTRL --> HEADLESS
+    CTRL --> SW
     Sources --> BUS
     BUS --> Runtimes
     R_JS --> IR
     R_PROC --> IR
     R_DECL --> IR
-    IR --> D2D --> WIN
-    IR --> HEADLESS
+    IR --> SW
+    IR --> WIN
     WD -.-> Runtimes
     WD -.-> Sources
 ```
 
 ### Binaries & Processes
-- **`lightitup-daemon`**: Single background process owning Win32 desktop windows, Direct3D/Direct2D/`Windows.UI.Composition` devices, deduplicated datasources, file watchers, revision snapshots, and the IPC server (`\\.\pipe\lightitup`).
-- **`lightitup` (Unified Multi-Call Binary)**: Thin client/launcher talking over the Named Pipe (auto-starting the daemon when needed):
+- **`lightitup.daemon`**: Single background process owning desktop state, deduplicated datasources, mtime HMR polling, 20-deep revision snapshots, policy lattice, Showcase router, and owner-only IPC server (Windows Named Pipe / POSIX `AF_UNIX` `chmod 0600`).
+- **`lightitup` (`lightitup.cli.main`)**: Unified multi-call Blood binary covering all 17 commands:
   - `lightitup widget ...` / `source ...` / `daemon ...` / `doctor` — scriptable `--json` CLI.
-  - `lightitup mcp` — MCP server (`stdio` or Streamable HTTP).
-  - `lightitup exec <script>` — standalone confined Codemode runner.
+  - `lightitup mcp` — native JSON-RPC 2.0 MCP server (`stdio` or loopback HTTP with Origin + Bearer gates).
+  - `lightitup exec <script>` — standalone confined Psychoscript Code Mode runner (`engine.*` resolved via `ps.Host.resolve`).
 
 ### Threading & Windows COM/WinRT Apartment Model
 Windows COM/WinRT enforces strict apartment affinity (`RPC_E_WRONG_THREAD` if violated), so daemon threads have crisp ownership boundaries:

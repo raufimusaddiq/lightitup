@@ -1,0 +1,652 @@
+/// Dynamic ordered JSON value tree with strict RFC 8259 parser, compact/pretty
+/// serializers, typed accessors, and TOML-to-JSON conversion.
+namespace lightitup.protocol
+
+pub enum JsonValue {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Array { items: Vec<JsonValue> },
+    Object { entries: Vec<(str, JsonValue)> },
+}
+
+pub fn json_null() -> JsonValue { JsonValue.Null }
+pub fn json_bool(v: bool) -> JsonValue { JsonValue.Bool { v } }
+pub fn json_int(v: i64) -> JsonValue { JsonValue.Int { v } }
+pub fn json_float(v: f64) -> JsonValue { JsonValue.Float { v } }
+pub fn json_str(v: str) -> JsonValue { JsonValue.Str { v: v.clone() } }
+pub fn json_array(move items: Vec<JsonValue>) -> JsonValue { JsonValue.Array { items: move items } }
+pub fn json_empty_array() -> JsonValue { JsonValue.Array { items: [] } }
+pub fn json_object(move entries: Vec<(str, JsonValue)>) -> JsonValue { JsonValue.Object { entries: move entries } }
+pub fn json_empty_object() -> JsonValue { JsonValue.Object { entries: [] } }
+
+pub fn json_is_null(v: JsonValue) -> bool {
+    v is JsonValue.Null
+}
+
+pub fn json_as_bool(v: JsonValue) -> Option<bool> {
+    match v {
+        JsonValue.Bool { v: b } => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn json_as_i64(v: JsonValue) -> Option<i64> {
+    match v {
+        JsonValue.Int { v: n } => .Some(n),
+        JsonValue.Float { v: f } => {
+            if f == f && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+                let n: i64 = f.to_i64()
+                if n.to_f64() == f { .Some(n) } else { .None }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_as_u64(v: JsonValue) -> Option<u64> {
+    match v {
+        JsonValue.Int { v: n } => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        JsonValue.Float { v: f } => {
+            if f == f && f >= 0.0 && f < 18446744073709551616.0 {
+                let n: u64 = f.to_u64()
+                if n.to_f64() == f { .Some(n) } else { .None }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_as_f64(v: JsonValue) -> Option<f64> {
+    match v {
+        JsonValue.Int { v: n } => .Some(n.to_f64()),
+        JsonValue.Float { v: f } => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn json_as_f32(v: JsonValue) -> Option<f32> {
+    match json_as_f64(v) {
+        .Some(f) => .Some(f.to_f32()),
+        .None => .None,
+    }
+}
+
+pub fn json_as_str(v: JsonValue) -> Option<str> {
+    match v {
+        JsonValue.Str { v: s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_array(v: JsonValue) -> Option<Vec<JsonValue>> {
+    match v {
+        JsonValue.Array { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_object(v: JsonValue) -> Option<Vec<(str, JsonValue)>> {
+    match v {
+        JsonValue.Object { entries } => .Some(entries.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_obj_get(v: JsonValue, key: str) -> Option<JsonValue> {
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return .Some(entries[i].1.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_obj_get_first(v: JsonValue, keys: [str]) -> Option<JsonValue> {
+    for ki in 0u64..keys.len() {
+        let got: Option<JsonValue> = json_obj_get(v, keys[ki])
+        if got is .Some(_) {
+            return got
+        }
+    }
+    .None
+}
+
+pub fn json_obj_has(v: JsonValue, key: str) -> bool {
+    json_obj_get(v, key) is .Some(_)
+}
+
+pub fn json_obj_set(mut v: JsonValue, key: str, move val: JsonValue) {
+    let entries: Vec<(str, JsonValue)> = match move v {
+        JsonValue.Object { entries: es } => move es,
+        other => { v = move other; return }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(idx) => {
+            let _ = std.mem.replace(mut entries[idx].1, move val)
+        }
+        .None => entries.push((key.clone(), move val)),
+    }
+    v = JsonValue.Object { entries: move entries }
+}
+
+pub fn json_obj_remove(mut v: JsonValue, key: str) -> Option<JsonValue> {
+    let entries: Vec<(str, JsonValue)> = match move v {
+        JsonValue.Object { entries: es } => move es,
+        other => { v = move other; return .None }
+    }
+    let out: Option<JsonValue> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            if (try entries.remove(i)).ok() is .Some(removed) {
+                out = .Some(move removed.1)
+            }
+            break
+        }
+    }
+    v = JsonValue.Object { entries: move entries }
+    out
+}
+
+pub fn json_arr_push(mut v: JsonValue, move item: JsonValue) {
+    let items: Vec<JsonValue> = match move v {
+        JsonValue.Array { items: xs } => move xs,
+        other => { v = move other; return }
+    }
+    items.push(move item)
+    v = JsonValue.Array { items: move items }
+}
+
+pub fn json_str_eq_map(v: JsonValue) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if json_as_str(entries[i].1) is .Some(sv) {
+                    out.push((entries[i].0.clone(), move sv))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn json_eq(a: JsonValue, b: JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue.Null, JsonValue.Null) => true,
+        (JsonValue.Bool { v: x }, JsonValue.Bool { v: y }) => x == y,
+        (JsonValue.Int { v: x }, JsonValue.Int { v: y }) => x == y,
+        (JsonValue.Float { v: x }, JsonValue.Float { v: y }) => x == y,
+        (JsonValue.Int { v: x }, JsonValue.Float { v: y }) => x.to_f64() == y,
+        (JsonValue.Float { v: x }, JsonValue.Int { v: y }) => x == y.to_f64(),
+        (JsonValue.Str { v: x }, JsonValue.Str { v: y }) => x == y,
+        (JsonValue.Array { items: xs }, JsonValue.Array { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !json_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (JsonValue.Object { entries: xs }, JsonValue.Object { entries: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                match json_obj_get(JsonValue.Object { entries: ys.clone() }, xs[i].0) {
+                    .Some(yv) => if !json_eq(xs[i].1, yv) { return false },
+                    .None => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Serialization
+// ---------------------------------------------------------------------------
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    let digits: str = "0123456789abcdef"
+    out.push_byte(digits.byte(((v >> 12u16) & 15u16).to_u64()))
+    out.push_byte(digits.byte(((v >> 8u16) & 15u16).to_u64()))
+    out.push_byte(digits.byte(((v >> 4u16) & 15u16).to_u64()))
+    out.push_byte(digits.byte((v & 15u16).to_u64()))
+}
+
+pub fn json_push_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u")
+            push_hex_u16(mut out, b.to_u16())
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn json_f64_is_finite(f: f64) -> bool {
+    f == f && (f - f) == 0.0
+}
+
+priv fn json_encode_into(v: JsonValue, mut out: std.bytes.Bytes, pretty: bool, depth: u64) {
+    match v {
+        JsonValue.Null => out.push_str("null"),
+        JsonValue.Bool { v: b } => if b { out.push_str("true") } else { out.push_str("false") },
+        JsonValue.Int { v: n } => out.push_i64(n),
+        JsonValue.Float { v: f } => {
+            if !json_f64_is_finite(f) {
+                out.push_str("null")
+            } else {
+                out.push_str(std.text.show(f))
+            }
+        }
+        JsonValue.Str { v: s } => json_push_escaped_str(mut out, s),
+        JsonValue.Array { items } => {
+            if items.len() == 0u64 {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                if pretty {
+                    out.push_byte(10u8)
+                    for _ in 0u64..(depth + 1u64) { out.push_str("  ") }
+                }
+                json_encode_into(items[i], mut out, pretty, depth + 1u64)
+            }
+            if pretty {
+                out.push_byte(10u8)
+                for _ in 0u64..depth { out.push_str("  ") }
+            }
+            out.push_byte(93u8)
+        }
+        JsonValue.Object { entries } => {
+            if entries.len() == 0u64 {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte(123u8)
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                if pretty {
+                    out.push_byte(10u8)
+                    for _ in 0u64..(depth + 1u64) { out.push_str("  ") }
+                }
+                json_push_escaped_str(mut out, entries[i].0)
+                if pretty { out.push_str(": ") } else { out.push_byte(58u8) }
+                json_encode_into(entries[i].1, mut out, pretty, depth + 1u64)
+            }
+            if pretty {
+                out.push_byte(10u8)
+                for _ in 0u64..depth { out.push_str("  ") }
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn json_encode(v: JsonValue) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    json_encode_into(v, mut out, false, 0u64)
+    try { out.to_str()? } catch { _ => "null" }
+}
+
+pub fn json_encode_pretty(v: JsonValue) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    json_encode_into(v, mut out, true, 0u64)
+    try { out.to_str()? } catch { _ => "null" }
+}
+
+pub fn json_to_display(v: JsonValue) -> str {
+    match v {
+        JsonValue.Null => "",
+        JsonValue.Bool { v: b } => if b { "true" } else { "false" },
+        JsonValue.Int { v: n } => "${n}",
+        JsonValue.Float { v: f } => std.text.show(f),
+        JsonValue.Str { v: s } => s.clone(),
+        other => json_encode(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8259 JSON Parser
+// ---------------------------------------------------------------------------
+
+priv struct JsonParser {
+    src: [u8]
+    pos: u64
+}
+
+priv fn jp_skip_ws(mut p: JsonParser) {
+    while p.pos < p.src.len() {
+        let b: u8 = p.src[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            return
+        }
+    }
+}
+
+priv fn jp_hex4(mut p: JsonParser) -> Result<u32, str> {
+    if p.pos + 4u64 > p.src.len() {
+        return .Err("truncated unicode escape")
+    }
+    let acc: u32 = 0u32
+    for _ in 0u64..4u64 {
+        let b: u8 = p.src[p.pos]
+        p.pos += 1u64
+        let d: u32 = match std.enc.hex_nibble(b) {
+            .Some(n) => n.to_u32(),
+            .None => return .Err("invalid hex digit in unicode escape"),
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Ok(acc)
+}
+
+priv fn jp_parse_string(mut p: JsonParser) -> Result<str, str> {
+    if p.pos >= p.src.len() || p.src[p.pos] != 34u8 {
+        return .Err("expected string")
+    }
+    p.pos += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p.pos < p.src.len() {
+        let b: u8 = p.src[p.pos]
+        p.pos += 1u64
+        if b == 34u8 {
+            return match try out.to_str() {
+                .Ok(s) => .Ok(move s),
+                .Err(_) => .Err("invalid UTF-8 in JSON string"),
+            }
+        }
+        if b < 32u8 {
+            return .Err("unescaped control character in JSON string")
+        }
+        if b == 92u8 {
+            if p.pos >= p.src.len() {
+                return .Err("unterminated escape sequence")
+            }
+            let esc: u8 = p.src[p.pos]
+            p.pos += 1u64
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let code: u32 = match jp_hex4(mut p) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(e),
+                }
+                if code >= 55296u32 && code <= 56319u32 {
+                    if p.pos + 2u64 <= p.src.len() && p.src[p.pos] == 92u8 && p.src[p.pos + 1u64] == 117u8 {
+                        p.pos += 2u64
+                        let low: u32 = match jp_hex4(mut p) {
+                            .Ok(c) => c,
+                            .Err(e) => return .Err(e),
+                        }
+                        if low >= 56320u32 && low <= 57343u32 {
+                            let full: u32 = 65536u32 + (((code - 55296u32) << 10u32) | (low - 56320u32))
+                            let ch_s: str = std.text.from_scalar(full)
+                            out.push_str(ch_s)
+                        } else {
+                            return .Err("invalid low surrogate in JSON string")
+                        }
+                    } else {
+                        return .Err("lone high surrogate in JSON string")
+                    }
+                } else if code >= 56320u32 && code <= 57343u32 {
+                    return .Err("lone low surrogate in JSON string")
+                } else {
+                    let ch_s: str = std.text.from_scalar(code)
+                    out.push_str(ch_s)
+                }
+            } else {
+                return .Err("invalid escape sequence in JSON string")
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .Err("unterminated JSON string")
+}
+
+priv fn jp_match_lit(mut p: JsonParser, lit: str) -> bool {
+    if p.pos + lit.len() > p.src.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if p.src[p.pos + i] != lit.byte(i) {
+            return false
+        }
+    }
+    p.pos += lit.len()
+    true
+}
+
+priv fn jp_parse_number(mut p: JsonParser) -> Result<JsonValue, str> {
+    let start: u64 = p.pos
+    if p.pos < p.src.len() && p.src[p.pos] == 45u8 {
+        p.pos += 1u64
+    }
+    if p.pos >= p.src.len() {
+        return .Err("invalid number")
+    }
+    if p.src[p.pos] == 48u8 {
+        p.pos += 1u64
+        if p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            return .Err("leading zero in JSON number")
+        }
+    } else if p.src[p.pos] >= 49u8 && p.src[p.pos] <= 57u8 {
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            p.pos += 1u64
+        }
+    } else {
+        return .Err("invalid number")
+    }
+    let is_float: bool = false
+    if p.pos < p.src.len() && p.src[p.pos] == 46u8 {
+        is_float = true
+        p.pos += 1u64
+        if p.pos >= p.src.len() || p.src[p.pos] < 48u8 || p.src[p.pos] > 57u8 {
+            return .Err("invalid fraction in JSON number")
+        }
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            p.pos += 1u64
+        }
+    }
+    if p.pos < p.src.len() && (p.src[p.pos] == 101u8 || p.src[p.pos] == 69u8) {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < p.src.len() && (p.src[p.pos] == 43u8 || p.src[p.pos] == 45u8) {
+            p.pos += 1u64
+        }
+        if p.pos >= p.src.len() || p.src[p.pos] < 48u8 || p.src[p.pos] > 57u8 {
+            return .Err("invalid exponent in JSON number")
+        }
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            p.pos += 1u64
+        }
+    }
+    let slice: [u8] = p.src[start..p.pos]
+    if !is_float {
+        if (try std.num.parse_i64_bytes(slice)).ok() is .Some(n) {
+            return .Ok(JsonValue.Int { v: n })
+        }
+    }
+    match try std.num.parse_f64_bytes(slice) {
+        .Ok(f) => {
+            if !json_f64_is_finite(f) {
+                .Err("JSON number overflow")
+            } else {
+                .Ok(JsonValue.Float { v: f })
+            }
+        }
+        .Err(_) => .Err("invalid JSON number"),
+    }
+}
+
+priv fn jp_parse_value(mut p: JsonParser, depth: u64) -> Result<JsonValue, str> {
+    if depth > 128u64 {
+        return .Err("JSON nesting depth exceeded")
+    }
+    jp_skip_ws(mut p)
+    if p.pos >= p.src.len() {
+        return .Err("unexpected end of JSON input")
+    }
+    let b: u8 = p.src[p.pos]
+    if b == 110u8 {
+        if jp_match_lit(mut p, "null") { .Ok(JsonValue.Null) } else { .Err("invalid token") }
+    } else if b == 116u8 {
+        if jp_match_lit(mut p, "true") { .Ok(JsonValue.Bool { v: true }) } else { .Err("invalid token") }
+    } else if b == 102u8 {
+        if jp_match_lit(mut p, "false") { .Ok(JsonValue.Bool { v: false }) } else { .Err("invalid token") }
+    } else if b == 34u8 {
+        match jp_parse_string(mut p) {
+            .Ok(s) => .Ok(JsonValue.Str { v: move s }),
+            .Err(e) => .Err(e),
+        }
+    } else if b == 91u8 {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        let items: Vec<JsonValue> = []
+        if p.pos < p.src.len() && p.src[p.pos] == 93u8 {
+            p.pos += 1u64
+            return .Ok(JsonValue.Array { items: move items })
+        }
+        while true {
+            let elem: JsonValue = match jp_parse_value(mut p, depth + 1u64) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            items.push(move elem)
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() { return .Err("unterminated JSON array") }
+            if p.src[p.pos] == 44u8 {
+                p.pos += 1u64
+            } else if p.src[p.pos] == 93u8 {
+                p.pos += 1u64
+                return .Ok(JsonValue.Array { items: move items })
+            } else {
+                return .Err("expected ',' or ']' in JSON array")
+            }
+        }
+        .Err("unterminated JSON array")
+    } else if b == 123u8 {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        let entries: Vec<(str, JsonValue)> = []
+        if p.pos < p.src.len() && p.src[p.pos] == 125u8 {
+            p.pos += 1u64
+            return .Ok(JsonValue.Object { entries: move entries })
+        }
+        while true {
+            jp_skip_ws(mut p)
+            let key: str = match jp_parse_string(mut p) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() || p.src[p.pos] != 58u8 {
+                return .Err("expected ':' in JSON object")
+            }
+            p.pos += 1u64
+            let val: JsonValue = match jp_parse_value(mut p, depth + 1u64) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let val_copy: JsonValue = val.clone()
+            let replaced: bool = false
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    let _ = std.mem.replace(mut entries[i].1, move val_copy)
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                entries.push((move key, move val))
+            }
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() { return .Err("unterminated JSON object") }
+            if p.src[p.pos] == 44u8 {
+                p.pos += 1u64
+            } else if p.src[p.pos] == 125u8 {
+                p.pos += 1u64
+                return .Ok(JsonValue.Object { entries: move entries })
+            } else {
+                return .Err("expected ',' or '}' in JSON object")
+            }
+        }
+        .Err("unterminated JSON object")
+    } else if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        jp_parse_number(mut p)
+    } else {
+        .Err("unexpected character in JSON input")
+    }
+}
+
+pub fn json_parse_bytes(bytes: [u8]) -> Result<JsonValue, str> {
+    let p: JsonParser = JsonParser { src: bytes, pos: 0u64 }
+    let val: JsonValue = match jp_parse_value(mut p, 0u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    jp_skip_ws(mut p)
+    if p.pos != p.src.len() {
+        return .Err("trailing characters after JSON value")
+    }
+    .Ok(move val)
+}
+
+pub fn json_parse(s: str) -> Result<JsonValue, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    json_parse_bytes(bytes.view_of())
+}
+
+/// Converts a parsed `toml.Value` into `JsonValue` via `toml.encode_json`.
+pub fn json_from_toml_value(move v: toml.Value) -> Result<JsonValue, str> {
+    let j: str = toml.encode_json(v, false)
+    json_parse(j)
+}

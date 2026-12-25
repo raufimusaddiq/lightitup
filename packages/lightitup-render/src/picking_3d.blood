@@ -1,0 +1,226 @@
+/// CPU 3D picking (ray-AABB + Moller-Trumbore ray-triangle) and spherical OrbitState
+/// mirroring `crates/lightitup-render/src/wgpu_3d/picking.rs` and `specs/math_3d_camera_pick`.
+namespace lightitup.render
+
+@derive(Copy)
+pub struct OrbitState {
+    pub target: [f32; 3]
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+}
+
+pub fn orbit_from_camera(cam: lightitup.protocol.Camera3dSpec) -> OrbitState {
+    if !all_finite3(cam.position) || !all_finite3(cam.target) {
+        return OrbitState { target: [0.0f32, 0.0f32, 0.0f32], yaw: 0.0f32, pitch: 0.0f32, distance: 5.0f32 }
+    }
+    let dx: f32 = cam.position[0u64] - cam.target[0u64]
+    let dy: f32 = cam.position[1u64] - cam.target[1u64]
+    let dz: f32 = cam.position[2u64] - cam.target[2u64]
+    let dist_raw: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let distance: f32 = if dist_raw < 0.05f32 { 0.05f32 } else { dist_raw }
+    let yaw: f32 = atan2_f32(dx, dz)
+    let pitch: f32 = asin_f32(clamp_f32(dy / distance, -1.0f32, 1.0f32))
+    if !std.f32.is_finite(distance) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return OrbitState { target: [0.0f32, 0.0f32, 0.0f32], yaw: 0.0f32, pitch: 0.0f32, distance: 5.0f32 }
+    }
+    OrbitState { target: cam.target, yaw, pitch, distance }
+}
+
+pub fn OrbitState.drag(mut o: OrbitState, dx: f32, dy: f32) {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) { return }
+    if !std.f32.is_finite(o.yaw) { o.yaw = 0.0f32 }
+    if !std.f32.is_finite(o.pitch) { o.pitch = 0.0f32 }
+    let sens: f32 = 0.008f32
+    o.yaw = o.yaw - dx * sens
+    if !std.f32.is_finite(o.yaw) { o.yaw = 0.0f32 }
+    o.pitch = clamp_f32(o.pitch + dy * sens, -1.54f32, 1.54f32)
+}
+
+pub fn OrbitState.zoom(mut o: OrbitState, wheel_delta: i32) {
+    if !std.f32.is_finite(o.distance) { o.distance = 5.0f32 }
+    let steps: f32 = wheel_delta.to_f32() / 120.0f32
+    let next: f32 = o.distance * std.f32.pow(0.9f32, steps)
+    o.distance = if std.f32.is_finite(next) { clamp_f32(next, 0.15f32, 200.0f32) } else { 0.15f32 }
+}
+
+pub fn OrbitState.position(o: OrbitState) -> [f32; 3] {
+    let sy: f32 = std.f32.sin(o.yaw)
+    let cy: f32 = std.f32.cos(o.yaw)
+    let sp: f32 = std.f32.sin(o.pitch)
+    let cp: f32 = std.f32.cos(o.pitch)
+    [
+        o.target[0u64] + o.distance * cp * sy,
+        o.target[1u64] + o.distance * sp,
+        o.target[2u64] + o.distance * cp * cy,
+    ]
+}
+
+pub fn apply_orbit_to_camera(mut cam: lightitup.protocol.Camera3dSpec, orbit: OrbitState) {
+    cam.position = orbit.position()
+    cam.target = orbit.target
+    cam.fit = .None
+}
+
+priv fn ray_aabb(orig: [f32; 3], dir: [f32; 3], box_b: Aabb, max_t: f32) -> bool {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_t
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let d: f32 = dir[i]
+        if std.f32.abs(d) < 1.0e-8f32 {
+            if orig[i] < box_b.min[i] || orig[i] > box_b.max[i] { return false }
+        } else {
+            let inv: f32 = 1.0f32 / d
+            let t0: f32 = (box_b.min[i] - orig[i]) * inv
+            let t1: f32 = (box_b.max[i] - orig[i]) * inv
+            if t0 > t1 {
+                let tmp: f32 = t0; t0 = t1; t1 = tmp
+            }
+            if t0 > tmin { tmin = t0 }
+            if t1 < tmax { tmax = t1 }
+            if tmin > tmax { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ray_triangle(orig: [f32; 3], dir: [f32; 3], v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> Option<(f32, [f32; 3])> {
+    let e1: [f32; 3] = sub3(v1, v0)
+    let e2: [f32; 3] = sub3(v2, v0)
+    let pvec: [f32; 3] = cross3(dir, e2)
+    let det: f32 = dot3(e1, pvec)
+    if !std.f32.is_finite(det) || std.f32.abs(det) < 1.0e-7f32 { return .None }
+    let inv_det: f32 = 1.0f32 / det
+    let tvec: [f32; 3] = sub3(orig, v0)
+    let u: f32 = dot3(tvec, pvec) * inv_det
+    if u < 0.0f32 || u > 1.0f32 { return .None }
+    let qvec: [f32; 3] = cross3(tvec, e1)
+    let v: f32 = dot3(dir, qvec) * inv_det
+    if v < 0.0f32 || u + v > 1.0f32 { return .None }
+    let t: f32 = dot3(e2, qvec) * inv_det
+    if t <= 1.0e-4f32 { return .None }
+    .Some((t, norm3(cross3(e1, e2))))
+}
+
+pub fn pick_scene_3d(scene: lightitup.protocol.Scene3dSpec, width: f32, height: f32, x: f32, y: f32) -> Option<lightitup.protocol.PickHit3d> {
+    if !std.f32.is_finite(width) || !std.f32.is_finite(height) || width < 1.0f32 || height < 1.0f32 {
+        return .None
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return .None
+    }
+    let aspect: f32 = width / height
+    let cam_spec: lightitup.protocol.Camera3dSpec = match scene.camera.fit {
+        .Some(_) => {
+            let bounds: Vec<(Option<str>, Aabb)> = []
+            let bi: u64 = 0u64
+            while bi < scene.meshes.len() {
+                let bm: lightitup.protocol.Mesh3dSpec = scene.meshes[bi].clone()
+                if !bm.wireframe && ascii_lower(bm.primitive.clone()) != "grid" {
+                    let bg: Geometry = build_primitive(bm.clone())
+                    let la: Aabb = geometry_aabb(bg)
+                    let bw: [f32; 16] = world_matrix(
+                        bm.parents.view_of(),
+                        sanitize_vec3(bm.position, [0.0f32, 0.0f32, 0.0f32]),
+                        sanitize_vec3(bm.rotation_deg, [0.0f32, 0.0f32, 0.0f32]),
+                        sanitize_vec3(bm.scale, [1.0f32, 1.0f32, 1.0f32]),
+                    )
+                    if bm.instances.len() == 0u64 {
+                        bounds.push((bm.key.clone(), aabb_transform(la, bw)))
+                    } else {
+                        let ii_b: u64 = 0u64
+                        while ii_b < bm.instances.len() {
+                            let im_b: [f32; 16] = mat4_mul(bw, mat4_trs(
+                                sanitize_vec3(bm.instances[ii_b].position, [0.0f32, 0.0f32, 0.0f32]),
+                                sanitize_vec3(bm.instances[ii_b].rotation_deg, [0.0f32, 0.0f32, 0.0f32]),
+                                sanitize_vec3(bm.instances[ii_b].scale, [1.0f32, 1.0f32, 1.0f32]),
+                            ))
+                            bounds.push((bm.key.clone(), aabb_transform(la, im_b)))
+                            ii_b = ii_b + 1u64
+                        }
+                    }
+                }
+                bi = bi + 1u64
+            }
+            fit_camera_to_bounds(scene.camera.clone(), bounds.view_of(), aspect)
+        },
+        .None => scene.camera.clone(),
+    }
+    let cam: ResolvedCamera = resolve_camera(cam_spec, aspect)
+    let inv_vp: [f32; 16] = mat4_inverse(cam.view_proj)
+    let ndc_x: f32 = (x / width) * 2.0f32 - 1.0f32
+    let ndc_y: f32 = 1.0f32 - (y / height) * 2.0f32
+    let p_near: [f32; 3] = transform_point4(inv_vp, ndc_x, ndc_y, 0.0f32, 1.0f32)
+    let p_far: [f32; 3] = transform_point4(inv_vp, ndc_x, ndc_y, 1.0f32, 1.0f32)
+    let ray_dir_w: [f32; 3] = norm3(sub3(p_far, p_near))
+    if !all_finite3(p_near) || !all_finite3(ray_dir_w) { return .None }
+
+    let best_t: f32 = std.f32.INFINITY
+    let best_hit: Option<lightitup.protocol.PickHit3d> = .None
+
+    let mi: u64 = 0u64
+    while mi < scene.meshes.len() {
+        let mesh: lightitup.protocol.Mesh3dSpec = scene.meshes[mi].clone()
+        if mesh.wireframe || ascii_lower(mesh.primitive.clone()) == "grid" {
+            mi = mi + 1u64
+            continue
+        }
+        let geom: Geometry = build_primitive(mesh.clone())
+        let local_aabb: Aabb = geometry_aabb(geom.clone())
+        let base_pos: [f32; 3] = sanitize_vec3(mesh.position, [0.0f32, 0.0f32, 0.0f32])
+        let base_rot: [f32; 3] = sanitize_vec3(mesh.rotation_deg, [0.0f32, 0.0f32, 0.0f32])
+        let base_scl: [f32; 3] = sanitize_vec3(mesh.scale, [1.0f32, 1.0f32, 1.0f32])
+        let base_world: [f32; 16] = world_matrix(mesh.parents.view_of(), base_pos, base_rot, base_scl)
+
+        let inst_count: u64 = if mesh.instances.len() == 0u64 { 1u64 } else { mesh.instances.len() }
+        let ii: u64 = 0u64
+        while ii < inst_count {
+            let inst_m: [f32; 16] = if mesh.instances.len() == 0u64 {
+                base_world
+            } else {
+                let ip: [f32; 3] = sanitize_vec3(mesh.instances[ii].position, [0.0f32, 0.0f32, 0.0f32])
+                let ir: [f32; 3] = sanitize_vec3(mesh.instances[ii].rotation_deg, [0.0f32, 0.0f32, 0.0f32])
+                let isc: [f32; 3] = sanitize_vec3(mesh.instances[ii].scale, [1.0f32, 1.0f32, 1.0f32])
+                mat4_mul(base_world, mat4_trs(ip, ir, isc))
+            }
+            let inv_m: [f32; 16] = mat4_inverse(inst_m)
+            let local_orig: [f32; 3] = transform_point(inv_m, p_near)
+            let local_dir: [f32; 3] = transform_vec3(inv_m, ray_dir_w)
+            if all_finite3(local_orig) && all_finite3(local_dir) && ray_aabb(local_orig, local_dir, local_aabb, std.f32.INFINITY) {
+                let nm: [f32; 9] = normal_matrix_3x3(inst_m)
+                let ti: u64 = 0u64
+                while ti + 2u64 < geom.indices.len() {
+                    let v0: [f32; 3] = geom.vertices[geom.indices[ti].to_u64()].pos
+                    let v1: [f32; 3] = geom.vertices[geom.indices[ti + 1u64].to_u64()].pos
+                    let v2: [f32; 3] = geom.vertices[geom.indices[ti + 2u64].to_u64()].pos
+                    match ray_triangle(local_orig, local_dir, v0, v1, v2) {
+                        .Some((t_loc, n_loc)) => {
+                            let hit_local: [f32; 3] = add3(local_orig, scale3(local_dir, t_loc))
+                            let hit_world: [f32; 3] = transform_point(inst_m, hit_local)
+                            let dist: f32 = len3(sub3(hit_world, p_near))
+                            if std.f32.is_finite(dist) && dist > 1.0e-4f32 && dist < best_t {
+                                best_t = dist
+                                let inst_opt: Option<u64> = if mesh.instances.len() == 0u64 { .None } else { .Some(ii) }
+                                best_hit = .Some(lightitup.protocol.PickHit3d {
+                                    key: mesh.key.clone(),
+                                    mesh_index: mi,
+                                    instance_index: inst_opt,
+                                    distance: dist,
+                                    point: hit_world,
+                                    normal: transform_normal_3x3(nm, n_loc),
+                                })
+                            }
+                        },
+                        .None => {},
+                    }
+                    ti = ti + 3u64
+                }
+            }
+            ii = ii + 1u64
+        }
+        mi = mi + 1u64
+    }
+    move best_hit
+}

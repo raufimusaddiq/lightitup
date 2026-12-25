@@ -1,0 +1,731 @@
+/// Scene IR (`WidgetNode`, `StyleProps`, `CanvasOp`, `Scene3dSpec`), diagnostics, and layout reports.
+namespace lightitup.protocol
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Box,
+    Text,
+    Svg,
+    Image,
+    Canvas,
+    Canvas3d,
+    Slider,
+    TextInput,
+}
+
+pub fn node_kind_to_str(k: NodeKind) -> str {
+    match k {
+        NodeKind.Box => "Box",
+        NodeKind.Text => "Text",
+        NodeKind.Svg => "Svg",
+        NodeKind.Image => "Image",
+        NodeKind.Canvas => "Canvas",
+        NodeKind.Canvas3d => "Canvas3d",
+        NodeKind.Slider => "Slider",
+        NodeKind.TextInput => "TextInput",
+    }
+}
+
+pub fn node_kind_from_str(s: str) -> NodeKind {
+    if s == "Text" { NodeKind.Text }
+    else if s == "Svg" { NodeKind.Svg }
+    else if s == "Image" { NodeKind.Image }
+    else if s == "Canvas" { NodeKind.Canvas }
+    else if s == "Canvas3d" { NodeKind.Canvas3d }
+    else if s == "Slider" { NodeKind.Slider }
+    else if s == "TextInput" { NodeKind.TextInput }
+    else { NodeKind.Box }
+}
+
+pub enum ScalarOrPx {
+    Px { value: f32 },
+    Text { text: str },
+}
+
+pub enum SpacingSpec {
+    Uniform { value: f32 },
+    Text { text: str },
+    Pair { v: f32, h: f32 },
+    Quad { top: f32, right: f32, bottom: f32, left: f32 },
+}
+
+pub enum FontWeightSpec {
+    Numeric { value: u16 },
+    Named { text: str },
+}
+
+pub struct TransformSpec {
+    pub scale: Option<f32>
+    pub rotate_deg: Option<f32>
+    pub translate_x: Option<f32>
+    pub translate_y: Option<f32>
+}
+
+pub fn transform_spec_default() -> TransformSpec {
+    TransformSpec { scale: .None, rotate_deg: .None, translate_x: .None, translate_y: .None }
+}
+
+pub struct MotionSpec {
+    pub spring: Option<str>
+    pub duration_s: Option<f32>
+    pub bounce: Option<f32>
+    pub enter: Option<str>
+    pub exit: Option<str>
+}
+
+pub fn motion_spec_default() -> MotionSpec {
+    MotionSpec { spring: .None, duration_s: .None, bounce: .None, enter: .None, exit: .None }
+}
+
+pub struct EventBindings {
+    pub on_click: Option<str>
+    pub on_middle_click: Option<str>
+    pub on_double_click: Option<str>
+    pub on_hover: Option<str>
+    pub on_wheel: Option<str>
+    pub on_drag: Option<str>
+    pub on_change: Option<str>
+}
+
+pub fn event_bindings_default() -> EventBindings {
+    EventBindings {
+        on_click: .None,
+        on_middle_click: .None,
+        on_double_click: .None,
+        on_hover: .None,
+        on_wheel: .None,
+        on_drag: .None,
+        on_change: .None,
+    }
+}
+
+pub struct LiveBinding {
+    pub source: str
+    pub property: str
+}
+
+pub struct StyleProps {
+    pub display: Option<str>
+    pub flex_direction: Option<str>
+    pub flex_wrap: Option<str>
+    pub align_items: Option<str>
+    pub align_self: Option<str>
+    pub justify_content: Option<str>
+    pub gap: Option<ScalarOrPx>
+    pub row_gap: Option<ScalarOrPx>
+    pub column_gap: Option<ScalarOrPx>
+    pub padding: Option<SpacingSpec>
+    pub padding_top: Option<ScalarOrPx>
+    pub padding_right: Option<ScalarOrPx>
+    pub padding_bottom: Option<ScalarOrPx>
+    pub padding_left: Option<ScalarOrPx>
+    pub margin: Option<SpacingSpec>
+    pub margin_top: Option<ScalarOrPx>
+    pub margin_right: Option<ScalarOrPx>
+    pub margin_bottom: Option<ScalarOrPx>
+    pub margin_left: Option<ScalarOrPx>
+    pub width: Option<ScalarOrPx>
+    pub height: Option<ScalarOrPx>
+    pub min_width: Option<ScalarOrPx>
+    pub max_width: Option<ScalarOrPx>
+    pub min_height: Option<ScalarOrPx>
+    pub max_height: Option<ScalarOrPx>
+    pub flex_grow: Option<f32>
+    pub flex_shrink: Option<f32>
+    pub flex_basis: Option<ScalarOrPx>
+    pub grid_template_columns: Option<str>
+    pub position: Option<str>
+    pub top: Option<ScalarOrPx>
+    pub right: Option<ScalarOrPx>
+    pub bottom: Option<ScalarOrPx>
+    pub left: Option<ScalarOrPx>
+    pub background: Option<str>
+    pub color: Option<str>
+    pub font_family: Option<str>
+    pub font_size: Option<f32>
+    pub font_weight: Option<FontWeightSpec>
+    pub letter_spacing: Option<f32>
+    pub line_height: Option<f32>
+    pub text_align: Option<str>
+    pub max_lines: Option<u32>
+    pub font_variant: Option<str>
+    pub border_radius: Option<f32>
+    pub border_width: Option<f32>
+    pub border_color: Option<str>
+    pub box_shadow: Option<str>
+    pub text_shadow: Option<str>
+    pub opacity: Option<f32>
+    pub backdrop_blur: Option<str>
+    pub overflow: Option<str>
+    pub transform: Option<TransformSpec>
+    pub hover: Option<Box<StyleProps>>
+    pub active: Option<Box<StyleProps>>
+    pub transition: Option<JsonValue>
+}
+
+pub fn style_props_default() -> StyleProps {
+    StyleProps {
+        display: .None,
+        flex_direction: .None,
+        flex_wrap: .None,
+        align_items: .None,
+        align_self: .None,
+        justify_content: .None,
+        gap: .None,
+        row_gap: .None,
+        column_gap: .None,
+        padding: .None,
+        padding_top: .None,
+        padding_right: .None,
+        padding_bottom: .None,
+        padding_left: .None,
+        margin: .None,
+        margin_top: .None,
+        margin_right: .None,
+        margin_bottom: .None,
+        margin_left: .None,
+        width: .None,
+        height: .None,
+        min_width: .None,
+        max_width: .None,
+        min_height: .None,
+        max_height: .None,
+        flex_grow: .None,
+        flex_shrink: .None,
+        flex_basis: .None,
+        grid_template_columns: .None,
+        position: .None,
+        top: .None,
+        right: .None,
+        bottom: .None,
+        left: .None,
+        background: .None,
+        color: .None,
+        font_family: .None,
+        font_size: .None,
+        font_weight: .None,
+        letter_spacing: .None,
+        line_height: .None,
+        text_align: .None,
+        max_lines: .None,
+        font_variant: .None,
+        border_radius: .None,
+        border_width: .None,
+        border_color: .None,
+        box_shadow: .None,
+        text_shadow: .None,
+        opacity: .None,
+        backdrop_blur: .None,
+        overflow: .None,
+        transform: .None,
+        hover: .None,
+        active: .None,
+        transition: .None,
+    }
+}
+
+pub enum CanvasOp {
+    Rect { x: f32, y: f32, w: f32, h: f32, fill: Option<str>, stroke: Option<str>, stroke_width: Option<f32> },
+    RoundRect { x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Option<str>, stroke: Option<str>, stroke_width: Option<f32> },
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, stroke: str, width: f32 },
+    Circle { cx: f32, cy: f32, r: f32, fill: Option<str>, stroke: Option<str>, stroke_width: Option<f32> },
+    Arc { cx: f32, cy: f32, r: f32, start_rad: f32, end_rad: f32, stroke: str, width: f32, cap: Option<str> },
+    Bars { x: f32, y: f32, w: f32, h: f32, values: Vec<f32>, gap: f32, radius: f32, fill: str },
+    Text { x: f32, y: f32, text: str, color: str, size: f32 },
+    Sparkline { x: f32, y: f32, w: f32, h: f32, values: Vec<f32>, stroke: str, fill: Option<str>, width: f32, dot: Option<str> },
+    RadialGlow { cx: f32, cy: f32, rx: f32, ry: f32, inner: str, outer: str },
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+pub fn severity_to_str(s: Severity) -> str {
+    match s {
+        Severity.Error => "error",
+        Severity.Warning => "warning",
+    }
+}
+
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: str
+    pub message: str
+    pub hint: Option<str>
+    pub source: Option<str>
+}
+
+pub fn diagnostic_error(code: str, message: str) -> Diagnostic {
+    Diagnostic { severity: Severity.Error, code: code.clone(), message: message.clone(), hint: .None, source: .None }
+}
+
+pub fn diagnostic_warning(code: str, message: str) -> Diagnostic {
+    Diagnostic { severity: Severity.Warning, code: code.clone(), message: message.clone(), hint: .None, source: .None }
+}
+
+pub fn diagnostic_with_hint(move d: Diagnostic, hint: str) -> Diagnostic {
+    d.hint = .Some(hint.clone())
+    move d
+}
+
+pub fn diagnostic_with_source(move d: Diagnostic, source: str) -> Diagnostic {
+    d.source = .Some(source.clone())
+    move d
+}
+
+@derive(Copy)
+pub struct Render3dStats {
+    pub triangles: u64
+    pub draw_calls: u32
+    pub render3d_ms: f64
+}
+
+pub fn render3d_stats_default() -> Render3dStats {
+    Render3dStats { triangles: 0u64, draw_calls: 0u32, render3d_ms: 0.0 }
+}
+
+@derive(Copy, Eq)
+pub enum ToneMapping {
+    None,
+    Neutral,
+    Aces,
+    Agx,
+    Reinhard,
+}
+
+pub fn tone_mapping_to_str(t: ToneMapping) -> str {
+    match t {
+        ToneMapping.None => "none",
+        ToneMapping.Neutral => "neutral",
+        ToneMapping.Aces => "aces",
+        ToneMapping.Agx => "agx",
+        ToneMapping.Reinhard => "reinhard",
+    }
+}
+
+pub fn tone_mapping_from_str(s: str) -> ToneMapping {
+    if s == "none" { ToneMapping.None }
+    else if s == "aces" { ToneMapping.Aces }
+    else if s == "agx" { ToneMapping.Agx }
+    else if s == "reinhard" { ToneMapping.Reinhard }
+    else { ToneMapping.Neutral }
+}
+
+pub struct Environment3dSpec {
+    pub map: Option<str>
+    pub wgsl: Option<str>
+    pub intensity: f32
+    pub background: bool
+    pub rotation_deg: f32
+}
+
+pub fn environment3d_default() -> Environment3dSpec {
+    Environment3dSpec { map: .None, wgsl: .None, intensity: 1.0f32, background: false, rotation_deg: 0.0f32 }
+}
+
+@derive(Copy)
+pub struct Bloom3dSpec {
+    pub threshold: f32
+    pub strength: f32
+    pub radius: f32
+}
+
+pub fn bloom3d_default() -> Bloom3dSpec {
+    Bloom3dSpec { threshold: 1.0f32, strength: 0.5f32, radius: 0.5f32 }
+}
+
+pub struct Fog3dSpec {
+    pub color: str
+    pub density: Option<f32>
+    pub near: Option<f32>
+    pub far: Option<f32>
+}
+
+pub fn fog3d_default() -> Fog3dSpec {
+    Fog3dSpec { color: "#ffffff", density: .None, near: .None, far: .None }
+}
+
+@derive(Copy, Eq)
+pub enum CameraKind {
+    Perspective,
+    Orthographic,
+}
+
+pub struct CameraFit {
+    pub targets: Vec<str>
+    pub padding: f32
+}
+
+pub fn camera_fit_default() -> CameraFit {
+    CameraFit { targets: [], padding: 0.1f32 }
+}
+
+pub struct Camera3dSpec {
+    pub position: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3]
+    pub fov_deg: f32
+    pub near: f32
+    pub far: f32
+    pub kind: CameraKind
+    pub ortho_height: f32
+    pub fit: Option<CameraFit>
+}
+
+pub fn camera3d_default() -> Camera3dSpec {
+    Camera3dSpec {
+        position: [0.0f32, 0.0f32, 5.0f32],
+        target: [0.0f32, 0.0f32, 0.0f32],
+        up: [0.0f32, 1.0f32, 0.0f32],
+        fov_deg: 50.0f32,
+        near: 0.05f32,
+        far: 100.0f32,
+        kind: CameraKind.Perspective,
+        ortho_height: 2.0f32,
+        fit: .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LightKind {
+    Directional,
+    Point,
+    Spot,
+    Hemisphere,
+    Ambient,
+}
+
+pub struct Light3dSpec {
+    pub position: [f32; 3]
+    pub color: str
+    pub intensity: f32
+    pub kind: LightKind
+    pub target: [f32; 3]
+    pub distance: f32
+    pub decay: f32
+    pub angle_deg: f32
+    pub penumbra: f32
+    pub ground_color: Option<str>
+    pub cast_shadow: bool
+    pub shadow_bias: f32
+    pub shadow_normal_bias: f32
+    pub shadow_radius: f32
+    pub shadow_map_size: u32
+}
+
+pub fn light3d_default() -> Light3dSpec {
+    Light3dSpec {
+        position: [3.0f32, 5.0f32, 4.0f32],
+        color: "#ffffff",
+        intensity: 1.0f32,
+        kind: LightKind.Directional,
+        target: [0.0f32, 0.0f32, 0.0f32],
+        distance: 0.0f32,
+        decay: 2.0f32,
+        angle_deg: 60.0f32,
+        penumbra: 0.0f32,
+        ground_color: .None,
+        cast_shadow: false,
+        shadow_bias: -0.0005f32,
+        shadow_normal_bias: 0.02f32,
+        shadow_radius: 1.0f32,
+        shadow_map_size: 2048u32,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Side {
+    Front,
+    Back,
+    Double,
+}
+
+pub struct Geometry3dSpec {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub uvs: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+pub fn geometry3d_default() -> Geometry3dSpec {
+    Geometry3dSpec { positions: [], normals: [], uvs: [], indices: [] }
+}
+
+@derive(Copy)
+pub struct Transform3dSpec {
+    pub position: [f32; 3]
+    pub rotation_deg: [f32; 3]
+    pub scale: [f32; 3]
+}
+
+pub fn transform3d_default() -> Transform3dSpec {
+    Transform3dSpec {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        rotation_deg: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+pub struct Instance3dSpec {
+    pub position: [f32; 3]
+    pub rotation_deg: [f32; 3]
+    pub scale: [f32; 3]
+    pub color: Option<str>
+}
+
+pub fn instance3d_default() -> Instance3dSpec {
+    Instance3dSpec {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        rotation_deg: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        color: .None,
+    }
+}
+
+pub struct Mesh3dSpec {
+    pub key: Option<str>
+    pub primitive: str
+    pub position: [f32; 3]
+    pub rotation_deg: [f32; 3]
+    pub scale: [f32; 3]
+    pub color: str
+    pub emissive: Option<str>
+    pub emissive_intensity: f32
+    pub metalness: f32
+    pub roughness: f32
+    pub opacity: f32
+    pub transparent: bool
+    pub side: Side
+    pub wireframe: bool
+    pub segments: Option<u32>
+    pub map: Option<str>
+    pub normal_map: Option<str>
+    pub roughness_map: Option<str>
+    pub metalness_map: Option<str>
+    pub emissive_map: Option<str>
+    pub ao_map: Option<str>
+    pub normal_scale: f32
+    pub wgsl: Option<str>
+    pub uniforms: Vec<f32>
+    pub radius: Option<f32>
+    pub height: Option<f32>
+    pub width: Option<f32>
+    pub depth: Option<f32>
+    pub tube: Option<f32>
+    pub inner_radius: Option<f32>
+    pub geometry: Option<Geometry3dSpec>
+    pub model: Option<str>
+    pub instances: Vec<Instance3dSpec>
+    pub parents: Vec<Transform3dSpec>
+    pub cast_shadow: bool
+    pub receive_shadow: bool
+    pub animation: Option<str>
+    pub animation_time: Option<f32>
+    pub animation_speed: f32
+    pub animation_loop: bool
+    pub morph_weights: Vec<f32>
+}
+
+pub fn mesh3d_default() -> Mesh3dSpec {
+    Mesh3dSpec {
+        key: .None,
+        primitive: "box",
+        position: [0.0f32, 0.0f32, 0.0f32],
+        rotation_deg: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        color: "#ffffff",
+        emissive: .None,
+        emissive_intensity: 1.0f32,
+        metalness: 0.0f32,
+        roughness: 1.0f32,
+        opacity: 1.0f32,
+        transparent: false,
+        side: Side.Front,
+        wireframe: false,
+        segments: .None,
+        map: .None,
+        normal_map: .None,
+        roughness_map: .None,
+        metalness_map: .None,
+        emissive_map: .None,
+        ao_map: .None,
+        normal_scale: 1.0f32,
+        wgsl: .None,
+        uniforms: [],
+        radius: .None,
+        height: .None,
+        width: .None,
+        depth: .None,
+        tube: .None,
+        inner_radius: .None,
+        geometry: .None,
+        model: .None,
+        instances: [],
+        parents: [],
+        cast_shadow: false,
+        receive_shadow: false,
+        animation: .None,
+        animation_time: .None,
+        animation_speed: 1.0f32,
+        animation_loop: true,
+        morph_weights: [],
+    }
+}
+
+pub struct Shader3dSpec {
+    pub wgsl: str
+    pub time: f32
+    pub uniforms: Vec<f32>
+    pub audio_bands: Vec<f32>
+}
+
+pub struct Scene3dSpec {
+    pub clear_color: Option<str>
+    pub ambient_color: Option<str>
+    pub ambient_intensity: f32
+    pub camera: Camera3dSpec
+    pub lights: Vec<Light3dSpec>
+    pub meshes: Vec<Mesh3dSpec>
+    pub shader: Option<Shader3dSpec>
+    pub environment: Option<Environment3dSpec>
+    pub tone_mapping: ToneMapping
+    pub exposure: f32
+    pub bloom: Option<Bloom3dSpec>
+    pub fog: Option<Fog3dSpec>
+    pub diagnostics: Vec<Diagnostic>
+    pub width: Option<f32>
+    pub height: Option<f32>
+    pub animate: bool
+    pub fps: Option<u32>
+    pub time: Option<f32>
+    pub js_animated: bool
+    pub orbit: bool
+    pub pickable: bool
+}
+
+pub fn scene3d_default() -> Scene3dSpec {
+    Scene3dSpec {
+        clear_color: .None,
+        ambient_color: .None,
+        ambient_intensity: 0.0f32,
+        camera: camera3d_default(),
+        lights: [],
+        meshes: [],
+        shader: .None,
+        environment: .None,
+        tone_mapping: ToneMapping.Neutral,
+        exposure: 1.0f32,
+        bloom: .None,
+        fog: .None,
+        diagnostics: [],
+        width: .None,
+        height: .None,
+        animate: false,
+        fps: .None,
+        time: .None,
+        js_animated: false,
+        orbit: false,
+        pickable: false,
+    }
+}
+
+pub struct PickHit3d {
+    pub key: Option<str>
+    pub mesh_index: u64
+    pub instance_index: Option<u64>
+    pub distance: f32
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+}
+
+@derive(Copy)
+pub struct Frame3dInfo {
+    pub time: f32
+    pub dt: f32
+    pub index: u64
+}
+
+pub fn frame3d_info_default() -> Frame3dInfo {
+    Frame3dInfo { time: 0.0f32, dt: 0.0f32, index: 0u64 }
+}
+
+pub struct WidgetNode {
+    pub key: Option<str>
+    pub kind: NodeKind
+    pub class_name: Option<str>
+    pub style: StyleProps
+    pub motion: Option<MotionSpec>
+    pub handlers: EventBindings
+    pub live: Option<LiveBinding>
+    pub text: Option<str>
+    pub svg: Option<str>
+    pub image: Option<str>
+    pub width: Option<f32>
+    pub height: Option<f32>
+    pub value: Option<f64>
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub placeholder: Option<str>
+    pub canvas_ops: Vec<CanvasOp>
+    pub scene3d: Option<Scene3dSpec>
+    pub children: Vec<WidgetNode>
+}
+
+pub fn widget_node_default() -> WidgetNode {
+    WidgetNode {
+        key: .None,
+        kind: NodeKind.Box,
+        class_name: .None,
+        style: style_props_default(),
+        motion: .None,
+        handlers: event_bindings_default(),
+        live: .None,
+        text: .None,
+        svg: .None,
+        image: .None,
+        width: .None,
+        height: .None,
+        value: .None,
+        min: .None,
+        max: .None,
+        placeholder: .None,
+        canvas_ops: [],
+        scene3d: .None,
+        children: [],
+    }
+}
+
+pub struct LayoutNodeReport {
+    pub index: u64
+    pub key: Option<str>
+    pub kind: NodeKind
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub clipped: bool
+    pub zero_sized: bool
+    pub text_preview: Option<str>
+}
+
+pub struct LayoutTreeReport {
+    pub width: f32
+    pub height: f32
+    pub nodes: Vec<LayoutNodeReport>
+    pub clipped_nodes: Vec<str>
+    pub zero_sized_nodes: Vec<str>
+    pub warnings: Vec<str>
+}
+
+pub fn layout_tree_report_default() -> LayoutTreeReport {
+    LayoutTreeReport {
+        width: 0.0f32,
+        height: 0.0f32,
+        nodes: [],
+        clipped_nodes: [],
+        zero_sized_nodes: [],
+        warnings: [],
+    }
+}

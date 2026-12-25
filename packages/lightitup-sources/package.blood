@@ -1,0 +1,39 @@
+/// `lightitup.sources`: topic bus, 512-pt audio FFT, 15 builtin OS sensors, DPAPI/POSIX secret vault,
+/// 9-parser filesystem source (incl. native bsqlite), HTTP/ETag source, SSE/NDJSON stream parser,
+/// shared-memory reader, timeout-killing structured argv command runner, and 16 builtin + custom actions.
+Package {
+    name: "lightitup.sources"
+    src: "src"
+    deps: [
+        Dep { name: "lightitup.protocol" }
+        Dep { name: "toml", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "csv", source: .Blood, caps: [] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: .Some { value: Ffi {
+        symbols: ["liup_src_*"]
+        windows: Link {
+            c_sources: ["c/win_sensors.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["pdh", "iphlpapi", "powrprof", "ole32", "mmdevapi", "crypt32", "winmm", "user32", "shell32"]
+        }
+        linux: Link {
+            c_sources: ["c/posix_sources.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11"]
+        }
+        macos: Link {
+            c_sources: ["c/posix_sources.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11"]
+        }
+    } }
+}

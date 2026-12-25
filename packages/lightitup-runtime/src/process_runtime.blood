@@ -1,0 +1,150 @@
+/// Tier 2 polyglot `process` widget runtime speaking NDJSON over stdio via `ProcHostAbi`
+/// mirroring `crates/lightitup-runtime/src/process_runtime.rs`.
+namespace lightitup.runtime
+
+pub shareable extern service ProcHostAbi {
+    fn liup_proc_run_ndjson(
+        argv_nul: [u8],
+        cwd: [u8],
+        stdin_bytes: [u8],
+        timeout_ms: u64,
+        mut out: [u8],
+    ) -> i64 = "liup_proc_run_ndjson"
+}
+
+priv fn make_proc_buf(cap: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < cap { b.push(0u8); i = i + 1u64 }
+    move b
+}
+
+priv fn ext_lower(path: str) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(path)
+    let b: [u8] = bv.view_of()
+    let dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 46u8 { dot = .Some(i) }
+        if b[i] == 47u8 || b[i] == 92u8 { dot = .None }
+        i = i + 1u64
+    }
+    match dot {
+        .Some(d) => rt_ascii_lower(std.text.from_utf8_lossy(b[d + 1u64..b.len()])),
+        .None => "",
+    }
+}
+
+/// Resolves interpreter + arguments for an external polyglot widget entrypoint.
+pub fn resolve_process_argv(entry_path: str) -> Vec<str> {
+    let ext: str = ext_lower(entry_path.clone())
+    if ext == "py" {
+        ["python3", entry_path.clone()]
+    } else if ext == "ps1" {
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", entry_path.clone()]
+    } else if ext == "js" || ext == "mjs" || ext == "ts" {
+        ["node", entry_path.clone()]
+    } else if ext == "cmd" || ext == "bat" {
+        ["cmd", "/C", entry_path.clone()]
+    } else {
+        [entry_path.clone()]
+    }
+}
+
+priv fn pack_argv(argv: [str]) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let ab: Vec<u8> = std.bytes.of_str(argv[i].clone())
+        let j: u64 = 0u64
+        while j < ab.len() {
+            if ab[j] == 0u8 { return .Err("process argv cannot contain NUL byte") }
+            out.push(ab[j])
+            j = j + 1u64
+        }
+        out.push(0u8)
+        i = i + 1u64
+    }
+    .Ok(move out)
+}
+
+/// Runs a polyglot child process one-shot render exchange using LightItUp's NDJSON stdio protocol:
+/// sends `init` + `source` messages to stdin, closes stdin (EOF), and reads stdout until `{"type":"render",...}`.
+pub fn render_process_widget(
+    widget_id: str,
+    entry_path: str,
+    working_dir: Option<str>,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    config: lightitup.protocol.JsonValue,
+    bounds: lightitup.protocol.Rect,
+    timeout_ms: u64,
+) -> Result<lightitup.protocol.WidgetNode, str> needs { ProcHostAbi } {
+    let argv: Vec<str> = resolve_process_argv(entry_path)
+    let packed: Vec<u8> = match pack_argv(argv.view_of()) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e),
+    }
+
+    let stdin_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let init_obj: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+        ("type", lightitup.protocol.json_str("init")),
+        ("widgetId", lightitup.protocol.json_str(widget_id.clone())),
+        ("config", config.clone()),
+        ("bounds", lightitup.protocol.rect_to_json(bounds)),
+    ])
+    stdin_b.push_str(lightitup.protocol.json_encode(init_obj))
+    stdin_b.push_byte(10u8)
+
+    let si: u64 = 0u64
+    while si < sources.len() {
+        let src_obj: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+            ("type", lightitup.protocol.json_str("source")),
+            ("topic", lightitup.protocol.json_str(sources[si].0.clone())),
+            ("data", sources[si].1.clone()),
+        ])
+        stdin_b.push_str(lightitup.protocol.json_encode(src_obj))
+        stdin_b.push_byte(10u8)
+        si = si + 1u64
+    }
+
+    let cwd_bytes: Vec<u8> = match working_dir {
+        .Some(d) => std.bytes.of_str(d),
+        .None => [],
+    }
+    let out: Vec<u8> = make_proc_buf(1_048_576u64)
+    let n: i64 = ProcHostAbi.liup_proc_run_ndjson(
+        packed.view_of(),
+        cwd_bytes.view_of(),
+        stdin_b.view_of(),
+        timeout_ms,
+        mut out,
+    )
+    if n == -10i64 {
+        return .Err("process widget `${widget_id}` timed out after ${timeout_ms} ms")
+    }
+    if n < 0i64 {
+        return .Err("failed to spawn process widget `${widget_id}` (code ${n})")
+    }
+
+    let stdout_s: str = std.text.from_utf8_lossy(out[0u64..n.to_u64()])
+    let lines: Vec<str> = rt_split_byte(stdout_s, 10u8)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line: str = rt_trim(lines[li].clone())
+        if line.len() > 0u64 {
+            if lightitup.protocol.json_parse(line) is .Ok(msg) {
+                let kind_opt: Option<str> = match lightitup.protocol.json_obj_get(msg.clone(), "type") {
+                    .Some(tv) => lightitup.protocol.json_as_str(tv),
+                    .None => .None,
+                }
+                if kind_opt == .Some("render") {
+                    if lightitup.protocol.json_obj_get(msg, "tree") is .Some(tree_val) {
+                        return .Ok(lightitup.protocol.widget_node_from_json(tree_val))
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+    .Err("process widget `${widget_id}` exited without emitting `{\"type\":\"render\",...}`")
+}

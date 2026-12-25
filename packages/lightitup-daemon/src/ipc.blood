@@ -1,0 +1,73 @@
+/// Owner-only Named Pipe (Windows) / AF_UNIX chmod 0600 (POSIX) JSON-RPC IPC transport.
+namespace lightitup.daemon
+
+pub shareable extern service IpcHostAbi {
+    fn liup_ipc_default_pipe(mut out: [u8]) -> i64 = "liup_ipc_default_pipe"
+    fn liup_ipc_listen(path: [u8]) -> i64 = "liup_ipc_listen"
+    fn liup_ipc_accept(server: i64, timeout_ms: u64) -> i64 = "liup_ipc_accept"
+    fn liup_ipc_read_line(conn: i64, mut out: [u8], timeout_ms: u64) -> i64 = "liup_ipc_read_line"
+    fn liup_ipc_write_all(conn: i64, data: [u8]) -> i64 = "liup_ipc_write_all"
+    fn liup_ipc_close(handle: i64, unlink_path: [u8]) = "liup_ipc_close"
+    fn liup_ipc_client_call(path: [u8], req_line: [u8], mut out: [u8], timeout_ms: u64) -> i64 = "liup_ipc_client_call"
+    fn liup_ipc_tcp_listen_loopback(port: u16) -> i64 = "liup_ipc_tcp_listen_loopback"
+}
+
+priv fn make_ipc_buf(cap: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < cap { b.push(0u8); i = i + 1u64 }
+    move b
+}
+
+pub fn default_pipe_name() -> str needs { IpcHostAbi } {
+    let buf: Vec<u8> = make_ipc_buf(512u64)
+    let n: i64 = IpcHostAbi.liup_ipc_default_pipe(mut buf)
+    if n > 0i64 {
+        std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+    } else {
+        "/tmp/lightitup.sock"
+    }
+}
+
+pub struct PipeClient {
+    pub pipe_name: str
+}
+
+pub fn pipe_client_new(pipe_name: str) -> PipeClient {
+    PipeClient { pipe_name: pipe_name.clone() }
+}
+
+/// Sends a single newline-delimited JSON-RPC request to the daemon and returns the decoded `result`.
+pub fn PipeClient.call(client: PipeClient, method: str, params: lightitup.protocol.JsonValue) -> Result<lightitup.protocol.JsonValue, str> needs { IpcHostAbi } {
+    let req: lightitup.protocol.RpcRequest = lightitup.protocol.RpcRequest {
+        id: 1u64,
+        method: method.clone(),
+        params: params.clone(),
+    }
+    let line: str = "${lightitup.protocol.json_encode(lightitup.protocol.rpc_request_to_json(req))}\n"
+    let path_b: Vec<u8> = std.bytes.of_str(client.pipe_name.clone())
+    let req_b: Vec<u8> = std.bytes.of_str(line)
+    let out: Vec<u8> = make_ipc_buf(4_194_304u64)
+    let n: i64 = IpcHostAbi.liup_ipc_client_call(path_b.view_of(), req_b.view_of(), mut out, 10_000u64)
+    if n < 0i64 {
+        return .Err("failed to connect to daemon IPC `${client.pipe_name}` (code ${n})")
+    }
+    if n == 0i64 {
+        return .Err("empty response from daemon IPC `${client.pipe_name}`")
+    }
+    let reply_s: str = std.text.from_utf8_lossy(out[0u64..n.to_u64()])
+    let reply_j: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(reply_s) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("invalid daemon IPC JSON: ${e}"),
+    }
+    match lightitup.protocol.rpc_response_from_json(reply_j) {
+        .Ok(resp) => {
+            if resp.ok {
+                .Ok(resp.result ?? lightitup.protocol.json_null())
+            } else {
+                .Err(resp.error ?? "daemon RPC `${method}` failed")
+            }
+        },
+        .Err(e) => .Err("invalid daemon IPC response: ${e}"),
+    }
+}

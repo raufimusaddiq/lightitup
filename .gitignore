@@ -1,5 +1,8 @@
 /target/
-**/*.rs.bk
+/lightitup
+/lightitup.exe
+/.blood/
+*.blood.cache
 *.png
 !examples/**/*.png
 .env

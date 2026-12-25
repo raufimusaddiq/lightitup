@@ -1,0 +1,296 @@
+/// HTTP datasource backed by `http.Client` with 256-entry ETag cache, 2 MiB body cap,
+/// `${secret:KEY}` vault interpolation, and strict non-leaking errors (fixes Rust bug #2:
+/// `resolved_url` is NEVER included in error strings).
+namespace lightitup.sources
+
+pub const MAX_HTTP_BODY_BYTES: u64 = 2_097_152u64
+pub const MAX_ETAG_ENTRIES: u64 = 256u64
+
+pub struct HttpEtagEntry {
+    pub url: str
+    pub etag: str
+    pub body: str
+}
+
+pub struct HttpEtagCache {
+    pub entries: Vec<HttpEtagEntry>
+}
+
+pub fn http_etag_cache_new() -> HttpEtagCache {
+    HttpEtagCache { entries: [] }
+}
+
+priv fn etag_cache_get(cache: HttpEtagCache, url: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].url == url {
+            return .Some((cache.entries[i].etag.clone(), cache.entries[i].body.clone()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn etag_cache_put(mut cache: HttpEtagCache, url: str, etag: str, body: str) {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].url == url {
+            cache.entries[i] = HttpEtagEntry { url: url.clone(), etag: etag.clone(), body: body.clone() }
+            return
+        }
+        i = i + 1u64
+    }
+    if cache.entries.len() >= MAX_ETAG_ENTRIES {
+        cache.entries.clear()
+    }
+    cache.entries.push(HttpEtagEntry { url: url.clone(), etag: etag.clone(), body: body.clone() })
+}
+
+priv fn parse_http_method(m: str) -> http.Method {
+    let u: str = ascii_lower_src(src_trim(m))
+    if u == "post" { http.Method.Post }
+    else if u == "put" { http.Method.Put }
+    else if u == "patch" { http.Method.Patch }
+    else if u == "delete" { http.Method.Delete }
+    else if u == "head" { http.Method.Head }
+    else { http.Method.Get }
+}
+
+priv fn has_header_ci(headers: [(str, str)], target: str) -> bool {
+    let t: str = ascii_lower_src(target)
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if ascii_lower_src(headers[i].0.clone()) == t { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sanitize_http_error(msg: str, raw_url: str, resolved_url: str) -> str {
+    let out: str = redact_secret_text(msg, raw_url)
+    if resolved_url.len() > 0u64 && str_find_from(out, resolved_url, 0u64) is .Some(_) {
+        return "HTTP request failed (URL redacted)"
+    }
+    move out
+}
+
+pub fn fetch_http_source_cached(
+    topic: str,
+    url: str,
+    method: str,
+    headers: [(str, str)],
+    parser: Option<str>,
+    vault: Option<SecretVault>,
+    mut cache: HttpEtagCache,
+) -> lightitup.protocol.TopicEnvelope needs { std.sys.Fs, SourcesHostAbi, http.Client } {
+    let t0: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let resolved_url: str = url.clone()
+    let resolved_headers: Vec<(str, str)> = []
+
+    match vault {
+        .Some(v) => {
+            match v.interpolate(url.clone()) {
+                .Ok(u) => { resolved_url = move u },
+                .Err(e) => {
+                    let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+                    let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+                    return lightitup.protocol.TopicEnvelope {
+                        topic: topic.clone(),
+                        status: lightitup.protocol.SourceStatus.Error,
+                        updated_at_ms: t1,
+                        latency_ms: lat,
+                        data: lightitup.protocol.json_null(),
+                        error: .Some(redact_secret_text(e, url)),
+                    }
+                },
+            }
+            let hi: u64 = 0u64
+            while hi < headers.len() {
+                match v.interpolate(headers[hi].1.clone()) {
+                    .Ok(hv) => resolved_headers.push((headers[hi].0.clone(), move hv)),
+                    .Err(e) => {
+                        let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+                        let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+                        return lightitup.protocol.TopicEnvelope {
+                            topic: topic.clone(),
+                            status: lightitup.protocol.SourceStatus.Error,
+                            updated_at_ms: t1,
+                            latency_ms: lat,
+                            data: lightitup.protocol.json_null(),
+                            error: .Some(redact_secret_text(e, url)),
+                        }
+                    },
+                }
+                hi = hi + 1u64
+            }
+        },
+        .None => {
+            let hi: u64 = 0u64
+            while hi < headers.len() {
+                resolved_headers.push(headers[hi].clone())
+                hi = hi + 1u64
+            }
+        },
+    }
+
+    let hm: http.Method = parse_http_method(method)
+    let is_get: bool = hm == http.Method.Get
+    if is_get && !has_header_ci(resolved_headers.view_of(), "if-none-match") {
+        if etag_cache_get(cache, resolved_url.clone()) is .Some((etag, _)) {
+            resolved_headers.push(("If-None-Match", move etag))
+        }
+    }
+
+    let req0: http.ClientRequest = http.ClientRequest.new(hm, resolved_url.clone())
+        .with_max_response_bytes(MAX_HTTP_BODY_BYTES)
+    let opts: http.RequestOptions = http.RequestOptions {
+        bearer: .None,
+        headers: move resolved_headers,
+        timeout: .None,
+        max_response_bytes: .Some(MAX_HTTP_BODY_BYTES),
+    }
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        .Ok(req0.with_options(opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    let req: http.ClientRequest = match move req_res {
+        .Ok(r) => move r,
+        .Err(_) => {
+            let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+            let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+            return lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Error,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: lightitup.protocol.json_null(),
+                error: .Some("invalid HTTP request header"),
+            }
+        },
+    }
+
+    let resp_res: Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        e => .Err(e),
+    }
+    let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+    let resp: http.ClientResponse = match move resp_res {
+        .Ok(r) => move r,
+        .Err(_) => {
+            return lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Error,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: lightitup.protocol.json_null(),
+                error: .Some(sanitize_http_error("HTTP transport error for source `${topic}`", url, resolved_url)),
+            }
+        },
+    }
+
+    let status_code: u16 = resp.status
+    let body: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let resp_etag: Option<str> = resp.header("etag")
+
+    if status_code == 304u16 && is_get {
+        if etag_cache_get(cache, resolved_url.clone()) is .Some((_, cached_body)) {
+            body = move cached_body
+            status_code = 200u16
+        }
+    } else if status_code >= 200u16 && status_code < 300u16 && is_get {
+        if resp_etag is .Some(et) {
+            etag_cache_put(mut cache, resolved_url.clone(), et, body.clone())
+        }
+    }
+
+    if status_code >= 400u16 {
+        let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("status", lightitup.protocol.json_int(status_code.to_i64())),
+        ]
+        return lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Error,
+            updated_at_ms: t1,
+            latency_ms: lat,
+            data: lightitup.protocol.json_object(move d),
+            error: .Some(sanitize_http_error("HTTP status ${status_code} for source `${topic}`", url, resolved_url)),
+        }
+    }
+
+    let pk: str = match parser {
+        .Some(p) => ascii_lower_src(src_trim(p)),
+        .None => "auto",
+    }
+    if pk == "raw" || pk == "text" {
+        let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("status", lightitup.protocol.json_int(status_code.to_i64())),
+            ("text", lightitup.protocol.json_str(body)),
+        ]
+        lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Ok,
+            updated_at_ms: t1,
+            latency_ms: lat,
+            data: lightitup.protocol.json_object(move d),
+            error: .None,
+        }
+    } else if pk == "json" {
+        match lightitup.protocol.json_parse(body) {
+            .Ok(v) => lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Ok,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: move v,
+                error: .None,
+            },
+            .Err(e) => {
+                let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                    ("status", lightitup.protocol.json_int(status_code.to_i64())),
+                ]
+                lightitup.protocol.TopicEnvelope {
+                    topic: topic.clone(),
+                    status: lightitup.protocol.SourceStatus.Error,
+                    updated_at_ms: t1,
+                    latency_ms: lat,
+                    data: lightitup.protocol.json_object(move d),
+                    error: .Some(sanitize_http_error("HTTP ${status_code} invalid JSON: ${e}", url, resolved_url)),
+                }
+            },
+        }
+    } else {
+        let data: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(body.clone()) {
+            .Ok(v) => move v,
+            .Err(_) => {
+                let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                    ("status", lightitup.protocol.json_int(status_code.to_i64())),
+                    ("text", lightitup.protocol.json_str(body)),
+                ]
+                lightitup.protocol.json_object(move d)
+            },
+        }
+        lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Ok,
+            updated_at_ms: t1,
+            latency_ms: lat,
+            data: move data,
+            error: .None,
+        }
+    }
+}
+
+pub fn fetch_http_source_with_vault(
+    topic: str,
+    url: str,
+    method: str,
+    headers: [(str, str)],
+    parser: Option<str>,
+    vault: Option<SecretVault>,
+) -> lightitup.protocol.TopicEnvelope needs { std.sys.Fs, SourcesHostAbi, http.Client } {
+    let cache: HttpEtagCache = http_etag_cache_new()
+    fetch_http_source_cached(topic, url, method, headers, parser, vault, mut cache)
+}

@@ -1,0 +1,154 @@
+/// Interactive HTTP Showcase router covering all 12 routes with loopback `Origin` CSRF guard
+/// on mutating `POST` endpoints, mirroring `crates/lightitup-daemon/src/showcase.rs`.
+namespace lightitup.daemon
+
+pub struct ShowcaseResponse {
+    pub status: str
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+priv fn sc_json_reply(status: str, v: lightitup.protocol.JsonValue) -> ShowcaseResponse {
+    ShowcaseResponse {
+        status: status.clone(),
+        content_type: "application/json",
+        body: std.bytes.of_str(lightitup.protocol.json_encode(v)),
+    }
+}
+
+priv fn sc_origin_allowed(headers: [(str, str)]) -> bool {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if d_ascii_lower(d_trim(headers[i].0.clone())) == "origin" {
+            if !is_loopback_http_origin(d_trim(headers[i].1.clone())) {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sc_strip_prefix_suffix(s: str, prefix: str, suffix: str) -> Option<str> {
+    if !d_starts_with(s.clone(), prefix.clone()) { return .None }
+    let slen: u64 = std.bytes.of_str(s.clone()).len()
+    let plen: u64 = std.bytes.of_str(prefix).len()
+    let xlen: u64 = std.bytes.of_str(suffix.clone()).len()
+    if slen < plen + xlen { return .None }
+    let tail: str = d_substr(s.clone(), slen - xlen, slen)
+    if tail != suffix { return .None }
+    let mid: str = d_substr(s, plen, slen - xlen)
+    if mid.len() == 0u64 { return .None }
+    .Some(mid)
+}
+
+pub fn showcase_is_mutating_route(method: str, path: str) -> bool {
+    if d_ascii_lower(method) != "post" { return false }
+    path == "/api/widgets/upsert"
+        || path == "/api/widgets/stage"
+        || path == "/api/widgets/promote"
+        || path == "/api/widgets/reload"
+        || path == "/api/widgets/remove"
+        || path == "/api/theme"
+        || path == "/api/preview/draft"
+}
+
+/// Dispatches all 12 Showcase HTTP routes against a live `DaemonEngine` with Origin CSRF guard.
+pub fn route_showcase_request(
+    mut engine: DaemonEngine,
+    method: str,
+    raw_path: str,
+    headers: [(str, str)],
+    body: str,
+) -> ShowcaseResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    let m: str = d_ascii_lower(d_trim(method))
+    let path: str = match d_find_from(raw_path.clone(), "?", 0u64) {
+        .Some(q) => d_substr(raw_path, 0u64, q),
+        .None => raw_path,
+    }
+
+    if m == "get" && (path == "/" || path == "/index.html") {
+        let html_opt: Option<str> = try std.sys.Fs.read_text("showcase/index.html")
+        let html: str = html_opt ?? "<!doctype html><html><head><title>LightItUp Showcase</title></head><body><h1>LightItUp Showcase</h1></body></html>"
+        return ShowcaseResponse {
+            status: "200 OK",
+            content_type: "text/html; charset=utf-8",
+            body: std.bytes.of_str(html),
+        }
+    }
+
+    if m == "get" && path == "/api/overview" {
+        let status: lightitup.protocol.JsonValue = engine.rpc_dispatch("daemon.status", lightitup.protocol.json_empty_object())
+        let widgets: lightitup.protocol.JsonValue = engine.rpc_dispatch("widget.list", lightitup.protocol.json_empty_object())
+        let theme: lightitup.protocol.JsonValue = engine.rpc_dispatch("theme.get", lightitup.protocol.json_empty_object())
+        return sc_json_reply("200 OK", lightitup.protocol.json_object([
+            ("status", move status),
+            ("widgets", move widgets),
+            ("theme", move theme),
+        ]))
+    }
+
+    if m == "get" && path == "/api/sensors" {
+        let topics: Vec<lightitup.sources.BuiltinTopicMeta> = lightitup.sources.list_builtin_topics()
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let i: u64 = 0u64
+        while i < topics.len() {
+            let env: lightitup.protocol.TopicEnvelope = lightitup.sources.read_builtin_topic(topics[i].topic.clone())
+            arr.push(lightitup.protocol.topic_envelope_to_json(env))
+            i = i + 1u64
+        }
+        return sc_json_reply("200 OK", lightitup.protocol.json_array(move arr))
+    }
+
+    if m == "get" {
+        if sc_strip_prefix_suffix(path.clone(), "/api/examples/", "/preview.png") is .Some(ex_id) {
+            if d_find_from(ex_id.clone(), "..", 0u64) is .Some(_) || d_find_from(ex_id.clone(), "/", 0u64) is .Some(_) {
+                return sc_json_reply("400 Bad Request", lightitup.protocol.json_object([("error", lightitup.protocol.json_str("invalid example id"))]))
+            }
+            match engine.render_example_png(ex_id) {
+                .Ok(png) => return ShowcaseResponse { status: "200 OK", content_type: "image/png", body: move png },
+                .Err(e) => return sc_json_reply("404 Not Found", lightitup.protocol.json_object([("error", lightitup.protocol.json_str(e))])),
+            }
+        }
+        if sc_strip_prefix_suffix(path.clone(), "/api/widgets/", "/live.png") is .Some(wid) {
+            match engine.render_widget_live_png(wid) {
+                .Ok(png) => return ShowcaseResponse { status: "200 OK", content_type: "image/png", body: move png },
+                .Err(e) => return sc_json_reply("404 Not Found", lightitup.protocol.json_object([("error", lightitup.protocol.json_str(e))])),
+            }
+        }
+    }
+
+    if m == "post" {
+        if !sc_origin_allowed(headers) {
+            return sc_json_reply("403 Forbidden", lightitup.protocol.json_object([("error", lightitup.protocol.json_str("cross-origin request blocked"))]))
+        }
+        let params: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(d_trim(body)) {
+            .Ok(v) => move v,
+            .Err(_) => return sc_json_reply("400 Bad Request", lightitup.protocol.json_object([("error", lightitup.protocol.json_str("invalid JSON body"))])),
+        }
+        let rpc_opt: Option<str> = if path == "/api/widgets/upsert" { .Some("widget.upsert") }
+            else if path == "/api/widgets/stage" { .Some("widget.stage") }
+            else if path == "/api/widgets/promote" { .Some("widget.promote") }
+            else if path == "/api/widgets/reload" { .Some("widget.reload") }
+            else if path == "/api/widgets/remove" { .Some("widget.remove") }
+            else if path == "/api/theme" { .Some("theme.set") }
+            else if path == "/api/preview/draft" { .Some("preview.draft") }
+            else { .None }
+        match rpc_opt {
+            .Some(rpc_name) => {
+                if rpc_name == "preview.draft" {
+                    let dir: str = match lightitup.protocol.json_obj_get(params, "dir") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "", .None => "" }
+                    match engine.render_dir_png(dir) {
+                        .Ok(png) => return ShowcaseResponse { status: "200 OK", content_type: "image/png", body: move png },
+                        .Err(e) => return sc_json_reply("400 Bad Request", lightitup.protocol.json_object([("error", lightitup.protocol.json_str(e))])),
+                    }
+                }
+                let res: lightitup.protocol.JsonValue = engine.rpc_dispatch(rpc_name, params)
+                return sc_json_reply("200 OK", res)
+            },
+            .None => {},
+        }
+    }
+
+    sc_json_reply("404 Not Found", lightitup.protocol.json_object([("error", lightitup.protocol.json_str("route not found: ${path}"))]))
+}

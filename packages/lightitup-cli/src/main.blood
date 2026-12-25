@@ -1,0 +1,726 @@
+/// Unified LightItUp CLI entrypoint (`lightitup.cli.main`) covering all 17 commands:
+/// doctor, monitor, sensor, source, data, group, daemon, widget, sdk, mcp, exec,
+/// secret, theme, policy, desktop, hotkey, and showcase.
+namespace lightitup.cli
+
+priv fn cli_out(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn cli_outln(s: str) needs { std.sys.Stdio } {
+    cli_out("${s}\n")
+}
+
+priv fn cli_errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn cli_json(v: lightitup.protocol.JsonValue) needs { std.sys.Stdio } {
+    cli_outln(lightitup.protocol.json_encode(v))
+}
+
+priv fn cli_fail(msg: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    cli_errln("error: ${msg}")
+    code
+}
+
+priv fn cli_collect_argv() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(a) => out.push(a),
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn cli_rpc_call(pipe: str, method: str, params: lightitup.protocol.JsonValue) -> u8 needs { std.sys.Stdio, lightitup.daemon.IpcHostAbi } {
+    match lightitup.daemon.pipe_client_new(pipe).call(method, params) {
+        .Ok(v) => { cli_json(v); 0u8 },
+        .Err(e) => cli_fail(e, 1u8),
+    }
+}
+
+priv fn spawn_detached_daemon(
+    pipe: str,
+    data_dir: Option<str>,
+    no_tray: bool,
+    policy: Option<str>,
+    showcase_port: Option<u16>,
+    no_showcase: bool,
+) -> Result<(), str> needs { std.sys.Process } {
+    let self_res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Process.self_path()?) } catch { e => .Err(e) }
+    let exe: str = match self_res {
+        .Ok(p) => p,
+        .Err(_) => return .Err("failed to determine current executable path"),
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("\"${exe}\" --pipe \"${pipe}\" daemon run")
+    if data_dir is .Some(d) { b.push_str(" --data-dir \"${d}\"") }
+    if no_tray { b.push_str(" --no-tray") }
+    if policy is .Some(p) { b.push_str(" --policy \"${p}\"") }
+    if no_showcase {
+        b.push_str(" --no-showcase")
+    } else if showcase_port is .Some(sp) {
+        b.push_str(" --showcase ${sp}")
+    }
+    b.push_str(" </dev/null >/dev/null 2>&1 &")
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, std.text.from_utf8_lossy(b.view_of()))
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let r: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("failed to spawn background daemon"),
+    }
+}
+
+priv fn wait_for_daemon(pipe: str) -> Option<lightitup.protocol.JsonValue> needs { std.sys.Clock, lightitup.daemon.IpcHostAbi } {
+    let i: u32 = 0u32
+    while i < 40u32 {
+        if lightitup.daemon.pipe_client_new(pipe.clone()).call("daemon.status", lightitup.protocol.json_empty_object()) is .Ok(st) {
+            return .Some(move st)
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        i = i + 1u32
+    }
+    .None
+}
+
+priv fn cmd_doctor(args: ParsedArgs) -> u8 needs { std.sys.Stdio, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi } {
+    let gpu: lightitup.protocol.GpuCheckReport = lightitup.render.probe_gpu_report()
+    let report: lightitup.protocol.DoctorReport = lightitup.win.build_doctor_report(gpu)
+    let wv: lightitup.runtime.WebView2ProbeReport = lightitup.runtime.detect_webview2_runtime()
+    if args_has_bool(args, "json") {
+        let j: lightitup.protocol.JsonValue = lightitup.protocol.doctor_report_to_json(report)
+        lightitup.protocol.json_obj_set(mut j, "gpu3d", lightitup.agent.gpu_3d_capabilities_json())
+        lightitup.protocol.json_obj_set(mut j, "webview2", lightitup.protocol.json_object([
+            ("available", lightitup.protocol.json_bool(wv.available)),
+            ("runtimeVersion", match wv.runtime_version { .Some(v) => lightitup.protocol.json_str(v), .None => lightitup.protocol.json_null() }),
+            ("loaderDllFound", lightitup.protocol.json_bool(wv.loader_dll_found)),
+        ]))
+        cli_json(j)
+    } else {
+        cli_outln("Platform: ${report.platform}")
+        cli_outln("Desktop Host: ${report.desktop_host.class_name} hwnd=${report.desktop_host.host_hwnd}")
+        cli_outln("Monitors: ${report.monitors.len()}")
+        cli_outln("GPU 2D: ready=${report.gpu.ready} driver=${report.gpu.driver_kind}")
+        cli_outln("GPU 3D: blood-sw (LightItUp Pure-Blood Software Rasterizer)")
+        cli_outln("WebView2: available=${wv.available} loader_dll=${wv.loader_dll_found}")
+    }
+    0u8
+}
+
+priv fn cmd_monitor(args: ParsedArgs) -> u8 needs { std.sys.Stdio, lightitup.win.WinHostAbi } {
+    let sub: str = args_pos(args.clone(), 1u64) ?? ""
+    if sub != "list" {
+        return cli_fail("usage: lightitup monitor list [--json]", 2u8)
+    }
+    let mons: Vec<lightitup.protocol.MonitorInfo> = lightitup.win.list_monitors()
+    if args_has_bool(args, "json") {
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let i: u64 = 0u64
+        while i < mons.len() { arr.push(lightitup.protocol.monitor_info_to_json(mons[i].clone())); i = i + 1u64 }
+        cli_json(lightitup.protocol.json_array(move arr))
+    } else {
+        let i: u64 = 0u64
+        while i < mons.len() {
+            let m: lightitup.protocol.MonitorInfo = mons[i].clone()
+            cli_outln("[${m.index}] ${m.name} ${m.bounds.width}x${m.bounds.height} @ (${m.bounds.x},${m.bounds.y}) primary=${m.is_primary}")
+            i = i + 1u64
+        }
+    }
+    0u8
+}
+
+priv fn cmd_sensor(args: ParsedArgs, pipe: str) -> u8 needs { std.sys.Stdio, lightitup.sources.SourcesHostAbi, lightitup.daemon.IpcHostAbi } {
+    let sub: str = args_pos(args.clone(), 1u64) ?? ""
+    if sub == "list" {
+        let topics: Vec<lightitup.sources.BuiltinTopicMeta> = lightitup.sources.list_builtin_topics()
+        if args_has_bool(args, "json") {
+            let arr: Vec<lightitup.protocol.JsonValue> = []
+            let i: u64 = 0u64
+            while i < topics.len() {
+                arr.push(lightitup.protocol.json_object([
+                    ("topic", lightitup.protocol.json_str(topics[i].topic.clone())),
+                    ("description", lightitup.protocol.json_str(topics[i].description.clone())),
+                ]))
+                i = i + 1u64
+            }
+            cli_json(lightitup.protocol.json_array(move arr))
+        } else {
+            let i: u64 = 0u64
+            while i < topics.len() {
+                cli_outln("${topics[i].topic}  ${topics[i].description}")
+                i = i + 1u64
+            }
+        }
+        0u8
+    } else if sub == "read" {
+        let topic: str = match args_pos(args.clone(), 2u64) {
+            .Some(t) => t,
+            .None => return cli_fail("usage: lightitup sensor read <topic> [--json]", 2u8),
+        }
+        let env: lightitup.protocol.TopicEnvelope = lightitup.sources.read_builtin_topic(topic)
+        if args_has_bool(args, "json") {
+            cli_json(lightitup.protocol.topic_envelope_to_json(env))
+        } else {
+            cli_outln("${env.topic} -> ${lightitup.protocol.json_encode(env.data)}")
+        }
+        0u8
+    } else if sub == "mock" {
+        let topic: str = match args_pos(args.clone(), 2u64) {
+            .Some(t) => t,
+            .None => return cli_fail("usage: lightitup sensor mock <topic> (--data <json> | --clear)", 2u8),
+        }
+        let data_v: lightitup.protocol.JsonValue = if args_has_bool(args.clone(), "clear") {
+            lightitup.protocol.json_null()
+        } else {
+            match args_get_flag(args, "data") {
+                .Some(raw) => match lightitup.protocol.json_parse(raw) {
+                    .Ok(v) => move v,
+                    .Err(e) => return cli_fail("invalid --data JSON: ${e}", 2u8),
+                },
+                .None => return cli_fail("provide --data '<json>' or --clear", 2u8),
+            }
+        }
+        cli_rpc_call(pipe, "sensor.mock", lightitup.protocol.json_object([
+            ("topic", lightitup.protocol.json_str(topic)),
+            ("data", move data_v),
+        ]))
+    } else {
+        cli_fail("usage: lightitup sensor <list|read|mock>", 2u8)
+    }
+}
+
+priv fn cmd_source(args: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client, lightitup.sources.SourcesHostAbi } {
+    let sub: str = args_pos(args.clone(), 1u64) ?? ""
+    if sub != "test" {
+        return cli_fail("usage: lightitup source test <fs|http|shm|command|stream> ...", 2u8)
+    }
+    let kind: str = args_pos(args.clone(), 2u64) ?? ""
+    let parser: str = args_get_flag(args.clone(), "parser") ?? "raw"
+    let topic: str = args_get_flag(args.clone(), "topic") ?? "${kind}-test"
+    let env: lightitup.protocol.TopicEnvelope = if kind == "fs" {
+        let path: str = match args_pos(args.clone(), 3u64) { .Some(p) => p, .None => return cli_fail("missing <path>", 2u8) }
+        lightitup.sources.read_fs_source_with_query(topic, path, parser, .None, .None)
+    } else if kind == "http" {
+        let url: str = match args_pos(args.clone(), 3u64) { .Some(u) => u, .None => return cli_fail("missing <url>", 2u8) }
+        let method: str = args_get_flag(args.clone(), "method") ?? "GET"
+        let p_opt: Option<str> = args_get_flag(args.clone(), "parser")
+        lightitup.sources.fetch_http_source_with_vault(topic, url, method, [], p_opt, .None)
+    } else if kind == "shm" {
+        let name: str = match args_pos(args.clone(), 3u64) { .Some(n) => n, .None => return cli_fail("missing <name>", 2u8) }
+        let max_b: Option<u64> = match args_get_flag(args.clone(), "max-bytes") { .Some(s) => cli_parse_u64(s), .None => .None }
+        lightitup.sources.read_shm_source(topic, name, max_b)
+    } else if kind == "command" {
+        if args.passthrough.len() == 0u64 { return cli_fail("pass command argv after `--`", 2u8) }
+        lightitup.sources.run_command_source(topic, args.passthrough.view_of(), parser, .None, 4000u64)
+    } else if kind == "stream" {
+        let url: str = match args_pos(args.clone(), 3u64) { .Some(u) => u, .None => return cli_fail("missing <url>", 2u8) }
+        let proto: str = args_get_flag(args.clone(), "protocol") ?? "ws"
+        lightitup.protocol.TopicEnvelope {
+            topic,
+            status: lightitup.protocol.SourceStatus.Pending,
+            updated_at_ms: 0i64,
+            latency_ms: 0u64,
+            data: lightitup.protocol.json_object([
+                ("url", lightitup.protocol.json_str(url)),
+                ("protocol", lightitup.protocol.json_str(proto)),
+            ]),
+            error: .None,
+        }
+    } else {
+        return cli_fail("usage: lightitup source test <fs|http|shm|command|stream>", 2u8)
+    }
+    cli_json(lightitup.protocol.topic_envelope_to_json(env))
+    0u8
+}
+
+priv fn cmd_daemon(args: ParsedArgs, pipe: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.Client, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let sub: str = args_pos(args.clone(), 1u64) ?? ""
+    if sub == "status" {
+        match lightitup.daemon.pipe_client_new(pipe.clone()).call("daemon.status", lightitup.protocol.json_empty_object()) {
+            .Ok(v) => cli_json(v),
+            .Err(_) => cli_json(lightitup.protocol.json_object([
+                ("running", lightitup.protocol.json_bool(false)),
+                ("pipeName", lightitup.protocol.json_str(pipe)),
+            ])),
+        }
+        0u8
+    } else if sub == "stop" {
+        cli_rpc_call(pipe, "daemon.stop", lightitup.protocol.json_empty_object())
+    } else if sub == "edit-mode" {
+        let params: lightitup.protocol.JsonValue = match args_get_flag(args, "enabled") {
+            .Some(v) => lightitup.protocol.json_object([("enabled", lightitup.protocol.json_bool(v == "true" || v == "1"))]),
+            .None => lightitup.protocol.json_empty_object(),
+        }
+        cli_rpc_call(pipe, "daemon.edit_mode", params)
+    } else if sub == "run" {
+        let data_dir: str = args_get_flag(args.clone(), "data-dir") ?? lightitup.daemon.default_data_dir()
+        let no_tray: bool = args_has_bool(args.clone(), "no-tray")
+        let no_showcase: bool = args_has_bool(args.clone(), "no-showcase")
+        let showcase_port: Option<u16> = if no_showcase {
+            .None
+        } else {
+            match args_get_flag(args.clone(), "showcase") {
+                .Some(s) => match cli_parse_u64(s) { .Some(p) => .Some(p.to_u16()), .None => .Some(7780u16) },
+                .None => .Some(7780u16),
+            }
+        }
+        let webhook_tok: str = args_get_flag(args.clone(), "webhook-token") ?? ""
+        let webhook_port: Option<u16> = match args_get_flag(args.clone(), "webhook") {
+            .Some(s) => {
+                if webhook_tok.len() == 0u64 { return cli_fail("--webhook-token is required when --webhook is set", 2u8) }
+                match cli_parse_u64(s) { .Some(p) => .Some(p.to_u16()), .None => .None }
+            },
+            .None => .None,
+        }
+        let cfg: lightitup.daemon.DaemonConfig = lightitup.daemon.DaemonConfig {
+            pipe_name: pipe.clone(),
+            data_dir,
+            enable_tray: !no_tray,
+            webhook_port,
+            webhook_token: webhook_tok,
+            showcase_port,
+        }
+        let eng: lightitup.daemon.DaemonEngine = lightitup.daemon.daemon_engine_new(cfg)
+        if args_get_flag(args, "policy") is .Some(pm) {
+            let _ = eng.rpc_dispatch("policy.set", lightitup.protocol.json_object([("mode", lightitup.protocol.json_str(pm))]))
+        }
+        match lightitup.daemon.run_daemon_ipc_loop(mut eng) {
+            .Ok(_) => 0u8,
+            .Err(e) => cli_fail(e, 1u8),
+        }
+    } else if sub == "start" {
+        if lightitup.daemon.pipe_client_new(pipe.clone()).call("daemon.status", lightitup.protocol.json_empty_object()) is .Ok(st) {
+            cli_json(st)
+            return 0u8
+        }
+        let sp: Option<u16> = match args_get_flag(args.clone(), "showcase") {
+            .Some(s) => match cli_parse_u64(s) { .Some(p) => .Some(p.to_u16()), .None => .None },
+            .None => .None,
+        }
+        match spawn_detached_daemon(
+            pipe.clone(),
+            args_get_flag(args.clone(), "data-dir"),
+            args_has_bool(args.clone(), "no-tray"),
+            args_get_flag(args.clone(), "policy"),
+            sp,
+            args_has_bool(args, "no-showcase"),
+        ) {
+            .Ok(_) => {},
+            .Err(e) => return cli_fail(e, 1u8),
+        }
+        match wait_for_daemon(pipe) {
+            .Some(st) => { cli_json(st); 0u8 },
+            .None => cli_fail("timed out waiting for LightItUp daemon IPC", 1u8),
+        }
+    } else if sub == "autostart" {
+        let act: str = args_pos(args, 2u64) ?? "status"
+        if act == "status" {
+            let cmd_s: Option<str> = lightitup.win.get_autostart_status()
+            cli_json(lightitup.protocol.json_object([
+                ("enabled", lightitup.protocol.json_bool(cmd_s is .Some(_))),
+                ("command", match cmd_s { .Some(c) => lightitup.protocol.json_str(c), .None => lightitup.protocol.json_null() }),
+            ]))
+            0u8
+        } else if act == "enable" {
+            let self_res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Process.self_path()?) } catch { e => .Err(e) }
+            let exe: str = match self_res { .Ok(p) => p, .Err(_) => return cli_fail("failed to resolve executable path", 1u8) }
+            match lightitup.win.enable_autostart(exe) {
+                .Ok(c) => { cli_json(lightitup.protocol.json_object([("enabled", lightitup.protocol.json_bool(true)), ("command", lightitup.protocol.json_str(c))])); 0u8 },
+                .Err(e) => cli_fail(e, 1u8),
+            }
+        } else if act == "disable" {
+            match lightitup.win.disable_autostart() {
+                .Ok(r) => { cli_json(lightitup.protocol.json_object([("enabled", lightitup.protocol.json_bool(false)), ("removed", lightitup.protocol.json_bool(r))])); 0u8 },
+                .Err(e) => cli_fail(e, 1u8),
+            }
+        } else {
+            cli_fail("usage: lightitup daemon autostart <status|enable|disable>", 2u8)
+        }
+    } else {
+        cli_fail("usage: lightitup daemon <run|start|status|stop|edit-mode|autostart>", 2u8)
+    }
+}
+
+priv fn cmd_widget(args: ParsedArgs, pipe: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let sub: str = args_pos(args.clone(), 1u64) ?? ""
+    if sub == "preview" {
+        let dir: str = match args_pos(args.clone(), 2u64) { .Some(d) => d, .None => return cli_fail("usage: lightitup widget preview <dir> --out <file.png>", 2u8) }
+        let out_path: str = match args_get_flag(args.clone(), "out") { .Some(p) => p, .None => return cli_fail("missing required --out <file.png>", 2u8) }
+        let frames: u32 = match args_get_flag(args.clone(), "frames") { .Some(s) => (cli_parse_u64(s) ?? 1u64).to_u32(), .None => 1u32 }
+        let dt_ms: u32 = match args_get_flag(args.clone(), "dt") { .Some(s) => parse_dt_to_ms(s), .None => 250u32 }
+        let mocks: Vec<(str, lightitup.protocol.JsonValue)> = []
+        let mi: u64 = 0u64
+        while mi < args.mocks.len() {
+            if apply_cli_mock(mut mocks, args.mocks[mi].clone()) is .Err(e) {
+                return cli_fail(e, 2u8)
+            }
+            mi = mi + 1u64
+        }
+        let rep: lightitup.agent.PreviewDraftReport = match lightitup.agent.preview_widget_dir(dir, mocks.view_of(), lightitup.protocol.json_empty_object(), frames, dt_ms) {
+            .Ok(r) => move r,
+            .Err(e) => return cli_fail(e, 1u8),
+        }
+        let w_res: Result<(), std.sys.IoError> = try { std.sys.Fs.write(out_path.clone(), rep.png.clone())?; .Ok(()) } catch { e => .Err(e) }
+        if w_res is .Err(_) { return cli_fail("failed to write PNG `${out_path}`", 1u8) }
+        if args_get_flag(args.clone(), "tree") is .Some(tp) {
+            let tree_s: str = lightitup.protocol.json_encode(lightitup.protocol.layout_tree_report_to_json(rep.layout))
+            let _ = try std.sys.Fs.write(tp, std.bytes.of_str(tree_s))
+        }
+        cli_json(lightitup.protocol.json_object([
+            ("pngPath", lightitup.protocol.json_str(out_path)),
+            ("width", lightitup.protocol.json_int(rep.width.to_i64())),
+            ("height", lightitup.protocol.json_int(rep.height.to_i64())),
+            ("frames", lightitup.protocol.json_int(rep.frames.to_i64())),
+            ("bytes", lightitup.protocol.json_int(rep.png.len().to_i64())),
+            ("evalMs", lightitup.protocol.json_float(rep.eval_ms)),
+        ]))
+        0u8
+    } else if sub == "upsert" || sub == "stage" {
+        let dir: str = match args_pos(args, 2u64) { .Some(d) => d, .None => return cli_fail("missing <dir>", 2u8) }
+        cli_rpc_call(pipe, "widget.${sub}", lightitup.protocol.json_object([("dir", lightitup.protocol.json_str(dir))]))
+    } else if sub == "promote" || sub == "reload" || sub == "remove" {
+        let id: str = match args_pos(args, 2u64) { .Some(i) => i, .None => return cli_fail("missing <id>", 2u8) }
+        cli_rpc_call(pipe, "widget.${sub}", lightitup.protocol.json_object([("id", lightitup.protocol.json_str(id))]))
+    } else if sub == "list" {
+        cli_rpc_call(pipe, "widget.list", lightitup.protocol.json_empty_object())
+    } else if sub == "move" {
+        let id: str = match args_pos(args.clone(), 2u64) { .Some(i) => i, .None => return cli_fail("missing <id>", 2u8) }
+        let params: lightitup.protocol.JsonValue = lightitup.protocol.json_object([("id", lightitup.protocol.json_str(id))])
+        if args_get_flag(args.clone(), "x") is .Some(sx) {
+            if cli_parse_i64(sx) is .Some(vx) { lightitup.protocol.json_obj_set(mut params, "x", lightitup.protocol.json_int(vx)) }
+        }
+        if args_get_flag(args.clone(), "y") is .Some(sy) {
+            if cli_parse_i64(sy) is .Some(vy) { lightitup.protocol.json_obj_set(mut params, "y", lightitup.protocol.json_int(vy)) }
+        }
+        if args_get_flag(args.clone(), "layer") is .Some(l) { lightitup.protocol.json_obj_set(mut params, "layer", lightitup.protocol.json_str(l)) }
+        if args_get_flag(args.clone(), "click-through") is .Some(ct) { lightitup.protocol.json_obj_set(mut params, "clickThrough", lightitup.protocol.json_str(ct)) }
+        if args_get_flag(args, "backdrop") is .Some(bd) { lightitup.protocol.json_obj_set(mut params, "backdrop", lightitup.protocol.json_str(bd)) }
+        cli_rpc_call(pipe, "widget.move", params)
+    } else if sub == "rollback" {
+        let id: str = match args_pos(args.clone(), 2u64) { .Some(i) => i, .None => return cli_fail("missing <id>", 2u8) }
+        let params: lightitup.protocol.JsonValue = lightitup.protocol.json_object([("id", lightitup.protocol.json_str(id))])
+        if args_get_flag(args, "rev") is .Some(rs) {
+            if cli_parse_u64(rs) is .Some(rv) { lightitup.protocol.json_obj_set(mut params, "revision", lightitup.protocol.json_int(rv.to_i64())) }
+        }
+        cli_rpc_call(pipe, "widget.rollback", params)
+    } else if sub == "inspect" {
+        let id: str = match args_pos(args.clone(), 2u64) { .Some(i) => i, .None => return cli_fail("missing <id>", 2u8) }
+        let params: lightitup.protocol.JsonValue = lightitup.protocol.json_object([("id", lightitup.protocol.json_str(id))])
+        if args_get_flag(args, "screenshot") is .Some(sp) { lightitup.protocol.json_obj_set(mut params, "screenshotPath", lightitup.protocol.json_str(sp)) }
+        cli_rpc_call(pipe, "widget.inspect", params)
+    } else if sub == "export" {
+        let dir: str = match args_pos(args.clone(), 2u64) { .Some(d) => d, .None => return cli_fail("missing <dir>", 2u8) }
+        let out_p: str = match args_get_flag(args, "out") { .Some(o) => o, .None => return cli_fail("missing --out <file.liup>", 2u8) }
+        match lightitup.daemon.export_liup_bundle(dir, out_p) {
+            .Ok(rep) => { cli_json(lightitup.protocol.json_object([("id", lightitup.protocol.json_str(rep.id)), ("name", lightitup.protocol.json_str(rep.name)), ("files", lightitup.protocol.json_int(rep.file_count.to_i64())), ("path", lightitup.protocol.json_str(rep.path))])); 0u8 },
+            .Err(e) => cli_fail(e, 1u8),
+        }
+    } else if sub == "import" {
+        let file: str = match args_pos(args.clone(), 2u64) { .Some(f) => f, .None => return cli_fail("missing <file.liup>", 2u8) }
+        let out_dir: str = match args_get_flag(args, "out-dir") { .Some(d) => d, .None => return cli_fail("missing --out-dir <dir>", 2u8) }
+        match lightitup.daemon.import_liup_bundle(file, out_dir) {
+            .Ok(rep) => { cli_json(lightitup.protocol.json_object([("id", lightitup.protocol.json_str(rep.id)), ("name", lightitup.protocol.json_str(rep.name)), ("files", lightitup.protocol.json_int(rep.file_count.to_i64())), ("path", lightitup.protocol.json_str(rep.path))])); 0u8 },
+            .Err(e) => cli_fail(e, 1u8),
+        }
+    } else if sub == "action" {
+        let id: str = match args_pos(args.clone(), 2u64) { .Some(i) => i, .None => return cli_fail("missing <id>", 2u8) }
+        let action: str = match args_pos(args.clone(), 3u64) { .Some(a) => a, .None => return cli_fail("missing <action>", 2u8) }
+        let raw_args: str = args_get_flag(args, "args") ?? "{}"
+        let parsed: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw_args) {
+            .Ok(v) => move v,
+            .Err(e) => return cli_fail("invalid --args JSON: ${e}", 2u8),
+        }
+        cli_rpc_call(pipe, "widget.action", lightitup.protocol.json_object([
+            ("id", lightitup.protocol.json_str(id)),
+            ("action", lightitup.protocol.json_str(action)),
+            ("args", move parsed),
+        ]))
+    } else {
+        cli_fail("usage: lightitup widget <preview|upsert|stage|promote|list|move|reload|rollback|inspect|remove|export|import|action>", 2u8)
+    }
+}
+
+priv fn cmd_sdk(args: ParsedArgs) -> u8 needs { std.sys.Stdio } {
+    let sub: str = args_pos(args.clone(), 1u64) ?? "guide"
+    let kind: str = if sub == "types" { args_get_flag(args, "kind") ?? "widget" } else { sub }
+    if kind == "guide" {
+        cli_out(lightitup.agent.sdk_guide_md())
+        0u8
+    } else if kind == "widget" {
+        cli_out(lightitup.agent.sdk_widget_dts())
+        0u8
+    } else if kind == "codemode" {
+        cli_out(lightitup.agent.sdk_codemode_dts())
+        0u8
+    } else if kind == "actions" {
+        let schemas: Vec<lightitup.sources.BuiltinActionSchema> = lightitup.sources.builtin_action_schemas()
+        let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+        let i: u64 = 0u64
+        while i < schemas.len() {
+            entries.push((schemas[i].op.clone(), lightitup.protocol.json_object([
+                ("description", lightitup.protocol.json_str(schemas[i].description.clone())),
+                ("params", lightitup.protocol.json_str(schemas[i].params.clone())),
+            ])))
+            i = i + 1u64
+        }
+        cli_json(lightitup.protocol.json_object(move entries))
+        0u8
+    } else if kind == "all" {
+        cli_outln(lightitup.agent.sdk_guide_md())
+        cli_outln("\n// ===== widget.d.ts =====\n")
+        cli_outln(lightitup.agent.sdk_widget_dts())
+        cli_outln("\n// ===== codemode.d.ts =====\n")
+        cli_outln(lightitup.agent.sdk_codemode_dts())
+        0u8
+    } else {
+        cli_fail("unknown sdk target `${kind}`", 2u8)
+    }
+}
+
+priv fn cmd_dispatch(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.Client, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let args: ParsedArgs = match parse_cli_args(argv) {
+        .Ok(a) => move a,
+        .Err(e) => return cli_fail(e, 2u8),
+    }
+    if args.show_version {
+        cli_outln("lightitup ${LIGHTITUP_VERSION}")
+        return 0u8
+    }
+    if args.show_help || args.positionals.len() == 0u64 {
+        cli_out(cli_help_text())
+        return if args.show_help { 0u8 } else { 2u8 }
+    }
+    let pipe: str = args.pipe_override.clone() ?? lightitup.daemon.default_pipe_name()
+    let cmd: str = args.positionals[0u64].clone()
+
+    if cmd == "doctor" { return cmd_doctor(args) }
+    if cmd == "monitor" { return cmd_monitor(args) }
+    if cmd == "sensor" { return cmd_sensor(args, pipe) }
+    if cmd == "source" { return cmd_source(args) }
+    if cmd == "daemon" { return cmd_daemon(args, pipe) }
+    if cmd == "widget" { return cmd_widget(args, pipe) }
+    if cmd == "sdk" { return cmd_sdk(args) }
+
+    if cmd == "data" {
+        let sub: str = args_pos(args.clone(), 1u64) ?? ""
+        if sub != "push" { return cli_fail("usage: lightitup data push <topic> --data <json> [--ttl-ms <ms>]", 2u8) }
+        let topic: str = match args_pos(args.clone(), 2u64) { .Some(t) => t, .None => return cli_fail("missing <topic>", 2u8) }
+        let raw: str = match args_get_flag(args.clone(), "data") { .Some(d) => d, .None => return cli_fail("missing --data <json>", 2u8) }
+        let parsed: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw) { .Ok(v) => move v, .Err(e) => return cli_fail("invalid --data JSON: ${e}", 2u8) }
+        let params: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+            ("topic", lightitup.protocol.json_str(topic)),
+            ("data", move parsed),
+        ])
+        if args_get_flag(args, "ttl-ms") is .Some(ts) {
+            if cli_parse_u64(ts) is .Some(tv) { lightitup.protocol.json_obj_set(mut params, "ttlMs", lightitup.protocol.json_int(tv.to_i64())) }
+        }
+        return cli_rpc_call(pipe, "data.push", params)
+    }
+
+    if cmd == "group" {
+        let sub: str = args_pos(args.clone(), 1u64) ?? ""
+        if sub == "list" {
+            return cli_rpc_call(pipe, "group.list", lightitup.protocol.json_empty_object())
+        }
+        if sub == "show" || sub == "hide" || sub == "toggle" || sub == "reload" {
+            let g: str = match args_pos(args, 2u64) { .Some(x) => x, .None => return cli_fail("missing <group>", 2u8) }
+            return cli_rpc_call(pipe, "group.${sub}", lightitup.protocol.json_object([("group", lightitup.protocol.json_str(g))]))
+        }
+        return cli_fail("usage: lightitup group <list|show|hide|toggle|reload>", 2u8)
+    }
+
+    if cmd == "mcp" {
+        let token: str = args_get_flag(args.clone(), "token") ?? ""
+        let cfg: lightitup.agent.McpServerConfig = lightitup.agent.McpServerConfig { pipe_name: pipe, bearer_token: token }
+        match args_get_flag(args, "http") {
+            .Some(hp) => {
+                if cfg.bearer_token.len() == 0u64 { return cli_fail("--token is required when --http is enabled", 2u8) }
+                let port: u16 = match cli_parse_u64(hp) { .Some(p) => p.to_u16(), .None => return cli_fail("invalid --http port `${hp}`", 2u8) }
+                match lightitup.agent.serve_mcp_http(port, cfg) {
+                    .Ok(_) => return 0u8,
+                    .Err(e) => return cli_fail(e, 1u8),
+                }
+            },
+            .None => match lightitup.agent.serve_mcp_stdio(cfg) {
+                .Ok(_) => return 0u8,
+                .Err(e) => return cli_fail(e, 1u8),
+            },
+        }
+    }
+
+    if cmd == "exec" {
+        let script_arg: str = match args_pos(args.clone(), 1u64) { .Some(s) => s, .None => return cli_fail("usage: lightitup exec [--inline] [--json] <script>", 2u8) }
+        let code: str = if args_has_bool(args.clone(), "inline") {
+            script_arg
+        } else {
+            let opt: Option<str> = try std.sys.Fs.read_text(script_arg.clone())
+            match opt { .Some(c) => c, .None => return cli_fail("failed to read script `${script_arg}`", 1u8) }
+        }
+        let cm_cfg: lightitup.agent.CodemodeConfig = lightitup.agent.CodemodeConfig {
+            pipe_name: pipe,
+            max_eval_ms: 5000u64,
+            memory_limit_bytes: 33_554_432u64,
+        }
+        match lightitup.agent.execute_codemode(code, cm_cfg) {
+            .Ok(out) => {
+                if args_has_bool(args, "json") {
+                    let logs_j: Vec<lightitup.protocol.JsonValue> = []
+                    let li: u64 = 0u64
+                    while li < out.logs.len() { logs_j.push(lightitup.protocol.json_str(out.logs[li].clone())); li = li + 1u64 }
+                    cli_json(lightitup.protocol.json_object([
+                        ("result", move out.result),
+                        ("logs", lightitup.protocol.json_array(move logs_j)),
+                        ("evalMs", lightitup.protocol.json_float(out.eval_ms)),
+                    ]))
+                } else {
+                    let li: u64 = 0u64
+                    while li < out.logs.len() { cli_outln(out.logs[li].clone()); li = li + 1u64 }
+                    cli_json(out.result)
+                }
+                return 0u8
+            },
+            .Err(e) => return cli_fail(e, 1u8),
+        }
+    }
+
+    if cmd == "secret" {
+        let data_dir: str = args_get_flag(args.clone(), "data-dir") ?? lightitup.daemon.default_data_dir()
+        let vault: lightitup.sources.SecretVault = lightitup.sources.secret_vault_in_dir(data_dir)
+        let sub: str = args_pos(args.clone(), 1u64) ?? ""
+        if sub == "set" {
+            let k: str = match args_pos(args.clone(), 2u64) { .Some(x) => x, .None => return cli_fail("missing <key>", 2u8) }
+            let v: str = match args_pos(args, 3u64) { .Some(x) => x, .None => return cli_fail("missing <value>", 2u8) }
+            match vault.set(k.clone(), v) { .Ok(_) => { cli_outln("Stored secret `${k}`"); return 0u8 }, .Err(e) => return cli_fail(e, 1u8) }
+        } else if sub == "get" {
+            let k: str = match args_pos(args, 2u64) { .Some(x) => x, .None => return cli_fail("missing <key>", 2u8) }
+            match vault.get(k.clone()) {
+                .Ok(.Some(v)) => { cli_outln(v); return 0u8 },
+                .Ok(.None) => return cli_fail("secret `${k}` not found", 1u8),
+                .Err(e) => return cli_fail(e, 1u8),
+            }
+        } else if sub == "list" {
+            match vault.list_keys() {
+                .Ok(keys) => {
+                    let arr: Vec<lightitup.protocol.JsonValue> = []
+                    let i: u64 = 0u64
+                    while i < keys.len() { arr.push(lightitup.protocol.json_str(keys[i].clone())); i = i + 1u64 }
+                    cli_json(lightitup.protocol.json_array(move arr))
+                    return 0u8
+                },
+                .Err(e) => return cli_fail(e, 1u8),
+            }
+        } else if sub == "delete" {
+            let k: str = match args_pos(args, 2u64) { .Some(x) => x, .None => return cli_fail("missing <key>", 2u8) }
+            match vault.delete(k.clone()) {
+                .Ok(rem) => { cli_json(lightitup.protocol.json_object([("key", lightitup.protocol.json_str(k)), ("removed", lightitup.protocol.json_bool(rem))])); return 0u8 },
+                .Err(e) => return cli_fail(e, 1u8),
+            }
+        }
+        return cli_fail("usage: lightitup secret <set|get|list|delete>", 2u8)
+    }
+
+    if cmd == "theme" {
+        let sub: str = args_pos(args.clone(), 1u64) ?? ""
+        if sub == "get" { return cli_rpc_call(pipe, "theme.get", lightitup.protocol.json_empty_object()) }
+        if sub == "set" {
+            let k: str = match args_pos(args.clone(), 2u64) { .Some(x) => x, .None => return cli_fail("missing <key>", 2u8) }
+            let raw_v: str = match args_pos(args, 3u64) { .Some(x) => x, .None => return cli_fail("missing <value>", 2u8) }
+            let v: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw_v.clone()) { .Ok(pv) => move pv, .Err(_) => lightitup.protocol.json_str(raw_v) }
+            return cli_rpc_call(pipe, "theme.set", lightitup.protocol.json_object([(k, move v)]))
+        }
+        return cli_fail("usage: lightitup theme <get|set>", 2u8)
+    }
+
+    if cmd == "policy" {
+        let sub: str = args_pos(args.clone(), 1u64) ?? ""
+        if sub == "get" { return cli_rpc_call(pipe, "policy.get", lightitup.protocol.json_empty_object()) }
+        if sub == "set" {
+            let mode: str = match args_pos(args, 2u64) { .Some(m) => m, .None => return cli_fail("missing <mode>", 2u8) }
+            return cli_rpc_call(pipe, "policy.set", lightitup.protocol.json_object([("mode", lightitup.protocol.json_str(mode))]))
+        }
+        if sub == "approve" {
+            let id: str = match args_pos(args.clone(), 2u64) { .Some(x) => x, .None => return cli_fail("missing <id>", 2u8) }
+            let cap: str = match args_pos(args, 3u64) { .Some(x) => x, .None => return cli_fail("missing <capability>", 2u8) }
+            return cli_rpc_call(pipe, "policy.approve", lightitup.protocol.json_object([("id", lightitup.protocol.json_str(id)), ("capability", lightitup.protocol.json_str(cap))]))
+        }
+        return cli_fail("usage: lightitup policy <get|set|approve>", 2u8)
+    }
+
+    if cmd == "desktop" {
+        let sub: str = args_pos(args, 1u64) ?? ""
+        if sub != "context" { return cli_fail("usage: lightitup desktop context [--json]", 2u8) }
+        cli_json(lightitup.agent.build_desktop_context(pipe))
+        return 0u8
+    }
+
+    if cmd == "hotkey" {
+        let sub: str = args_pos(args.clone(), 1u64) ?? ""
+        if sub == "list" { return cli_rpc_call(pipe, "hotkey.list", lightitup.protocol.json_empty_object()) }
+        if sub == "register" {
+            let chord: str = match args_pos(args.clone(), 2u64) { .Some(x) => x, .None => return cli_fail("missing <chord>", 2u8) }
+            let hcmd: str = match args_pos(args, 3u64) { .Some(x) => x, .None => return cli_fail("missing <command>", 2u8) }
+            return cli_rpc_call(pipe, "hotkey.register", lightitup.protocol.json_object([("chord", lightitup.protocol.json_str(chord)), ("command", lightitup.protocol.json_str(hcmd))]))
+        }
+        if sub == "unregister" {
+            let chord: str = match args_pos(args, 2u64) { .Some(x) => x, .None => return cli_fail("missing <chord>", 2u8) }
+            return cli_rpc_call(pipe, "hotkey.unregister", lightitup.protocol.json_object([("chord", lightitup.protocol.json_str(chord))]))
+        }
+        return cli_fail("usage: lightitup hotkey <list|register|unregister>", 2u8)
+    }
+
+    if cmd == "showcase" {
+        let port: u16 = match args_get_flag(args.clone(), "port") {
+            .Some(s) => match cli_parse_u64(s) { .Some(p) => p.to_u16(), .None => 7780u16 },
+            .None => 7780u16,
+        }
+        let status_opt: Option<lightitup.protocol.JsonValue> = match lightitup.daemon.pipe_client_new(pipe.clone()).call("daemon.status", lightitup.protocol.json_empty_object()) {
+            .Ok(st) => .Some(move st),
+            .Err(_) => {
+                match spawn_detached_daemon(pipe.clone(), .None, false, .None, .Some(port), false) {
+                    .Ok(_) => wait_for_daemon(pipe),
+                    .Err(e) => return cli_fail(e, 1u8),
+                }
+            },
+        }
+        match status_opt {
+            .Some(st) => {
+                let url: str = match lightitup.protocol.json_obj_get(st, "showcaseUrl") {
+                    .Some(u) => lightitup.protocol.json_as_str(u) ?? "http://127.0.0.1:${port}",
+                    .None => "http://127.0.0.1:${port}",
+                }
+                if args_has_bool(args, "json") {
+                    cli_json(lightitup.protocol.json_object([("showcaseUrl", lightitup.protocol.json_str(url))]))
+                } else {
+                    cli_outln(url)
+                }
+                return 0u8
+            },
+            .None => return cli_fail("timed out waiting for daemon showcase server", 1u8),
+        }
+    }
+
+    cli_fail("unknown command `${cmd}` (run `lightitup --help`)", 2u8)
+}
+
+pub fn main() -> u8 {
+    provide {
+        http.Client.Host,
+        lightitup.win.WinHostAbi,
+        lightitup.render.RenderHostAbi,
+        lightitup.sources.SourcesHostAbi,
+        lightitup.runtime.ProcHostAbi,
+        lightitup.daemon.IpcHostAbi,
+    } {
+        let argv: Vec<str> = cli_collect_argv()
+        cmd_dispatch(argv.view_of())
+    }
+}

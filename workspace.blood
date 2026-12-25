@@ -1,0 +1,19 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: [
+        "vendor/psychoscript",
+        "packages/lightitup-protocol",
+        "packages/lightitup-win",
+        "packages/lightitup-render",
+        "packages/lightitup-sources",
+        "packages/lightitup-runtime",
+        "packages/lightitup-daemon",
+        "packages/lightitup-agent",
+        "packages/lightitup-cli",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

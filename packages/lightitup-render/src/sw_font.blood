@@ -1,0 +1,91 @@
+/// Embedded crisp 5x7 ASCII bitmap font table for deterministic headless text rendering.
+namespace lightitup.render
+
+/// Returns 7 row bitmasks (bits 4..0 = left..right pixel) for printable ASCII 32..126.
+pub fn glyph_5x7_row(ch: u8, row: u32) -> u8 {
+    if row >= 7u32 { return 0u8 }
+    let r: u32 = row
+    // Digits 0-9
+    if ch == 48u8 { return pick7(r, 14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8) } // 0
+    if ch == 49u8 { return pick7(r, 4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8) } // 1
+    if ch == 50u8 { return pick7(r, 14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8) } // 2
+    if ch == 51u8 { return pick7(r, 30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8) } // 3
+    if ch == 52u8 { return pick7(r, 2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8) } // 4
+    if ch == 53u8 { return pick7(r, 31u8, 16u8, 16u8, 30u8, 1u8, 1u8, 30u8) } // 5
+    if ch == 54u8 { return pick7(r, 14u8, 16u8, 16u8, 30u8, 17u8, 17u8, 14u8) } // 6
+    if ch == 55u8 { return pick7(r, 31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8) } // 7
+    if ch == 56u8 { return pick7(r, 14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8) } // 8
+    if ch == 57u8 { return pick7(r, 14u8, 17u8, 17u8, 15u8, 1u8, 1u8, 14u8) } // 9
+    // Punctuation
+    if ch == 32u8 { return 0u8 } // space
+    if ch == 33u8 { return pick7(r, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 4u8) } // !
+    if ch == 34u8 { return pick7(r, 10u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8) } // "
+    if ch == 35u8 { return pick7(r, 10u8, 31u8, 10u8, 10u8, 31u8, 10u8, 0u8) } // #
+    if ch == 36u8 { return pick7(r, 4u8, 15u8, 20u8, 14u8, 5u8, 30u8, 4u8) } // $
+    if ch == 37u8 { return pick7(r, 24u8, 25u8, 2u8, 4u8, 8u8, 19u8, 3u8) } // %
+    if ch == 38u8 { return pick7(r, 12u8, 18u8, 20u8, 8u8, 21u8, 18u8, 13u8) } // &
+    if ch == 39u8 { return pick7(r, 4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8) } // '
+    if ch == 40u8 { return pick7(r, 2u8, 4u8, 8u8, 8u8, 8u8, 4u8, 2u8) } // (
+    if ch == 41u8 { return pick7(r, 8u8, 4u8, 2u8, 2u8, 2u8, 4u8, 8u8) } // )
+    if ch == 42u8 { return pick7(r, 0u8, 4u8, 21u8, 14u8, 21u8, 4u8, 0u8) } // *
+    if ch == 43u8 { return pick7(r, 0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8) } // +
+    if ch == 44u8 { return pick7(r, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 8u8) } // ,
+    if ch == 45u8 { return pick7(r, 0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8) } // -
+    if ch == 46u8 { return pick7(r, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8) } // .
+    if ch == 47u8 { return pick7(r, 1u8, 1u8, 2u8, 4u8, 8u8, 16u8, 16u8) } // /
+    if ch == 58u8 { return pick7(r, 0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 0u8) } // :
+    if ch == 59u8 { return pick7(r, 0u8, 4u8, 0u8, 0u8, 4u8, 4u8, 8u8) } // ;
+    if ch == 60u8 { return pick7(r, 2u8, 4u8, 8u8, 16u8, 8u8, 4u8, 2u8) } // <
+    if ch == 61u8 { return pick7(r, 0u8, 0u8, 31u8, 0u8, 31u8, 0u8, 0u8) } // =
+    if ch == 62u8 { return pick7(r, 8u8, 4u8, 2u8, 1u8, 2u8, 4u8, 8u8) } // >
+    if ch == 63u8 { return pick7(r, 14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8) } // ?
+    if ch == 64u8 { return pick7(r, 14u8, 17u8, 23u8, 21u8, 23u8, 16u8, 14u8) } // @
+    if ch == 91u8 { return pick7(r, 14u8, 8u8, 8u8, 8u8, 8u8, 8u8, 14u8) } // [
+    if ch == 92u8 { return pick7(r, 16u8, 16u8, 8u8, 4u8, 2u8, 1u8, 1u8) } // backslash
+    if ch == 93u8 { return pick7(r, 14u8, 2u8, 2u8, 2u8, 2u8, 2u8, 14u8) } // ]
+    if ch == 94u8 { return pick7(r, 4u8, 10u8, 17u8, 0u8, 0u8, 0u8, 0u8) } // ^
+    if ch == 95u8 { return pick7(r, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8) } // _
+    if ch == 124u8 { return pick7(r, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8) } // |
+    if ch == 126u8 { return pick7(r, 0u8, 8u8, 21u8, 2u8, 0u8, 0u8, 0u8) } // ~
+    // Fold lowercase a-z to clean uppercase-proportioned shapes (or dedicated lowercase)
+    let c: u8 = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    if c == 65u8 { return pick7(r, 14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8) } // A
+    if c == 66u8 { return pick7(r, 30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8) } // B
+    if c == 67u8 { return pick7(r, 14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8) } // C
+    if c == 68u8 { return pick7(r, 28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8) } // D
+    if c == 69u8 { return pick7(r, 31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8) } // E
+    if c == 70u8 { return pick7(r, 31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8) } // F
+    if c == 71u8 { return pick7(r, 14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8) } // G
+    if c == 72u8 { return pick7(r, 17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8) } // H
+    if c == 73u8 { return pick7(r, 14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8) } // I
+    if c == 74u8 { return pick7(r, 7u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8) } // J
+    if c == 75u8 { return pick7(r, 17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8) } // K
+    if c == 76u8 { return pick7(r, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8) } // L
+    if c == 77u8 { return pick7(r, 17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8) } // M
+    if c == 78u8 { return pick7(r, 17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8) } // N
+    if c == 79u8 { return pick7(r, 14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8) } // O
+    if c == 80u8 { return pick7(r, 30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8) } // P
+    if c == 81u8 { return pick7(r, 14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8) } // Q
+    if c == 82u8 { return pick7(r, 30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8) } // R
+    if c == 83u8 { return pick7(r, 15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8) } // S
+    if c == 84u8 { return pick7(r, 31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8) } // T
+    if c == 85u8 { return pick7(r, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8) } // U
+    if c == 86u8 { return pick7(r, 17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8) } // V
+    if c == 87u8 { return pick7(r, 17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8) } // W
+    if c == 88u8 { return pick7(r, 17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8) } // X
+    if c == 89u8 { return pick7(r, 17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8) } // Y
+    if c == 90u8 { return pick7(r, 31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8) } // Z
+    // Non-ASCII fallback dot/box
+    if ch >= 128u8 { return pick7(r, 0u8, 14u8, 10u8, 14u8, 0u8, 0u8, 0u8) }
+    0u8
+}
+
+priv fn pick7(r: u32, r0: u8, r1: u8, r2: u8, r3: u8, r4: u8, r5: u8, r6: u8) -> u8 {
+    if r == 0u32 { r0 }
+    else if r == 1u32 { r1 }
+    else if r == 2u32 { r2 }
+    else if r == 3u32 { r3 }
+    else if r == 4u32 { r4 }
+    else if r == 5u32 { r5 }
+    else { r6 }
+}

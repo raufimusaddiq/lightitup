@@ -1,0 +1,627 @@
+/// Widget bundle manifest (`widget.toml`) schema, parser, and validator.
+namespace lightitup.protocol
+
+pub enum ProtocolError {
+    ManifestToml { msg: str },
+    Json { msg: str },
+    InvalidManifest { field: str, reason: str },
+}
+
+pub fn protocol_error_message(e: ProtocolError) -> str {
+    match e {
+        ProtocolError.ManifestToml { msg } => "manifest TOML error: ${msg}",
+        ProtocolError.Json { msg } => "JSON error: ${msg}",
+        ProtocolError.InvalidManifest { field, reason } => "invalid manifest field `${field}`: ${reason}",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RuntimeKind {
+    Js,
+    Process,
+    Declarative,
+    Webview,
+}
+
+pub fn runtime_kind_to_str(k: RuntimeKind) -> str {
+    match k {
+        RuntimeKind.Js => "js",
+        RuntimeKind.Process => "process",
+        RuntimeKind.Declarative => "declarative",
+        RuntimeKind.Webview => "webview",
+    }
+}
+
+pub fn runtime_kind_from_str(s: str) -> Result<RuntimeKind, str> {
+    if s == "js" { .Ok(RuntimeKind.Js) }
+    else if s == "process" { .Ok(RuntimeKind.Process) }
+    else if s == "declarative" { .Ok(RuntimeKind.Declarative) }
+    else if s == "webview" { .Ok(RuntimeKind.Webview) }
+    else { .Err("unknown runtime `${s}`") }
+}
+
+pub enum MonitorTarget {
+    Index { index: u64 },
+    Name { name: str },
+}
+
+pub fn monitor_target_default() -> MonitorTarget {
+    MonitorTarget.Name { name: "primary" }
+}
+
+pub enum CoordSpec {
+    Px { value: f32 },
+    Expr { text: str },
+}
+
+@derive(Copy, Eq)
+pub enum Anchor {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+pub fn anchor_to_str(a: Anchor) -> str {
+    match a {
+        Anchor.TopLeft => "top-left",
+        Anchor.Top => "top",
+        Anchor.TopRight => "top-right",
+        Anchor.Left => "left",
+        Anchor.Center => "center",
+        Anchor.Right => "right",
+        Anchor.BottomLeft => "bottom-left",
+        Anchor.Bottom => "bottom",
+        Anchor.BottomRight => "bottom-right",
+    }
+}
+
+pub fn anchor_from_str(s: str) -> Result<Anchor, str> {
+    if s == "top-left" { .Ok(Anchor.TopLeft) }
+    else if s == "top" { .Ok(Anchor.Top) }
+    else if s == "top-right" { .Ok(Anchor.TopRight) }
+    else if s == "left" { .Ok(Anchor.Left) }
+    else if s == "center" { .Ok(Anchor.Center) }
+    else if s == "right" { .Ok(Anchor.Right) }
+    else if s == "bottom-left" { .Ok(Anchor.BottomLeft) }
+    else if s == "bottom" { .Ok(Anchor.Bottom) }
+    else if s == "bottom-right" { .Ok(Anchor.BottomRight) }
+    else { .Err("unknown anchor `${s}`") }
+}
+
+@derive(Copy, Eq)
+pub enum WindowLayer {
+    Desktop,
+    Normal,
+    Topmost,
+    StayTopmost,
+}
+
+pub fn window_layer_to_str(l: WindowLayer) -> str {
+    match l {
+        WindowLayer.Desktop => "desktop",
+        WindowLayer.Normal => "normal",
+        WindowLayer.Topmost => "topmost",
+        WindowLayer.StayTopmost => "stay_topmost",
+    }
+}
+
+pub fn window_layer_from_str(s: str) -> Result<WindowLayer, str> {
+    if s == "desktop" { .Ok(WindowLayer.Desktop) }
+    else if s == "normal" { .Ok(WindowLayer.Normal) }
+    else if s == "topmost" { .Ok(WindowLayer.Topmost) }
+    else if s == "stay_topmost" || s == "stay-topmost" { .Ok(WindowLayer.StayTopmost) }
+    else { .Err("unknown layer `${s}`") }
+}
+
+@derive(Copy, Eq)
+pub enum ClickThroughMode {
+    Never,
+    Always,
+    Transparent,
+}
+
+pub fn click_through_to_str(c: ClickThroughMode) -> str {
+    match c {
+        ClickThroughMode.Never => "never",
+        ClickThroughMode.Always => "always",
+        ClickThroughMode.Transparent => "transparent",
+    }
+}
+
+pub fn click_through_from_str(s: str) -> Result<ClickThroughMode, str> {
+    if s == "never" { .Ok(ClickThroughMode.Never) }
+    else if s == "always" { .Ok(ClickThroughMode.Always) }
+    else if s == "transparent" { .Ok(ClickThroughMode.Transparent) }
+    else { .Err("unknown click_through `${s}`") }
+}
+
+@derive(Copy, Eq)
+pub enum BackdropMode {
+    None,
+    Acrylic,
+    Mica,
+    Frosted,
+}
+
+pub fn backdrop_to_str(b: BackdropMode) -> str {
+    match b {
+        BackdropMode.None => "none",
+        BackdropMode.Acrylic => "acrylic",
+        BackdropMode.Mica => "mica",
+        BackdropMode.Frosted => "frosted",
+    }
+}
+
+pub fn backdrop_from_str(s: str) -> Result<BackdropMode, str> {
+    if s == "none" { .Ok(BackdropMode.None) }
+    else if s == "acrylic" { .Ok(BackdropMode.Acrylic) }
+    else if s == "mica" { .Ok(BackdropMode.Mica) }
+    else if s == "frosted" { .Ok(BackdropMode.Frosted) }
+    else { .Err("unknown backdrop `${s}`") }
+}
+
+pub struct WindowConfig {
+    pub width: f32
+    pub height: f32
+    pub dynamic_size: bool
+    pub monitor: MonitorTarget
+    pub anchor: Anchor
+    pub self_anchor_x: CoordSpec
+    pub self_anchor_y: CoordSpec
+    pub offset_x: CoordSpec
+    pub offset_y: CoordSpec
+    pub layer: WindowLayer
+    pub click_through: ClickThroughMode
+    pub backdrop: BackdropMode
+    pub snap_edges: bool
+    pub keep_on_screen: bool
+    pub pause_on_fullscreen: bool
+}
+
+pub fn window_config_default() -> WindowConfig {
+    WindowConfig {
+        width: 320.0f32,
+        height: 180.0f32,
+        dynamic_size: true,
+        monitor: monitor_target_default(),
+        anchor: Anchor.TopLeft,
+        self_anchor_x: CoordSpec.Px { value: 0.0f32 },
+        self_anchor_y: CoordSpec.Px { value: 0.0f32 },
+        offset_x: CoordSpec.Px { value: 24.0f32 },
+        offset_y: CoordSpec.Px { value: 24.0f32 },
+        layer: WindowLayer.Desktop,
+        click_through: ClickThroughMode.Transparent,
+        backdrop: BackdropMode.None,
+        snap_edges: true,
+        keep_on_screen: true,
+        pause_on_fullscreen: true,
+    }
+}
+
+pub enum ActionKind {
+    Builtin { op: str },
+    Http { url: str, method: str, headers: Vec<(str, str)>, body: Option<JsonValue> },
+    Fs { op: str, path: str },
+    Command { argv: Vec<str> },
+    Process,
+    Emit { event: str },
+}
+
+pub struct ActionSpec {
+    pub id: str
+    pub kind: ActionKind
+    pub params: Vec<(str, str)>
+}
+
+pub struct PermissionSpec {
+    pub sources: Vec<str>
+    pub network: Vec<str>
+    pub fs_read: Vec<str>
+    pub fs_write: Vec<str>
+    pub shm: Vec<str>
+    pub actions: Vec<str>
+    pub command: bool
+}
+
+pub fn permission_spec_default() -> PermissionSpec {
+    PermissionSpec {
+        sources: [],
+        network: [],
+        fs_read: [],
+        fs_write: [],
+        shm: [],
+        actions: [],
+        command: false,
+    }
+}
+
+pub struct WidgetManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub runtime: RuntimeKind
+    pub entry: str
+    pub groups: Vec<str>
+    pub window: WindowConfig
+    pub sources: Vec<SourceSpec>
+    pub actions: Vec<ActionSpec>
+    pub permissions: PermissionSpec
+    pub config_schema: Vec<(str, JsonValue)>
+}
+
+pub fn manifest_validate(m: WidgetManifest) -> Result<(), ProtocolError> {
+    if m.id.trim().len() == 0u64 {
+        return .Err(ProtocolError.InvalidManifest { field: "id", reason: "widget id cannot be empty" })
+    }
+    if m.entry.trim().len() == 0u64 {
+        return .Err(ProtocolError.InvalidManifest { field: "entry", reason: "entry path cannot be empty" })
+    }
+    if !std.f32.is_finite(m.window.width) || !std.f32.is_finite(m.window.height) {
+        return .Err(ProtocolError.InvalidManifest { field: "window", reason: "window width and height must be finite" })
+    }
+    if m.window.width <= 0.0f32 || m.window.height <= 0.0f32 {
+        return .Err(ProtocolError.InvalidManifest { field: "window", reason: "window width and height must be positive" })
+    }
+    .Ok(())
+}
+
+priv fn coord_from_toml(v: toml.Value) -> Result<CoordSpec, str> {
+    match v {
+        toml.Value.Int { v: val } => .Ok(CoordSpec.Px { value: val.to_f32() }),
+        toml.Value.Float { v: val } => .Ok(CoordSpec.Px { value: val.to_f32() }),
+        toml.Value.Str { v: val } => .Ok(CoordSpec.Expr { text: val.clone() }),
+        _ => .Err("coord must be number or string"),
+    }
+}
+
+priv fn monitor_from_toml(v: toml.Value) -> Result<MonitorTarget, str> {
+    match v {
+        toml.Value.Int { v: val } => if val >= 0i64 { .Ok(MonitorTarget.Index { index: val.to_u64() }) } else { .Err("negative monitor index") },
+        toml.Value.Str { v: val } => .Ok(MonitorTarget.Name { name: val.clone() }),
+        _ => .Err("monitor must be index or name"),
+    }
+}
+
+priv fn toml_str_vec(v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        toml.Value.Array { items } => {
+            for i in 0u64..items.len() {
+                if items[i] is toml.Value.Str { v: val } {
+                    out.push(val.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn action_from_json(v: JsonValue) -> Result<ActionSpec, str> {
+    let id: str = match json_obj_get(v, "id") {
+        .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("action missing `id`") },
+        .None => return .Err("action missing `id`"),
+    }
+    let kind_s: str = match json_obj_get(v, "kind") {
+        .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("action missing `kind`") },
+        .None => return .Err("action missing `kind`"),
+    }
+    let params: Vec<(str, str)> = match json_obj_get(v, "params") {
+        .Some(p) => json_str_eq_map(p),
+        .None => [],
+    }
+    let kind: ActionKind = if kind_s == "builtin" {
+        let op: str = match json_obj_get(v, "op") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("builtin action missing `op`") },
+            .None => return .Err("builtin action missing `op`"),
+        }
+        ActionKind.Builtin { op: move op }
+    } else if kind_s == "http" {
+        let url: str = match json_obj_get(v, "url") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("http action missing `url`") },
+            .None => return .Err("http action missing `url`"),
+        }
+        let method: str = match json_obj_get(v, "method") {
+            .Some(x) => json_as_str(x) ?? "POST",
+            .None => "POST",
+        }
+        let headers: Vec<(str, str)> = match json_obj_get(v, "headers") {
+            .Some(h) => json_str_eq_map(h),
+            .None => [],
+        }
+        let body: Option<JsonValue> = json_obj_get(v, "body")
+        ActionKind.Http { url: move url, method: move method, headers: move headers, body: move body }
+    } else if kind_s == "fs" {
+        let op: str = match json_obj_get(v, "op") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("fs action missing `op`") },
+            .None => return .Err("fs action missing `op`"),
+        }
+        let path: str = match json_obj_get(v, "path") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("fs action missing `path`") },
+            .None => return .Err("fs action missing `path`"),
+        }
+        ActionKind.Fs { op: move op, path: move path }
+    } else if kind_s == "command" {
+        let argv: Vec<str> = []
+        match json_obj_get(v, "argv") {
+            .Some(arr) => {
+                if json_as_array(arr) is .Some(items) {
+                    for i in 0u64..items.len() {
+                        if json_as_str(items[i]) is .Some(s) { argv.push(move s) }
+                    }
+                }
+            }
+            .None => return .Err("command action missing `argv`"),
+        }
+        ActionKind.Command { argv: move argv }
+    } else if kind_s == "process" {
+        ActionKind.Process
+    } else if kind_s == "emit" {
+        let event: str = match json_obj_get(v, "event") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("emit action missing `event`") },
+            .None => return .Err("emit action missing `event`"),
+        }
+        ActionKind.Emit { event: move event }
+    } else {
+        return .Err("unknown action kind `${kind_s}`")
+    }
+    .Ok(ActionSpec { id: move id, kind: move kind, params: move params })
+}
+
+priv fn toml_float_strict(v: toml.Value) -> Result<f32, ProtocolError> {
+    match v {
+        toml.Value.Int { v: val } => .Ok(val.to_f32()),
+        toml.Value.Float { v: val } => {
+            if !std.f64.is_finite(val) {
+                .Err(ProtocolError.InvalidManifest { field: "window", reason: "window width and height must be finite" })
+            } else {
+                .Ok(val.to_f32())
+            }
+        }
+        _ => .Err(ProtocolError.InvalidManifest { field: "window", reason: "window dimension must be numeric" }),
+    }
+}
+
+/// Parses and validates a `widget.toml` document.
+pub fn manifest_from_toml_str(src: str) -> Result<WidgetManifest, ProtocolError> {
+    let doc: toml.Value = match try toml.parse(src) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(ProtocolError.ManifestToml { msg: e.msg }),
+    }
+    if doc.get("width") is .Some(_) || doc.get("height") is .Some(_) {
+        return .Err(ProtocolError.InvalidManifest {
+            field: "window",
+            reason: "`width` and `height` must be placed under `[window]`, not at the top level of widget.toml",
+        })
+    }
+    let id: str = match doc.get_str("id") {
+        .Some(s) => s,
+        .None => return .Err(ProtocolError.InvalidManifest { field: "id", reason: "missing required `id`" }),
+    }
+    let name: str = match doc.get_str("name") {
+        .Some(s) => s,
+        .None => return .Err(ProtocolError.InvalidManifest { field: "name", reason: "missing required `name`" }),
+    }
+    let version: str = doc.get_str("version") ?? "0.1.0"
+    let runtime: RuntimeKind = match doc.get_str("runtime") {
+        .Some(rs) => match runtime_kind_from_str(rs) {
+            .Ok(rk) => rk,
+            .Err(msg) => return .Err(ProtocolError.InvalidManifest { field: "runtime", reason: msg }),
+        },
+        .None => RuntimeKind.Js,
+    }
+    let entry: str = match doc.get_str("entry") {
+        .Some(s) => s,
+        .None => return .Err(ProtocolError.InvalidManifest { field: "entry", reason: "missing required `entry`" }),
+    }
+    let groups: Vec<str> = match doc.get("groups") {
+        .Some(gv) => toml_str_vec(gv),
+        .None => [],
+    }
+
+    let window: WindowConfig = window_config_default()
+    if doc.get("window") is .Some(wv) {
+        match wv {
+            toml.Value.Table { entries } => {
+                for i in 0u64..entries.len() {
+                    let k: str = entries[i].key
+                    let val: toml.Value = entries[i].value.clone()
+                    if k == "width" {
+                        window.width = match toml_float_strict(val) {
+                            .Ok(f) => f,
+                            .Err(e) => return .Err(e),
+                        }
+                    } else if k == "height" {
+                        window.height = match toml_float_strict(val) {
+                            .Ok(f) => f,
+                            .Err(e) => return .Err(e),
+                        }
+                    } else if k == "dynamic_size" {
+                        if val is toml.Value.Bool { v: b } { window.dynamic_size = b }
+                    } else if k == "monitor" {
+                        match monitor_from_toml(val) {
+                            .Ok(mt) => window.monitor = move mt,
+                            .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.monitor", reason: e }),
+                        }
+                    } else if k == "anchor" {
+                        if val is toml.Value.Str { v: s } {
+                            match anchor_from_str(s) {
+                                .Ok(a) => window.anchor = a,
+                                .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.anchor", reason: e }),
+                            }
+                        }
+                    } else if k == "self_anchor" {
+                        if val is toml.Value.Array { items } {
+                            if items.len() >= 2u64 {
+                                match coord_from_toml(items[0u64].clone()) {
+                                    .Ok(cx) => window.self_anchor_x = move cx,
+                                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.self_anchor", reason: e }),
+                                }
+                                match coord_from_toml(items[1u64].clone()) {
+                                    .Ok(cy) => window.self_anchor_y = move cy,
+                                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.self_anchor", reason: e }),
+                                }
+                            }
+                        }
+                    } else if k == "offset" {
+                        if val is toml.Value.Array { items } {
+                            if items.len() >= 2u64 {
+                                match coord_from_toml(items[0u64].clone()) {
+                                    .Ok(ox) => window.offset_x = move ox,
+                                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.offset", reason: e }),
+                                }
+                                match coord_from_toml(items[1u64].clone()) {
+                                    .Ok(oy) => window.offset_y = move oy,
+                                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.offset", reason: e }),
+                                }
+                            }
+                        }
+                    } else if k == "layer" {
+                        if val is toml.Value.Str { v: s } {
+                            match window_layer_from_str(s) {
+                                .Ok(l) => window.layer = l,
+                                .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.layer", reason: e }),
+                            }
+                        }
+                    } else if k == "click_through" {
+                        if val is toml.Value.Str { v: s } {
+                            match click_through_from_str(s) {
+                                .Ok(c) => window.click_through = c,
+                                .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.click_through", reason: e }),
+                            }
+                        }
+                    } else if k == "backdrop" {
+                        if val is toml.Value.Str { v: s } {
+                            match backdrop_from_str(s) {
+                                .Ok(b) => window.backdrop = b,
+                                .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "window.backdrop", reason: e }),
+                            }
+                        }
+                    } else if k == "snap_edges" {
+                        if val is toml.Value.Bool { v: b } { window.snap_edges = b }
+                    } else if k == "keep_on_screen" {
+                        if val is toml.Value.Bool { v: b } { window.keep_on_screen = b }
+                    } else if k == "pause_on_fullscreen" {
+                        if val is toml.Value.Bool { v: b } { window.pause_on_fullscreen = b }
+                    }
+                }
+            }
+            _ => return .Err(ProtocolError.InvalidManifest { field: "window", reason: "`[window]` must be a table" }),
+        }
+    }
+
+    let sources: Vec<SourceSpec> = []
+    if doc.get("sources") is .Some(sv) {
+        if sv is toml.Value.Array { items } {
+            for i in 0u64..items.len() {
+                let jv: JsonValue = match json_from_toml_value(items[i].clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "sources", reason: e }),
+                }
+                match source_spec_from_json(jv) {
+                    .Ok(sp) => sources.push(move sp),
+                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "sources", reason: e }),
+                }
+            }
+        }
+    }
+
+    let actions: Vec<ActionSpec> = []
+    if doc.get("actions") is .Some(av) {
+        if av is toml.Value.Array { items } {
+            for i in 0u64..items.len() {
+                let jv: JsonValue = match json_from_toml_value(items[i].clone()) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "actions", reason: e }),
+                }
+                match action_from_json(jv) {
+                    .Ok(ac) => actions.push(move ac),
+                    .Err(e) => return .Err(ProtocolError.InvalidManifest { field: "actions", reason: e }),
+                }
+            }
+        }
+    }
+
+    let permissions: PermissionSpec = permission_spec_default()
+    if doc.get("permissions") is .Some(pv) {
+        if pv is toml.Value.Table { entries } {
+            for i in 0u64..entries.len() {
+                let k: str = entries[i].key
+                let val: toml.Value = entries[i].value.clone()
+                if k == "sources" { permissions.sources = toml_str_vec(val) }
+                else if k == "network" { permissions.network = toml_str_vec(val) }
+                else if k == "fs_read" { permissions.fs_read = toml_str_vec(val) }
+                else if k == "fs_write" { permissions.fs_write = toml_str_vec(val) }
+                else if k == "shm" { permissions.shm = toml_str_vec(val) }
+                else if k == "actions" { permissions.actions = toml_str_vec(val) }
+                else if k == "command" {
+                    if val is toml.Value.Bool { v: b } { permissions.command = b }
+                }
+            }
+        }
+    }
+
+    let config_schema: Vec<(str, JsonValue)> = []
+    if doc.get("config_schema") is .Some(cv) {
+        if cv is toml.Value.Table { entries } {
+            for i in 0u64..entries.len() {
+                match json_from_toml_value(entries[i].value.clone()) {
+                    .Ok(jv) => config_schema.push((entries[i].key.clone(), move jv)),
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let manifest: WidgetManifest = WidgetManifest {
+        id: move id,
+        name: move name,
+        version: move version,
+        runtime: runtime,
+        entry: move entry,
+        groups: move groups,
+        window: move window,
+        sources: move sources,
+        actions: move actions,
+        permissions: move permissions,
+        config_schema: move config_schema,
+    }
+    match manifest_validate(manifest) {
+        .Ok(()) => .Ok(move manifest),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn window_config_to_json(w: WindowConfig) -> JsonValue {
+    let entries: Vec<(str, JsonValue)> = []
+    entries.push(("width", json_float(w.width.to_f64())))
+    entries.push(("height", json_float(w.height.to_f64())))
+    entries.push(("dynamic_size", json_bool(w.dynamic_size)))
+    let mon: JsonValue = match w.monitor {
+        MonitorTarget.Index { index } => json_int(index.to_i64()),
+        MonitorTarget.Name { name } => json_str(name.clone()),
+    }
+    entries.push(("monitor", move mon))
+    entries.push(("anchor", json_str(anchor_to_str(w.anchor))))
+    entries.push(("layer", json_str(window_layer_to_str(w.layer))))
+    entries.push(("click_through", json_str(click_through_to_str(w.click_through))))
+    entries.push(("backdrop", json_str(backdrop_to_str(w.backdrop))))
+    entries.push(("snap_edges", json_bool(w.snap_edges)))
+    entries.push(("keep_on_screen", json_bool(w.keep_on_screen)))
+    entries.push(("pause_on_fullscreen", json_bool(w.pause_on_fullscreen)))
+    json_object(move entries)
+}
+
+pub fn monitor_target_from_json(v: JsonValue) -> Option<MonitorTarget> {
+    match v {
+        JsonValue.Int { v: n } => if n >= 0i64 { .Some(MonitorTarget.Index { index: n.to_u64() }) } else { .None },
+        JsonValue.Str { v: s } => .Some(MonitorTarget.Name { name: s.clone() }),
+        _ => .None,
+    }
+}

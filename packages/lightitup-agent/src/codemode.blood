@@ -1,0 +1,322 @@
+/// Confined Psychoscript Code Mode engine (`engine.*`) using native `ps.Host.resolve`
+/// for lazy namespace discovery across all 9 namespaces / 33 methods, Levenshtein
+/// typo suggestions (`<= 3`), erasable TypeScript, CPU/heap watchdogs, and snapshots.
+namespace lightitup.agent
+
+pub struct CodemodeConfig {
+    pub pipe_name: str
+    pub max_eval_ms: u64
+    pub memory_limit_bytes: u64
+}
+
+pub fn codemode_config_default() -> CodemodeConfig needs { lightitup.daemon.IpcHostAbi } {
+    CodemodeConfig {
+        pipe_name: lightitup.daemon.default_pipe_name(),
+        max_eval_ms: 5000u64,
+        memory_limit_bytes: 33_554_432u64,
+    }
+}
+
+pub struct CodemodeOutput {
+    pub result: lightitup.protocol.JsonValue
+    pub logs: Vec<str>
+    pub eval_ms: f64
+}
+
+pub fn codemode_namespaces() -> Vec<str> {
+    ["desktop", "render", "sources", "widgets", "groups", "hotkeys", "policy", "theme", "daemon"]
+}
+
+pub fn codemode_methods(ns: str) -> Option<Vec<str>> {
+    if ns == "desktop" { .Some(["context"]) }
+    else if ns == "render" { .Some(["capabilities"]) }
+    else if ns == "sources" { .Some(["list", "read", "test", "push"]) }
+    else if ns == "widgets" { .Some(["list", "upsert", "stage", "promote", "move", "reload", "rollback", "remove", "inspect", "previewDraft", "previewStates", "action"]) }
+    else if ns == "groups" { .Some(["list", "show", "hide", "toggle", "reload"]) }
+    else if ns == "hotkeys" { .Some(["list", "register", "unregister"]) }
+    else if ns == "policy" { .Some(["get", "set", "approve"]) }
+    else if ns == "theme" { .Some(["get", "set"]) }
+    else if ns == "daemon" { .Some(["status", "editMode"]) }
+    else { .None }
+}
+
+priv fn str_vec_has(items: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Exact Levenshtein edit distance on UTF-8 bytes (case-sensitive).
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let av: Vec<u8> = std.bytes.of_str(a)
+    let bv: Vec<u8> = std.bytes.of_str(b)
+    let ab: [u8] = av.view_of()
+    let bb: [u8] = bv.view_of()
+    let m: u64 = ab.len()
+    let n: u64 = bb.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    let prev: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let cur: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let j: u64 = 0u64
+    while j <= n { prev.push(j); cur.push(0u64); j = j + 1u64 }
+    let i: u64 = 1u64
+    while i <= m {
+        cur[0u64] = i
+        let jj: u64 = 1u64
+        while jj <= n {
+            let cost: u64 = if ab[i - 1u64] == bb[jj - 1u64] { 0u64 } else { 1u64 }
+            let del: u64 = prev[jj] + 1u64
+            let ins: u64 = cur[jj - 1u64] + 1u64
+            let sub: u64 = prev[jj - 1u64] + cost
+            let best: u64 = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            cur[jj] = best
+            jj = jj + 1u64
+        }
+        let k: u64 = 0u64
+        while k <= n { prev[k] = cur[k]; k = k + 1u64 }
+        i = i + 1u64
+    }
+    prev[n]
+}
+
+/// Case-insensitive closest candidate suggestion with distance threshold `<= 3`.
+pub fn suggest_candidate(input: str, candidates: [str]) -> Option<str> {
+    let inp_l: str = a_ascii_lower(input)
+    let best: Option<str> = .None
+    let best_d: u64 = 999u64
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let d: u64 = levenshtein(inp_l.clone(), a_ascii_lower(candidates[i].clone()))
+        if d < best_d {
+            best_d = d
+            best = .Some(candidates[i].clone())
+        }
+        i = i + 1u64
+    }
+    if best_d <= 3u64 { move best } else { .None }
+}
+
+priv fn join_comma(items: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(items[i].clone())
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dispatch_host_call(
+    pipe_name: str,
+    ns: str,
+    method: str,
+    args: lightitup.protocol.JsonValue,
+) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    if ns == "desktop" && method == "context" {
+        return .Ok(build_desktop_context(pipe_name))
+    }
+    if ns == "render" && method == "capabilities" {
+        return .Ok(render_capabilities_json())
+    }
+    if ns == "sources" {
+        if method == "list" {
+            let topics: Vec<lightitup.sources.BuiltinTopicMeta> = lightitup.sources.list_builtin_topics()
+            let arr: Vec<lightitup.protocol.JsonValue> = []
+            let i: u64 = 0u64
+            while i < topics.len() {
+                arr.push(lightitup.protocol.json_object([
+                    ("topic", lightitup.protocol.json_str(topics[i].topic.clone())),
+                    ("description", lightitup.protocol.json_str(topics[i].description.clone())),
+                ]))
+                i = i + 1u64
+            }
+            return .Ok(lightitup.protocol.json_array(move arr))
+        }
+        if method == "read" {
+            let topic: str = match lightitup.protocol.json_as_str(args.clone()) {
+                .Some(s) => s,
+                .None => match lightitup.protocol.json_obj_get(args, "topic") {
+                    .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
+                    .None => "",
+                },
+            }
+            return .Ok(lightitup.protocol.topic_envelope_to_json(lightitup.sources.read_builtin_topic(topic)))
+        }
+        if method == "test" {
+            return match lightitup.protocol.source_spec_from_json(args) {
+                .Ok(spec) => {
+                    let env: lightitup.protocol.TopicEnvelope = match spec {
+                        lightitup.protocol.SourceSpec.Builtin { topic: bt, .. } => lightitup.sources.read_builtin_topic(bt),
+                        lightitup.protocol.SourceSpec.Fs { id, path, parser, query } => lightitup.sources.read_fs_source_with_query(id, path, parser, query, .None),
+                        lightitup.protocol.SourceSpec.Shm { id, name, max_bytes, .. } => lightitup.sources.read_shm_source(id, name, max_bytes),
+                        lightitup.protocol.SourceSpec.Command { id, cmd, parser, .. } => lightitup.sources.run_command_source(id, cmd.view_of(), parser, .None, 5000u64),
+                        lightitup.protocol.SourceSpec.Http { id, url, method: hm, headers, parser, .. } => lightitup.sources.fetch_http_source_with_vault(id, url, hm, headers.view_of(), parser, .None),
+                        _ => lightitup.protocol.TopicEnvelope { topic: "test", status: lightitup.protocol.SourceStatus.Pending, updated_at_ms: 0i64, latency_ms: 0u64, data: lightitup.protocol.json_null(), error: .None },
+                    }
+                    .Ok(lightitup.protocol.topic_envelope_to_json(env))
+                },
+                .Err(e) => .Err(e),
+            }
+        }
+        if method == "push" {
+            return lightitup.daemon.pipe_client_new(pipe_name).call("data.push", args)
+        }
+    }
+    if ns == "widgets" {
+        if method == "previewDraft" { return preview_widget_draft(args) }
+        if method == "previewStates" { return preview_widget_states(args) }
+        let rpc: str = "widget.${method}"
+        return lightitup.daemon.pipe_client_new(pipe_name).call(rpc, args)
+    }
+    if ns == "groups" {
+        return lightitup.daemon.pipe_client_new(pipe_name).call("group.${method}", args)
+    }
+    if ns == "hotkeys" {
+        return lightitup.daemon.pipe_client_new(pipe_name).call("hotkey.${method}", args)
+    }
+    if ns == "policy" {
+        return lightitup.daemon.pipe_client_new(pipe_name).call("policy.${method}", args)
+    }
+    if ns == "theme" {
+        return lightitup.daemon.pipe_client_new(pipe_name).call("theme.${method}", args)
+    }
+    if ns == "daemon" {
+        let rpc: str = if method == "editMode" { "daemon.edit_mode" } else { "daemon.${method}" }
+        return lightitup.daemon.pipe_client_new(pipe_name).call(rpc, args)
+    }
+    .Err("unknown host target ${ns}.${method}")
+}
+
+priv layer CodemodeHost(pipe_name: str): ps.Host needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name != "__host_call" {
+            return ps.Return.Fail { failure: ps.failure("UnknownHostFn", "unknown host fn `${name}`") }
+        }
+        let ns: str = if args.len() > 0u64 { args[0u64].text() ?? "" } else { "" }
+        let method: str = if args.len() > 1u64 { args[1u64].text() ?? "" } else { "" }
+        let args_json: str = if args.len() > 2u64 { args[2u64].text() ?? "{}" } else { "{}" }
+        let parsed_args: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(args_json) {
+            .Ok(v) => move v,
+            .Err(_) => lightitup.protocol.json_empty_object(),
+        }
+        let reply: str = match dispatch_host_call(pipe_name.clone(), ns, method, parsed_args) {
+            .Ok(v) => lightitup.protocol.json_encode(lightitup.protocol.json_object([
+                ("ok", lightitup.protocol.json_bool(true)),
+                ("result", move v),
+            ])),
+            .Err(e) => lightitup.protocol.json_encode(lightitup.protocol.json_object([
+                ("ok", lightitup.protocol.json_bool(false)),
+                ("error", lightitup.protocol.json_str(e)),
+            ])),
+        }
+        ps.Return.Value { value: ps.str(reply) }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved {
+        if ns != "engine" {
+            return ps.Resolved.Missing { failure: ps.failure("UnknownNamespace", "Unknown namespace `${ns}`") }
+        }
+        let all_ns: Vec<str> = codemode_namespaces()
+        if path.len() == 0u64 || (path.len() == 1u64 && (path[0u64] == "help" || path[0u64] == "namespaces")) {
+            return ps.Resolved.Bind { global: "__liup_bridge", member: "namespaces", leading: [] }
+        }
+        let target_ns: str = path[0u64].clone()
+        if !str_vec_has(all_ns.view_of(), target_ns.clone()) {
+            let hint_opt: Option<str> = suggest_candidate(target_ns.clone(), all_ns.view_of())
+            let msg: str = match hint_opt {
+                .Some(h) => "Unknown namespace engine.${target_ns} — did you mean engine.${h}? Available: ${join_comma(all_ns.view_of())}",
+                .None => "Unknown namespace engine.${target_ns}. Available: ${join_comma(all_ns.view_of())}",
+            }
+            return ps.Resolved.Missing { failure: ps.failure("UnknownNamespace", msg) }
+        }
+        let methods: Vec<str> = codemode_methods(target_ns.clone()) ?? []
+        if path.len() == 1u64 || (path.len() == 2u64 && (path[1u64] == "help" || path[1u64] == "methods")) {
+            return ps.Resolved.Bind { global: "__liup_bridge", member: "methods", leading: [ps.str(target_ns)] }
+        }
+        let target_m: str = path[1u64].clone()
+        if !str_vec_has(methods.view_of(), target_m.clone()) {
+            let hint_opt: Option<str> = suggest_candidate(target_m.clone(), methods.view_of())
+            let msg: str = match hint_opt {
+                .Some(h) => "Unknown method engine.${target_ns}.${target_m} — did you mean engine.${target_ns}.${h}? Available: ${join_comma(methods.view_of())}",
+                .None => "Unknown method engine.${target_ns}.${target_m}. Available: ${join_comma(methods.view_of())}",
+            }
+            return ps.Resolved.Missing { failure: ps.failure("UnknownMethod", msg) }
+        }
+        ps.Resolved.Bind {
+            global: "__liup_bridge",
+            member: "invoke",
+            leading: [ps.str(target_ns), ps.str(target_m)],
+        }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv const CODEMODE_PRELUDE_JS: str = "const __SCHEMA = {\n  desktop: [\"context\"],\n  render: [\"capabilities\"],\n  sources: [\"list\", \"read\", \"test\", \"push\"],\n  widgets: [\"list\", \"upsert\", \"stage\", \"promote\", \"move\", \"reload\", \"rollback\", \"remove\", \"inspect\", \"previewDraft\", \"previewStates\", \"action\"],\n  groups: [\"list\", \"show\", \"hide\", \"toggle\", \"reload\"],\n  hotkeys: [\"list\", \"register\", \"unregister\"],\n  policy: [\"get\", \"set\", \"approve\"],\n  theme: [\"get\", \"set\"],\n  daemon: [\"status\", \"editMode\"],\n};\nfunction __levenshtein(a, b) {\n  const m = a.length, n = b.length;\n  const dp = [];\n  for (let i = 0; i <= m; i++) {\n    const row = [];\n    for (let j = 0; j <= n; j++) row.push(0);\n    dp.push(row);\n  }\n  for (let i = 0; i <= m; i++) dp[i][0] = i;\n  for (let j = 0; j <= n; j++) dp[0][j] = j;\n  for (let i = 1; i <= m; i++) {\n    for (let j = 1; j <= n; j++) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);\n    }\n  }\n  return dp[m][n];\n}\nfunction __suggest(input, candidates) {\n  let best = null, bestDist = 999;\n  const low = String(input).toLowerCase();\n  for (const c of candidates) {\n    const d = __levenshtein(low, String(c).toLowerCase());\n    if (d < bestDist) { bestDist = d; best = c; }\n  }\n  return bestDist <= 3 ? best : null;\n}\nglobalThis.__liup_bridge = {\n  namespaces: () => Object.keys(__SCHEMA),\n  methods: (ns) => (__SCHEMA[ns] ? __SCHEMA[ns].slice() : []),\n  invoke: (ns, method, args) => {\n    const raw = __host_call(ns, method, JSON.stringify(args === undefined ? {} : args));\n    const parsed = JSON.parse(raw);\n    if (!parsed.ok) throw new Error(parsed.error || \"host call failed\");\n    return parsed.result;\n  },\n};\n"
+
+/// Executes an agent-authored Code Mode script inside Psychoscript with `engine.*` resolved
+/// natively via `ps.Host.resolve`, erasable TypeScript, and hard CPU/heap limits.
+pub fn execute_codemode(
+    script: str,
+    cfg: CodemodeConfig,
+) -> Result<CodemodeOutput, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let wrapped: str = "${CODEMODE_PRELUDE_JS}\nconst __liup_res = (function() {\n${script}\n})();\nreturn JSON.stringify(__liup_res === undefined ? null : __liup_res);"
+    let lim: ps.Limits = ps.limits_default()
+    lim.timeout_ms = .Some(if cfg.max_eval_ms < 20u64 { 20u64 } else { cfg.max_eval_ms })
+    lim.max_heap_bytes = .Some(if cfg.memory_limit_bytes < 1_048_576u64 { 1_048_576u64 } else { cfg.memory_limit_bytes })
+    lim.max_steps = .Some(20_000_000u64)
+    lim.max_value_depth = .Some(64u64)
+    lim.max_output_bytes = .Some(2_097_152u64)
+
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.typescript = true
+    spec.limits = move lim
+    spec.globals = [
+        ps.Global.Namespace { name: "engine" },
+        ps.Global.HostFn { name: "__host_call" },
+    ]
+
+    let t0: u64 = std.sys.Clock.now()
+    let outcome: ps.Outcome = provide { CodemodeHost(cfg.pipe_name), ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "codemode.ts", code: wrapped })
+    }
+    let t1: u64 = std.sys.Clock.now()
+    let eval_ms: f64 = if t1 > t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+
+    match outcome.result {
+        ps.RunResult.Done { value } => {
+            let res_j: lightitup.protocol.JsonValue = match value.text() {
+                .Some(raw_json) => match lightitup.protocol.json_parse(raw_json) {
+                    .Ok(v) => move v,
+                    .Err(_) => lightitup.protocol.json_str(raw_json),
+                },
+                .None => lightitup.protocol.json_null(),
+            }
+            .Ok(CodemodeOutput {
+                result: move res_j,
+                logs: move outcome.logs,
+                eval_ms,
+            })
+        },
+        ps.RunResult.Failed { error } => .Err("codemode error (${error.kind}): ${error.message}"),
+    }
+}
+
+/// Captures a resumable Psychoscript Code Mode VM snapshot.
+pub fn codemode_snapshot_save(rt: ps.Runtime) -> Result<Vec<u8>, str> {
+    ps.rt_snapshot_to_bytes(rt)
+}
+
+/// Restores a previously saved Psychoscript Code Mode VM snapshot.
+pub fn codemode_snapshot_resume(mut rt: ps.Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+    ps.rt_snapshot_from_bytes(mut rt, bytes)
+}

@@ -1,0 +1,105 @@
+/// FFI bindings (`SourcesHostAbi`) and 15 built-in OS telemetry topics mirroring
+/// `crates/lightitup-sources/src/builtin.rs`.
+namespace lightitup.sources
+
+pub shareable extern service SourcesHostAbi {
+    fn liup_src_now_unix_ms() -> i64 = "liup_src_now_unix_ms"
+    fn liup_src_local_time_json(mut out: [u8]) -> i64 = "liup_src_local_time_json"
+    fn liup_src_read_sensor_json(topic: [u8], mut out: [u8]) -> i64 = "liup_src_read_sensor_json"
+    fn liup_src_exec_builtin_action(op: [u8], args: [u8], mut out: [u8]) -> i64 = "liup_src_exec_builtin_action"
+    fn liup_src_protect_secret(inp: [u8], mut out: [u8]) -> i64 = "liup_src_protect_secret"
+    fn liup_src_unprotect_secret(inp: [u8], mut out: [u8]) -> i64 = "liup_src_unprotect_secret"
+    fn liup_src_read_shm(name: [u8], mut out: [u8]) -> i64 = "liup_src_read_shm"
+    fn liup_src_run_argv(argv_nl: [u8], cwd: [u8], timeout_ms: u64, mut out: [u8]) -> i64 = "liup_src_run_argv"
+    fn liup_src_restrict_file_mode(path: [u8]) -> i32 = "liup_src_restrict_file_mode"
+}
+
+pub fn make_buf(cap: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < cap { b.push(0u8); i = i + 1u64 }
+    move b
+}
+
+pub fn read_src_str(n: i64, buf: [u8]) -> Option<str> {
+    if n < 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    if len > buf.len() { return .None }
+    .Some(std.text.from_utf8_lossy(buf[0u64..len]))
+}
+
+pub fn now_unix_ms() -> i64 needs { SourcesHostAbi } {
+    SourcesHostAbi.liup_src_now_unix_ms()
+}
+
+pub struct BuiltinTopicMeta {
+    pub topic: str
+    pub description: str
+}
+
+pub fn list_builtin_topics() -> Vec<BuiltinTopicMeta> {
+    [
+        BuiltinTopicMeta { topic: "system.time", description: "Local clock time, ISO timestamp, and formatted date/time strings" },
+        BuiltinTopicMeta { topic: "system.cpu", description: "Total CPU usage percentage, core count, and per-core usage" },
+        BuiltinTopicMeta { topic: "system.memory", description: "Physical RAM used/total bytes, GB, and percentage" },
+        BuiltinTopicMeta { topic: "system.disk", description: "Mounted volume free/total GB and disk utilization percentage" },
+        BuiltinTopicMeta { topic: "system.network", description: "Active network interface rx/tx byte counters" },
+        BuiltinTopicMeta { topic: "system.battery", description: "AC power online state, charging status, and battery percentage" },
+        BuiltinTopicMeta { topic: "system.gpu", description: "Primary display adapter name and VRAM usage/budget" },
+        BuiltinTopicMeta { topic: "audio.volume", description: "Master audio volume scalar/percent and mute state" },
+        BuiltinTopicMeta { topic: "audio.fft", description: "Live 16-band audio spectrum energy, peak, and RMS" },
+        BuiltinTopicMeta { topic: "display.brightness", description: "Primary physical monitor brightness percentage" },
+        BuiltinTopicMeta { topic: "media.now_playing", description: "Active media session track title, artist, album, and playback status" },
+        BuiltinTopicMeta { topic: "os.window", description: "Active foreground window handle and title" },
+        BuiltinTopicMeta { topic: "os.recycle_bin", description: "Recycle Bin item count and byte size" },
+        BuiltinTopicMeta { topic: "os.wifi", description: "Connected Wi-Fi SSID, signal strength percentage, and adapter name" },
+        BuiltinTopicMeta { topic: "os.bluetooth", description: "Bluetooth radio presence, paired devices, and active connection count" },
+    ]
+}
+
+pub fn is_builtin_topic(topic: str) -> bool {
+    let items: Vec<BuiltinTopicMeta> = list_builtin_topics()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].topic == topic { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn read_builtin_topic(topic: str) -> lightitup.protocol.TopicEnvelope needs { SourcesHostAbi } {
+    let t0: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let tb: Vec<u8> = std.bytes.of_str(topic)
+    let buf: Vec<u8> = make_buf(8192u64)
+    let n: i64 = SourcesHostAbi.liup_src_read_sensor_json(tb.view_of(), mut buf)
+    let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+    match read_src_str(n, buf.view_of()) {
+        .Some(js) => match lightitup.protocol.json_parse(js) {
+            .Ok(val) => lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Ok,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: move val,
+                error: .None,
+            },
+            .Err(e) => lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Error,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: lightitup.protocol.json_null(),
+                error: .Some("sensor JSON error: ${e}"),
+            },
+        },
+        .None => lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Unavailable,
+            updated_at_ms: t1,
+            latency_ms: lat,
+            data: lightitup.protocol.json_null(),
+            error: .Some("unknown builtin topic `${topic}`"),
+        },
+    }
+}

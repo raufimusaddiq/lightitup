@@ -1,0 +1,259 @@
+/// Conformance tests for typography inheritance, CSS quad expansion, hit regions,
+/// and canonical asset URI confinement mirroring `crates/lightitup-render/tests/layout_assets_conformance.rs`.
+namespace lightitup.render
+
+priv fn find_node_by_key(layout: ComputedLayout, key: str) -> Option<ResolvedNode> {
+    let i: u64 = 0u64
+    while i < layout.nodes.len() {
+        match layout.nodes[i].node.key {
+            .Some(k) => if k == key { return .Some(layout.nodes[i].clone()) },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "layout: typography inherits only when child field is None and does not leak box props" {
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.key = .Some("root")
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 200.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    root.style.color = .Some("#7cf3ff")
+    root.style.font_family = .Some("Inter")
+    root.style.font_size = .Some(42.0f32)
+    root.style.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 700u16 })
+    root.style.letter_spacing = .Some(1.5f32)
+    root.style.line_height = .Some(1.25f32)
+    root.style.text_align = .Some("center")
+    root.style.max_lines = .Some(3u32)
+    root.style.font_variant = .Some("small-caps")
+    root.style.text_shadow = .Some("0 2px 4px rgba(0,0,0,0.8)")
+    root.style.background = .Some("#ff0000")
+    root.style.padding = .Some(lightitup.protocol.SpacingSpec.Uniform { value: 16.0f32 })
+    root.style.border_radius = .Some(12.0f32)
+
+    let label: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    label.kind = lightitup.protocol.NodeKind.Text
+    label.key = .Some("label")
+    label.text = .Some("Hi")
+    root.children.push(move label)
+
+    let layout: ComputedLayout = compute_layout(root, 200.0f32, 100.0f32)
+    let child: ResolvedNode = match find_node_by_key(layout, "label") {
+        .Some(c) => move c,
+        .None => { assert false; return },
+    }
+    assert child.style.color == .Some("#7cf3ff")
+    assert child.style.font_family == .Some("Inter")
+    assert child.style.font_size == .Some(42.0f32)
+    assert child.style.letter_spacing == .Some(1.5f32)
+    assert child.style.line_height == .Some(1.25f32)
+    assert child.style.text_align == .Some("center")
+    assert child.style.max_lines == .Some(3u32)
+    assert child.style.font_variant == .Some("small-caps")
+    assert child.style.text_shadow == .Some("0 2px 4px rgba(0,0,0,0.8)")
+    assert child.style.background is .None
+    assert child.style.padding is .None
+    assert child.style.border_radius is .None
+}
+
+test "layout: child typography overrides parent" {
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 200.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    root.style.color = .Some("#111111")
+    root.style.font_family = .Some("Inter")
+    root.style.font_size = .Some(42.0f32)
+    root.style.max_lines = .Some(9u32)
+    let lbl: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    lbl.kind = lightitup.protocol.NodeKind.Text
+    lbl.text = .Some("Hi")
+    lbl.style.color = .Some("#00ff00")
+    lbl.style.font_family = .Some("Arial")
+    lbl.style.font_size = .Some(12.0f32)
+    lbl.style.max_lines = .Some(1u32)
+    root.children.push(move lbl)
+    let layout: ComputedLayout = compute_layout(root, 200.0f32, 100.0f32)
+    let child: ResolvedNode = layout.nodes[1u64].clone()
+    assert child.style.color == .Some("#00ff00")
+    assert child.style.font_family == .Some("Arial")
+    assert child.style.font_size == .Some(12.0f32)
+    assert child.style.max_lines == .Some(1u32)
+}
+
+priv fn padded_origin(pad_text: str) -> (f32, f32) {
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    root.style.padding = .Some(lightitup.protocol.SpacingSpec.Text { text: pad_text.clone() })
+    let ch: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    ch.key = .Some("child")
+    ch.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 10.0f32 })
+    ch.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 10.0f32 })
+    root.children.push(move ch)
+    let layout: ComputedLayout = compute_layout(root, 100.0f32, 100.0f32)
+    match find_node_by_key(layout, "child") {
+        .Some(n) => (n.x, n.y),
+        .None => (-1.0f32, -1.0f32),
+    }
+}
+
+test "layout: CSS quad expands 1-to-4 values and rejects non-finite quads" {
+    assert padded_origin("3px") == (3.0f32, 3.0f32)
+    assert padded_origin("1px 2px") == (2.0f32, 1.0f32)
+    assert padded_origin("1px 2px 3px") == (2.0f32, 1.0f32)
+    assert padded_origin("1px 2px 3px 4px") == (4.0f32, 1.0f32)
+    let bad: Vec<str> = ["NaN", "inf", "-inf", "1px NaN", "1px 2px inf", "1 px"]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert padded_origin(bad[i].clone()) == (0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+}
+
+test "layout: grid repeat(N, 1fr) and flexbox justify/grow" {
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.class_name = .Some("grid grid-cols-2 gap-2 p-2")
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 224.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    let c0: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    c0.key = .Some("a")
+    c0.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 20.0f32 })
+    let c1: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    c1.key = .Some("b")
+    c1.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 20.0f32 })
+    root.children.push(move c0)
+    root.children.push(move c1)
+    let lay: ComputedLayout = compute_layout(root, 224.0f32, 100.0f32)
+    let a: ResolvedNode = find_node_by_key(lay.clone(), "a") ?? lay.nodes[0u64].clone()
+    let b: ResolvedNode = find_node_by_key(lay, "b") ?? lay.nodes[0u64].clone()
+    assert std.f32.abs(a.width - 100.0f32) < 0.5f32
+    assert std.f32.abs(b.x - 116.0f32) < 0.5f32
+}
+
+priv fn hit_pos(regions: [NodeHitRegion], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < regions.len() {
+        match regions[i].key {
+            .Some(k) => if k == key { return .Some(i) },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "layout: hit regions are positive, drop transparent, keep interactive, preorder" {
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.key = .Some("root")
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 200.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 120.0f32 })
+    root.style.background = .Some("#101010")
+    let f1: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    f1.key = .Some("first"); f1.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 40.0f32 }); f1.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 20.0f32 }); f1.style.background = .Some("#222222")
+    let ghost: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    ghost.key = .Some("ghost"); ghost.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 30.0f32 }); ghost.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 30.0f32 }); ghost.style.background = .Some("#ffffff"); ghost.style.opacity = .Some(0.01f32)
+    let hot: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    hot.kind = lightitup.protocol.NodeKind.Slider; hot.key = .Some("hot"); hot.width = .Some(50.0f32); hot.height = .Some(24.0f32); hot.style.opacity = .Some(0.0f32)
+    let f2: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    f2.key = .Some("second"); f2.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 20.0f32 }); f2.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 20.0f32 }); f2.style.background = .Some("#333333")
+    root.children.push(move f1); root.children.push(move ghost); root.children.push(move hot); root.children.push(move f2)
+    let lay: ComputedLayout = compute_layout(root, 240.0f32, 160.0f32)
+    let regions: Vec<NodeHitRegion> = lay.extract_hit_regions()
+    let i: u64 = 0u64
+    while i < regions.len() {
+        assert regions[i].width > 0.0f32 && regions[i].height > 0.0f32
+        i = i + 1u64
+    }
+    let pr: u64 = hit_pos(regions.view_of(), "root") ?? 999u64
+    let p1: u64 = hit_pos(regions.view_of(), "first") ?? 999u64
+    let ph: u64 = hit_pos(regions.view_of(), "hot") ?? 999u64
+    let p2: u64 = hit_pos(regions.view_of(), "second") ?? 999u64
+    assert pr < p1 && p1 < ph && ph < p2
+    assert hit_pos(regions.view_of(), "ghost") is .None
+}
+
+test "layout: display none is never flagged clipped or zero-sized" {
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    let hid: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    hid.key = .Some("hidden"); hid.style.display = .Some("none")
+    hid.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 500.0f32 })
+    hid.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 500.0f32 })
+    root.children.push(move hid)
+    let lay: ComputedLayout = compute_layout(root, 100.0f32, 100.0f32)
+    let rep: lightitup.protocol.LayoutNodeReport = lay.report.nodes[1u64].clone()
+    assert !rep.clipped && !rep.zero_sized
+}
+
+test "assets: resolve_asset_uri rejects traversal, UNC, and non-asset schemes" {
+    let base: str = "/tmp/liup-fake-bundle"
+    assert resolve_asset_uri("asset://icons/logo.png", .Some(base.clone())).is_ok()
+    assert resolve_asset_uri("asset:///icons/logo.png", .Some(base.clone())).is_ok()
+    assert resolve_asset_uri("data:image/png;base64,AAAA", .None) == .Ok("data:image/png;base64,AAAA")
+    let bad: Vec<str> = [
+        "asset://",
+        "asset:///",
+        "asset:////",
+        "asset://.",
+        "asset://./",
+        "asset://../secret",
+        "asset://../../etc/passwd",
+        "asset://./../../secret",
+        "asset:////server/share/a.png",
+        "asset://%2e%2e/secret",
+        "C:\\Windows\\win.ini",
+        "\\\\server\\share\\a.png",
+        "http://x/a.png",
+        "file:///c:/a.png",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert resolve_asset_uri(bad[i].clone(), .Some(base.clone())).is_err()
+        i = i + 1u64
+    }
+    assert resolve_asset_uri("asset://tex.png", .None).is_err()
+}
+
+test "assets: resolve_widget_assets canonicalizes real bundle files and wipes hostile slots" {
+    provide { RenderHostAbi } {
+        let base: str = "examples/orbital-3d"
+        // Confirm real file under assets/ resolves if present; also check hostile rejections
+        let node: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+        node.kind = lightitup.protocol.NodeKind.Canvas3d
+        let sc: lightitup.protocol.Scene3dSpec = lightitup.protocol.scene3d_default()
+        let m: lightitup.protocol.Mesh3dSpec = lightitup.protocol.mesh3d_default()
+        m.map = .Some("asset://../widget.toml")
+        sc.meshes.push(move m)
+        node.scene3d = .Some(move sc)
+        let diags: Vec<lightitup.protocol.Diagnostic> = resolve_widget_assets(mut node, .Some(base))
+        assert diags.len() >= 1u64
+        assert diags[0u64].code == "asset_path_rejected"
+        assert diags[0u64].source == .Some("mesh:0.map")
+        match node.scene3d {
+            .Some(s2) => assert s2.meshes[0u64].map is .None,
+            .None => assert false,
+        }
+
+        // data: URI passes through and missing base_dir rejects asset://
+        let n2: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+        n2.kind = lightitup.protocol.NodeKind.Canvas3d
+        let sc2: lightitup.protocol.Scene3dSpec = lightitup.protocol.scene3d_default()
+        let m2: lightitup.protocol.Mesh3dSpec = lightitup.protocol.mesh3d_default()
+        m2.map = .Some("data:image/png;base64,AAAA")
+        sc2.meshes.push(move m2)
+        let env: lightitup.protocol.Environment3dSpec = lightitup.protocol.environment3d_default()
+        env.map = .Some("asset://missing.hdr")
+        sc2.environment = .Some(move env)
+        n2.scene3d = .Some(move sc2)
+        let d2: Vec<lightitup.protocol.Diagnostic> = resolve_widget_assets(mut n2, .None)
+        assert d2.len() == 1u64 && d2[0u64].code == "asset_path_rejected"
+        assert d2[0u64].source == .Some("environment.map")
+        match n2.scene3d {
+            .Some(s3) => assert s3.meshes[0u64].map == .Some("data:image/png;base64,AAAA"),
+            .None => assert false,
+        }
+    }
+}

@@ -1,0 +1,414 @@
+/// Tier 1 JS/TSX widget runtime powered by `anomalyco/psychoscript` with erasable TypeScript,
+/// warm session pooling, hooks (`useState`, `usePersistedState`, `useSource`, `useTheme`,
+/// `useConfig`, `useAction`, `useFrame`), event dispatch, and CPU/heap watchdogs.
+namespace lightitup.runtime
+
+pub struct JsWidgetState {
+    pub ephemeral: lightitup.protocol.JsonValue
+    pub persisted: lightitup.protocol.JsonValue
+}
+
+pub fn js_widget_state_default() -> JsWidgetState {
+    JsWidgetState {
+        ephemeral: lightitup.protocol.json_empty_object(),
+        persisted: lightitup.protocol.json_empty_object(),
+    }
+}
+
+pub struct QueuedAction {
+    pub action: str
+    pub args: lightitup.protocol.JsonValue
+}
+
+pub struct JsRenderConfig {
+    pub entry_name: str
+    pub timeout_ms: u64
+    pub memory_limit_bytes: u64
+}
+
+pub fn js_render_config_default() -> JsRenderConfig {
+    JsRenderConfig {
+        entry_name: "src/widget.tsx",
+        timeout_ms: 500u64,
+        memory_limit_bytes: 16_777_216u64,
+    }
+}
+
+pub struct JsRenderOutput {
+    pub tree: lightitup.protocol.WidgetNode
+    pub console_logs: Vec<str>
+    pub js_memory_bytes: u64
+    pub eval_ms: f64
+    pub state: JsWidgetState
+    pub queued_actions: Vec<QueuedAction>
+}
+
+priv fn make_vm_limits(cfg: JsRenderConfig) -> ps.VmLimits {
+    let lim: ps.VmLimits = ps.diag_limits_default()
+    lim.has_timeout_ms = true
+    lim.timeout_ms = if cfg.timeout_ms < 10u64 { 10u64 } else { cfg.timeout_ms }
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = if cfg.memory_limit_bytes < 1_048_576u64 { 1_048_576u64 } else { cfg.memory_limit_bytes }
+    lim.has_max_steps = true
+    lim.max_steps = 10_000_000u64
+    lim.has_max_output_bytes = true
+    lim.max_output_bytes = 2_097_152u64
+    lim.has_max_result_bytes = true
+    lim.max_result_bytes = 4_194_304u64
+    lim.max_value_depth = 64u32
+    move lim
+}
+
+priv fn sources_to_json(sources: [(str, lightitup.protocol.JsonValue)]) -> lightitup.protocol.JsonValue {
+    let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < sources.len() {
+        entries.push((sources[i].0.clone(), sources[i].1.clone()))
+        i = i + 1u64
+    }
+    lightitup.protocol.json_object(move entries)
+}
+
+priv fn frame_to_json(frame_opt: Option<lightitup.protocol.Frame3dInfo>) -> lightitup.protocol.JsonValue {
+    match frame_opt {
+        .Some(f) => lightitup.protocol.json_object([
+            ("time", lightitup.protocol.json_float(f.time.to_f64())),
+            ("dt", lightitup.protocol.json_float(f.dt.to_f64())),
+            ("index", lightitup.protocol.json_int(f.index.to_i64())),
+        ]),
+        .None => lightitup.protocol.json_object([
+            ("time", lightitup.protocol.json_float(0.0)),
+            ("dt", lightitup.protocol.json_float(0.0)),
+            ("index", lightitup.protocol.json_int(0i64)),
+        ]),
+    }
+}
+
+priv fn state_to_json(st: JsWidgetState) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("ephemeral", st.ephemeral.clone()),
+        ("persisted", st.persisted.clone()),
+    ])
+}
+
+priv fn parse_render_envelope(raw_json_val: str, extra_logs: [str], eval_ms: f64) -> Result<JsRenderOutput, str> {
+    let outer: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw_json_val) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("widget runtime returned invalid JSON: ${e}"),
+    }
+    let inner_s: str = match lightitup.protocol.json_as_str(outer.clone()) {
+        .Some(s) => s,
+        .None => lightitup.protocol.json_encode(outer),
+    }
+    let env: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(inner_s) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("widget render payload invalid JSON: ${e}"),
+    }
+    let tree_val: lightitup.protocol.JsonValue = match lightitup.protocol.json_obj_get(env.clone(), "tree") {
+        .Some(t) => move t,
+        .None => return .Err("widget render payload missing `tree`"),
+    }
+    let tree: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_from_json(tree_val)
+
+    let logs: Vec<str> = []
+    let li: u64 = 0u64
+    while li < extra_logs.len() { logs.push(extra_logs[li].clone()); li = li + 1u64 }
+    if lightitup.protocol.json_obj_get(env.clone(), "logs") is .Some(lv) {
+        if lightitup.protocol.json_as_array(lv) is .Some(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                match lightitup.protocol.json_as_str(arr[i].clone()) {
+                    .Some(s) => logs.push(s),
+                    .None => logs.push(lightitup.protocol.json_encode(arr[i].clone())),
+                }
+                i = i + 1u64
+            }
+        }
+    }
+
+    let next_state: JsWidgetState = js_widget_state_default()
+    if lightitup.protocol.json_obj_get(env.clone(), "state") is .Some(sv) {
+        if lightitup.protocol.json_obj_get(sv.clone(), "ephemeral") is .Some(ep) {
+            next_state.ephemeral = move ep
+        }
+        if lightitup.protocol.json_obj_get(sv, "persisted") is .Some(pe) {
+            next_state.persisted = move pe
+        }
+    }
+
+    let queued: Vec<QueuedAction> = []
+    if lightitup.protocol.json_obj_get(env, "actions") is .Some(av) {
+        if lightitup.protocol.json_as_array(av) is .Some(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                let item: lightitup.protocol.JsonValue = arr[i].clone()
+                let act_id: str = match lightitup.protocol.json_obj_get(item.clone(), "action") {
+                    .Some(a) => lightitup.protocol.json_as_str(a) ?? "",
+                    .None => "",
+                }
+                let act_args: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(item, "args") ?? lightitup.protocol.json_empty_object()
+                if act_id.len() > 0u64 {
+                    queued.push(QueuedAction { action: act_id, args: move act_args })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+
+    .Ok(JsRenderOutput {
+        tree,
+        console_logs: move logs,
+        js_memory_bytes: 0u64,
+        eval_ms,
+        state: move next_state,
+        queued_actions: move queued,
+    })
+}
+
+priv fn build_session_bundle(transpiled: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("const globalThis = {};\n")
+    b.push_str(prelude_js())
+    b.push_str("\nconst useSource = globalThis.useSource;\nconst useTheme = globalThis.useTheme;\nconst useConfig = globalThis.useConfig;\nconst useState = globalThis.useState;\nconst usePersistedState = globalThis.usePersistedState;\nconst useEffect = globalThis.useEffect;\nconst useAction = globalThis.useAction;\nconst __Frag = globalThis.__Frag;\nconst __h = globalThis.__h;\n")
+    b.push_str(transpiled)
+    b.push_str(";\n({ render: globalThis.__lightitup_render_stateful, dispatch: globalThis.__lightitup_dispatch });\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fnv1a_hash(s: str) -> u64 {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    h
+}
+
+pub struct JsSessionEntry {
+    pub widget_id: str
+    pub source_hash: u64
+    pub rt: ps.Runtime
+}
+
+pub struct JsWidgetPool {
+    pub entries: Vec<JsSessionEntry>
+}
+
+pub fn js_widget_pool_new() -> JsWidgetPool {
+    JsWidgetPool { entries: [] }
+}
+
+priv fn start_session_rt(transpiled: str, cfg: JsRenderConfig) -> Result<ps.Runtime, str> needs { std.sys.Clock } {
+    let rt: ps.Runtime = ps.rt_new()
+    ps.rt_set_typescript(mut rt, true)
+    if ps.rt_set_limits(mut rt, make_vm_limits(cfg)) is .Some(err) {
+        return .Err("invalid Psychoscript limits: ${err}")
+    }
+    let bundle: str = build_session_bundle(transpiled)
+    let start_res: ps.OutcomeData = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        ps.rt_session_start(mut rt, bundle)
+    }
+    if !start_res.ok {
+        return .Err("JS widget load failed: ${start_res.error.message}")
+    }
+    .Ok(move rt)
+}
+
+priv fn run_session_render(
+    mut rt: ps.Runtime,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    state: JsWidgetState,
+    frame_opt: Option<lightitup.protocol.Frame3dInfo>,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    let args: lightitup.protocol.JsonValue = lightitup.protocol.json_array([
+        sources_to_json(sources),
+        theme.clone(),
+        widget_config.clone(),
+        state_to_json(state),
+        frame_to_json(frame_opt),
+    ])
+    let args_json: str = lightitup.protocol.json_encode(args)
+    let t0_ns: u64 = std.sys.Clock.now()
+    let out: ps.OutcomeData = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        ps.rt_session_call(mut rt, "render", args_json)
+    }
+    let t1_ns: u64 = std.sys.Clock.now()
+    let eval_ms: f64 = if t1_ns > t0_ns { (t1_ns - t0_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+    if !out.ok {
+        return .Err("JS widget render failed: ${out.error.message}")
+    }
+    parse_render_envelope(out.value_json, out.logs.view_of(), eval_ms)
+}
+
+priv fn run_session_dispatch(
+    mut rt: ps.Runtime,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    state: JsWidgetState,
+    cb_id: str,
+    payload: lightitup.protocol.JsonValue,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    let args: lightitup.protocol.JsonValue = lightitup.protocol.json_array([
+        sources_to_json(sources),
+        theme.clone(),
+        widget_config.clone(),
+        state_to_json(state),
+        lightitup.protocol.json_str(cb_id.clone()),
+        payload.clone(),
+    ])
+    let args_json: str = lightitup.protocol.json_encode(args)
+    let t0_ns: u64 = std.sys.Clock.now()
+    let out: ps.OutcomeData = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        ps.rt_session_call(mut rt, "dispatch", args_json)
+    }
+    let t1_ns: u64 = std.sys.Clock.now()
+    let eval_ms: f64 = if t1_ns > t0_ns { (t1_ns - t0_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+    if !out.ok {
+        return .Err("JS widget dispatch failed: ${out.error.message}")
+    }
+    parse_render_envelope(out.value_json, out.logs.view_of(), eval_ms)
+}
+
+pub fn render_pretranspiled_js_widget_stateful_frame(
+    transpiled: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    state: JsWidgetState,
+    frame_opt: Option<lightitup.protocol.Frame3dInfo>,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    let rt: ps.Runtime = match start_session_rt(transpiled, cfg) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e),
+    }
+    run_session_render(mut rt, sources, theme, widget_config, state, frame_opt)
+}
+
+pub fn render_pretranspiled_js_widget_stateful(
+    transpiled: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    state: JsWidgetState,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    render_pretranspiled_js_widget_stateful_frame(transpiled, sources, theme, widget_config, state, .None, cfg)
+}
+
+pub fn render_pretranspiled_js_widget(
+    transpiled: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    render_pretranspiled_js_widget_stateful(transpiled, sources, theme, widget_config, js_widget_state_default(), cfg)
+}
+
+pub fn render_js_widget_with_frame(
+    source_code: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    frame_opt: Option<lightitup.protocol.Frame3dInfo>,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    let transpiled: str = match transpile_tsx(source_code, cfg.entry_name.clone()) {
+        .Ok(js) => move js,
+        .Err(e) => return .Err(e),
+    }
+    render_pretranspiled_js_widget_stateful_frame(transpiled, sources, theme, widget_config, js_widget_state_default(), frame_opt, cfg)
+}
+
+pub fn render_js_widget(
+    source_code: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    render_js_widget_with_frame(source_code, sources, theme, widget_config, .None, cfg)
+}
+
+pub fn dispatch_js_event(
+    transpiled: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    state: JsWidgetState,
+    cb_id: str,
+    payload: lightitup.protocol.JsonValue,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    let rt: ps.Runtime = match start_session_rt(transpiled, cfg) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e),
+    }
+    run_session_dispatch(mut rt, sources, theme, widget_config, state, cb_id, payload)
+}
+
+/// Renders using a warm pooled Psychoscript session keyed by `(widget_id, source_hash)`.
+pub fn JsWidgetPool.render(
+    mut pool: JsWidgetPool,
+    widget_id: str,
+    transpiled: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    widget_config: lightitup.protocol.JsonValue,
+    state: JsWidgetState,
+    frame_opt: Option<lightitup.protocol.Frame3dInfo>,
+    cfg: JsRenderConfig,
+) -> Result<JsRenderOutput, str> needs { std.sys.Clock } {
+    let h: u64 = fnv1a_hash(transpiled.clone())
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < pool.entries.len() {
+        if pool.entries[i].widget_id == widget_id {
+            if pool.entries[i].source_hash == h {
+                found_idx = .Some(i)
+            } else {
+                match start_session_rt(transpiled.clone(), cfg.clone()) {
+                    .Ok(new_rt) => {
+                        pool.entries[i].source_hash = h
+                        pool.entries[i].rt = move new_rt
+                        found_idx = .Some(i)
+                    },
+                    .Err(e) => return .Err(e),
+                }
+            }
+            break
+        }
+        i = i + 1u64
+    }
+    match found_idx {
+        .Some(idx) => run_session_render(mut pool.entries[idx].rt, sources, theme, widget_config, state, frame_opt),
+        .None => {
+            let new_rt: ps.Runtime = match start_session_rt(transpiled, cfg) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err(e),
+            }
+            let pos: u64 = pool.entries.len()
+            pool.entries.push(JsSessionEntry { widget_id: widget_id.clone(), source_hash: h, rt: move new_rt })
+            run_session_render(mut pool.entries[pos].rt, sources, theme, widget_config, state, frame_opt)
+        },
+    }
+}
+
+pub fn JsWidgetPool.evict(mut pool: JsWidgetPool, widget_id: str) {
+    let kept: Vec<JsSessionEntry> = []
+    let i: u64 = 0u64
+    while i < pool.entries.len() {
+        if pool.entries[i].widget_id != widget_id {
+            kept.push(pool.entries[i].clone())
+        }
+        i = i + 1u64
+    }
+    pool.entries = move kept
+}

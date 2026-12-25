@@ -1,0 +1,461 @@
+/// Pure-Blood procedural 3D geometry builders (all 10 primitives + build_custom + wireframe_indices)
+/// mirroring `crates/lightitup-render/src/wgpu_3d/geometry.rs`.
+namespace lightitup.render
+
+@derive(Copy)
+pub struct Vertex3d {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+}
+
+pub struct Geometry {
+    pub vertices: Vec<Vertex3d>
+    pub indices: Vec<u32>
+}
+
+pub fn geometry_aabb(g: Geometry) -> Aabb {
+    let box_b: Aabb = aabb_empty()
+    let i: u64 = 0u64
+    while i < g.vertices.len() {
+        box_b = aabb_grow(box_b, g.vertices[i].pos)
+        i = i + 1u64
+    }
+    box_b
+}
+
+pub fn wireframe_indices(indices: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(indices.len() * 2u64)
+    let i: u64 = 0u64
+    while i + 2u64 < indices.len() {
+        let a: u32 = indices[i]
+        let b: u32 = indices[i + 1u64]
+        let c: u32 = indices[i + 2u64]
+        out.push(a); out.push(b)
+        out.push(b); out.push(c)
+        out.push(c); out.push(a)
+        i = i + 3u64
+    }
+    move out
+}
+
+pub fn build_custom(spec: lightitup.protocol.Geometry3dSpec) -> Result<Geometry, str> {
+    let n_verts: u64 = spec.positions.len() / 3u64
+    if n_verts == 0u64 || spec.positions.len() % 3u64 != 0u64 {
+        return .Err("geometry positions must be a non-empty multiple of 3")
+    }
+    let has_normals: bool = spec.normals.len() == spec.positions.len()
+    let has_uvs: bool = spec.uvs.len() == n_verts * 2u64
+    let verts: Vec<Vertex3d> = Vec.with_capacity<Vertex3d>(n_verts)
+    let i: u64 = 0u64
+    while i < n_verts {
+        let pos: [f32; 3] = [spec.positions[i * 3u64], spec.positions[i * 3u64 + 1u64], spec.positions[i * 3u64 + 2u64]]
+        let normal: [f32; 3] = if has_normals {
+            norm3([spec.normals[i * 3u64], spec.normals[i * 3u64 + 1u64], spec.normals[i * 3u64 + 2u64]])
+        } else {
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+        let uv: [f32; 2] = if has_uvs {
+            [spec.uvs[i * 2u64], spec.uvs[i * 2u64 + 1u64]]
+        } else {
+            [0.0f32, 0.0f32]
+        }
+        verts.push(Vertex3d { pos, normal, uv })
+        i = i + 1u64
+    }
+    let indices: Vec<u32> = if spec.indices.len() > 0u64 {
+        let idxs: Vec<u32> = Vec.with_capacity<u32>(spec.indices.len())
+        let k: u64 = 0u64
+        while k < spec.indices.len() {
+            if spec.indices[k].to_u64() >= n_verts {
+                return .Err("geometry index out of bounds")
+            }
+            idxs.push(spec.indices[k])
+            k = k + 1u64
+        }
+        move idxs
+    } else {
+        let idxs: Vec<u32> = Vec.with_capacity<u32>(n_verts)
+        let k: u64 = 0u64
+        while k < n_verts { idxs.push(k.to_u32()); k = k + 1u64 }
+        move idxs
+    }
+    if !has_normals {
+        recompute_normals(mut verts, indices.view_of())
+    }
+    .Ok(Geometry { vertices: move verts, indices: move indices })
+}
+
+pub fn recompute_normals(mut verts: Vec<Vertex3d>, indices: [u32]) {
+    let i: u64 = 0u64
+    while i < verts.len() {
+        verts[i].normal = [0.0f32, 0.0f32, 0.0f32]
+        i = i + 1u64
+    }
+    let t: u64 = 0u64
+    while t + 2u64 < indices.len() {
+        let ia: u64 = indices[t].to_u64()
+        let ib: u64 = indices[t + 1u64].to_u64()
+        let ic: u64 = indices[t + 2u64].to_u64()
+        if ia < verts.len() && ib < verts.len() && ic < verts.len() {
+            let e1: [f32; 3] = sub3(verts[ib].pos, verts[ia].pos)
+            let e2: [f32; 3] = sub3(verts[ic].pos, verts[ia].pos)
+            let fn_v: [f32; 3] = cross3(e1, e2)
+            verts[ia].normal = add3(verts[ia].normal, fn_v)
+            verts[ib].normal = add3(verts[ib].normal, fn_v)
+            verts[ic].normal = add3(verts[ic].normal, fn_v)
+        }
+        t = t + 3u64
+    }
+    let j: u64 = 0u64
+    while j < verts.len() {
+        verts[j].normal = norm3(verts[j].normal)
+        j = j + 1u64
+    }
+}
+
+priv fn push_quad(mut idx: Vec<u32>, base: u32) {
+    idx.push(base); idx.push(base + 1u32); idx.push(base + 2u32)
+    idx.push(base); idx.push(base + 2u32); idx.push(base + 3u32)
+}
+
+pub fn build_box(w: f32, h: f32, d: f32) -> Geometry {
+    let hx: f32 = w * 0.5f32
+    let hy: f32 = h * 0.5f32
+    let hz: f32 = d * 0.5f32
+    let v: Vec<Vertex3d> = Vec.with_capacity<Vertex3d>(24u64)
+    let ix: Vec<u32> = Vec.with_capacity<u32>(36u64)
+    // +Z
+    v.push(Vertex3d { pos: [-hx, -hy, hz], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, -hy, hz], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, hy, hz], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32] })
+    v.push(Vertex3d { pos: [-hx, hy, hz], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] })
+    push_quad(mut ix, 0u32)
+    // -Z
+    v.push(Vertex3d { pos: [hx, -hy, -hz], normal: [0.0f32, 0.0f32, -1.0f32], uv: [0.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [-hx, -hy, -hz], normal: [0.0f32, 0.0f32, -1.0f32], uv: [1.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [-hx, hy, -hz], normal: [0.0f32, 0.0f32, -1.0f32], uv: [1.0f32, 0.0f32] })
+    v.push(Vertex3d { pos: [hx, hy, -hz], normal: [0.0f32, 0.0f32, -1.0f32], uv: [0.0f32, 0.0f32] })
+    push_quad(mut ix, 4u32)
+    // +X
+    v.push(Vertex3d { pos: [hx, -hy, hz], normal: [1.0f32, 0.0f32, 0.0f32], uv: [0.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, -hy, -hz], normal: [1.0f32, 0.0f32, 0.0f32], uv: [1.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, hy, -hz], normal: [1.0f32, 0.0f32, 0.0f32], uv: [1.0f32, 0.0f32] })
+    v.push(Vertex3d { pos: [hx, hy, hz], normal: [1.0f32, 0.0f32, 0.0f32], uv: [0.0f32, 0.0f32] })
+    push_quad(mut ix, 8u32)
+    // -X
+    v.push(Vertex3d { pos: [-hx, -hy, -hz], normal: [-1.0f32, 0.0f32, 0.0f32], uv: [0.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [-hx, -hy, hz], normal: [-1.0f32, 0.0f32, 0.0f32], uv: [1.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [-hx, hy, hz], normal: [-1.0f32, 0.0f32, 0.0f32], uv: [1.0f32, 0.0f32] })
+    v.push(Vertex3d { pos: [-hx, hy, -hz], normal: [-1.0f32, 0.0f32, 0.0f32], uv: [0.0f32, 0.0f32] })
+    push_quad(mut ix, 12u32)
+    // +Y
+    v.push(Vertex3d { pos: [-hx, hy, hz], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, hy, hz], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, hy, -hz], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 0.0f32] })
+    v.push(Vertex3d { pos: [-hx, hy, -hz], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 0.0f32] })
+    push_quad(mut ix, 16u32)
+    // -Y
+    v.push(Vertex3d { pos: [-hx, -hy, -hz], normal: [0.0f32, -1.0f32, 0.0f32], uv: [0.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, -hy, -hz], normal: [0.0f32, -1.0f32, 0.0f32], uv: [1.0f32, 1.0f32] })
+    v.push(Vertex3d { pos: [hx, -hy, hz], normal: [0.0f32, -1.0f32, 0.0f32], uv: [1.0f32, 0.0f32] })
+    v.push(Vertex3d { pos: [-hx, -hy, hz], normal: [0.0f32, -1.0f32, 0.0f32], uv: [0.0f32, 0.0f32] })
+    push_quad(mut ix, 20u32)
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_sphere(radius: f32, segs_in: u32) -> Geometry {
+    let segs: u32 = if segs_in < 6u32 { 6u32 } else if segs_in > 96u32 { 96u32 } else { segs_in }
+    let rings: u32 = segs / 2u32 + 2u32
+    let v: Vec<Vertex3d> = []
+    let ix: Vec<u32> = []
+    let y: u32 = 0u32
+    while y <= rings {
+        let vf: f32 = y.to_f32() / rings.to_f32()
+        let phi: f32 = vf * std.f32.PI
+        let sy: f32 = std.f32.cos(phi)
+        let sr: f32 = std.f32.sin(phi)
+        let x: u32 = 0u32
+        while x <= segs {
+            let uf: f32 = x.to_f32() / segs.to_f32()
+            let th: f32 = uf * 2.0f32 * std.f32.PI
+            let nx: f32 = sr * std.f32.cos(th)
+            let nz: f32 = sr * std.f32.sin(th)
+            v.push(Vertex3d { pos: [nx * radius, sy * radius, nz * radius], normal: [nx, sy, nz], uv: [uf, vf] })
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let stride: u32 = segs + 1u32
+    let r: u32 = 0u32
+    while r < rings {
+        let c: u32 = 0u32
+        while c < segs {
+            let a: u32 = r * stride + c
+            let b: u32 = a + stride
+            ix.push(a); ix.push(b); ix.push(a + 1u32)
+            ix.push(b); ix.push(b + 1u32); ix.push(a + 1u32)
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_cylinder(radius_top: f32, radius_bot: f32, height: f32, segs_in: u32) -> Geometry {
+    let segs: u32 = if segs_in < 6u32 { 6u32 } else if segs_in > 96u32 { 96u32 } else { segs_in }
+    let hy: f32 = height * 0.5f32
+    let v: Vec<Vertex3d> = []
+    let ix: Vec<u32> = []
+    let slope: f32 = if height > 1.0e-5f32 { (radius_bot - radius_top) / height } else { 0.0f32 }
+    let i: u32 = 0u32
+    while i <= segs {
+        let u: f32 = i.to_f32() / segs.to_f32()
+        let th: f32 = u * 2.0f32 * std.f32.PI
+        let ct: f32 = std.f32.cos(th)
+        let st: f32 = std.f32.sin(th)
+        let n: [f32; 3] = norm3([ct, slope, st])
+        v.push(Vertex3d { pos: [ct * radius_top, hy, st * radius_top], normal: n, uv: [u, 0.0f32] })
+        v.push(Vertex3d { pos: [ct * radius_bot, -hy, st * radius_bot], normal: n, uv: [u, 1.0f32] })
+        i = i + 1u32
+    }
+    let j: u32 = 0u32
+    while j < segs {
+        let a: u32 = j * 2u32
+        ix.push(a); ix.push(a + 1u32); ix.push(a + 2u32)
+        ix.push(a + 1u32); ix.push(a + 3u32); ix.push(a + 2u32)
+        j = j + 1u32
+    }
+    // Top cap
+    if radius_top > 1.0e-5f32 {
+        let tc: u32 = v.len().to_u32()
+        v.push(Vertex3d { pos: [0.0f32, hy, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.5f32, 0.5f32] })
+        let k: u32 = 0u32
+        while k <= segs {
+            let th: f32 = (k.to_f32() / segs.to_f32()) * 2.0f32 * std.f32.PI
+            let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+            v.push(Vertex3d { pos: [ct * radius_top, hy, st * radius_top], normal: [0.0f32, 1.0f32, 0.0f32], uv: [ct * 0.5f32 + 0.5f32, st * 0.5f32 + 0.5f32] })
+            k = k + 1u32
+        }
+        let m: u32 = 0u32
+        while m < segs {
+            ix.push(tc); ix.push(tc + 1u32 + m + 1u32); ix.push(tc + 1u32 + m)
+            m = m + 1u32
+        }
+    }
+    // Bottom cap
+    if radius_bot > 1.0e-5f32 {
+        let bc: u32 = v.len().to_u32()
+        v.push(Vertex3d { pos: [0.0f32, -hy, 0.0f32], normal: [0.0f32, -1.0f32, 0.0f32], uv: [0.5f32, 0.5f32] })
+        let k: u32 = 0u32
+        while k <= segs {
+            let th: f32 = (k.to_f32() / segs.to_f32()) * 2.0f32 * std.f32.PI
+            let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+            v.push(Vertex3d { pos: [ct * radius_bot, -hy, st * radius_bot], normal: [0.0f32, -1.0f32, 0.0f32], uv: [ct * 0.5f32 + 0.5f32, st * 0.5f32 + 0.5f32] })
+            k = k + 1u32
+        }
+        let m: u32 = 0u32
+        while m < segs {
+            ix.push(bc); ix.push(bc + 1u32 + m); ix.push(bc + 1u32 + m + 1u32)
+            m = m + 1u32
+        }
+    }
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_torus(major_r: f32, tube_r: f32, radial_segs: u32, tubular_segs: u32) -> Geometry {
+    let rs: u32 = if radial_segs < 6u32 { 6u32 } else if radial_segs > 64u32 { 64u32 } else { radial_segs }
+    let ts: u32 = if tubular_segs < 8u32 { 8u32 } else if tubular_segs > 96u32 { 96u32 } else { tubular_segs }
+    let v: Vec<Vertex3d> = []
+    let ix: Vec<u32> = []
+    let i: u32 = 0u32
+    while i <= ts {
+        let u: f32 = i.to_f32() / ts.to_f32()
+        let phi: f32 = u * 2.0f32 * std.f32.PI
+        let cp: f32 = std.f32.cos(phi); let sp: f32 = std.f32.sin(phi)
+        let j: u32 = 0u32
+        while j <= rs {
+            let vf: f32 = j.to_f32() / rs.to_f32()
+            let th: f32 = vf * 2.0f32 * std.f32.PI
+            let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+            let rr: f32 = major_r + tube_r * ct
+            v.push(Vertex3d {
+                pos: [rr * cp, tube_r * st, rr * sp],
+                normal: [ct * cp, st, ct * sp],
+                uv: [u, vf],
+            })
+            j = j + 1u32
+        }
+        i = i + 1u32
+    }
+    let stride: u32 = rs + 1u32
+    let a: u32 = 0u32
+    while a < ts {
+        let b: u32 = 0u32
+        while b < rs {
+            let p0: u32 = a * stride + b
+            let p1: u32 = p0 + stride
+            ix.push(p0); ix.push(p1); ix.push(p0 + 1u32)
+            ix.push(p1); ix.push(p1 + 1u32); ix.push(p0 + 1u32)
+            b = b + 1u32
+        }
+        a = a + 1u32
+    }
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_plane(w: f32, h: f32) -> Geometry {
+    let hx: f32 = w * 0.5f32
+    let hy: f32 = h * 0.5f32
+    let v: Vec<Vertex3d> = [
+        Vertex3d { pos: [-hx, -hy, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32] },
+        Vertex3d { pos: [hx, -hy, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32] },
+        Vertex3d { pos: [hx, hy, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32] },
+        Vertex3d { pos: [-hx, hy, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] },
+    ]
+    Geometry { vertices: move v, indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] }
+}
+
+pub fn build_ring(inner_r: f32, outer_r: f32, segs_in: u32) -> Geometry {
+    let segs: u32 = if segs_in < 8u32 { 8u32 } else if segs_in > 96u32 { 96u32 } else { segs_in }
+    let v: Vec<Vertex3d> = []
+    let ix: Vec<u32> = []
+    let i: u32 = 0u32
+    while i <= segs {
+        let th: f32 = (i.to_f32() / segs.to_f32()) * 2.0f32 * std.f32.PI
+        let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+        v.push(Vertex3d { pos: [ct * inner_r, 0.0f32, st * inner_r], normal: [0.0f32, 1.0f32, 0.0f32], uv: [i.to_f32() / segs.to_f32(), 0.0f32] })
+        v.push(Vertex3d { pos: [ct * outer_r, 0.0f32, st * outer_r], normal: [0.0f32, 1.0f32, 0.0f32], uv: [i.to_f32() / segs.to_f32(), 1.0f32] })
+        i = i + 1u32
+    }
+    let j: u32 = 0u32
+    while j < segs {
+        let a: u32 = j * 2u32
+        ix.push(a); ix.push(a + 2u32); ix.push(a + 1u32)
+        ix.push(a + 1u32); ix.push(a + 2u32); ix.push(a + 3u32)
+        j = j + 1u32
+    }
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_capsule(radius: f32, height: f32, segs_in: u32) -> Geometry {
+    // Capsule approximated smoothly by sphere-capped cylinder
+    let segs: u32 = if segs_in < 8u32 { 8u32 } else if segs_in > 64u32 { 64u32 } else { segs_in }
+    let half_h: f32 = height * 0.5f32
+    let rings_cap: u32 = segs / 4u32 + 2u32
+    let total_rings: u32 = rings_cap * 2u32 + 1u32
+    let v: Vec<Vertex3d> = []
+    let ix: Vec<u32> = []
+    let r: u32 = 0u32
+    while r <= total_rings {
+        let (y_off, phi): (f32, f32) = if r <= rings_cap {
+            (half_h, (r.to_f32() / rings_cap.to_f32()) * std.f32.PI * 0.5f32)
+        } else {
+            (-half_h, std.f32.PI * 0.5f32 + ((r - rings_cap - 1u32).to_f32() / rings_cap.to_f32()) * std.f32.PI * 0.5f32)
+        }
+        let ny: f32 = std.f32.cos(phi)
+        let nr: f32 = std.f32.sin(phi)
+        let c: u32 = 0u32
+        while c <= segs {
+            let u: f32 = c.to_f32() / segs.to_f32()
+            let th: f32 = u * 2.0f32 * std.f32.PI
+            let nx: f32 = nr * std.f32.cos(th)
+            let nz: f32 = nr * std.f32.sin(th)
+            v.push(Vertex3d { pos: [nx * radius, y_off + ny * radius, nz * radius], normal: [nx, ny, nz], uv: [u, r.to_f32() / total_rings.to_f32()] })
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    let stride: u32 = segs + 1u32
+    let rr: u32 = 0u32
+    while rr < total_rings {
+        let cc: u32 = 0u32
+        while cc < segs {
+            let a: u32 = rr * stride + cc
+            let b: u32 = a + stride
+            ix.push(a); ix.push(b); ix.push(a + 1u32)
+            ix.push(b); ix.push(b + 1u32); ix.push(a + 1u32)
+            cc = cc + 1u32
+        }
+        rr = rr + 1u32
+    }
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_icosahedron(radius: f32) -> Geometry {
+    let t: f32 = (1.0f32 + std.f32.sqrt(5.0f32)) * 0.5f32
+    let raw: Vec<[f32; 3]> = [
+        [-1.0f32, t, 0.0f32], [1.0f32, t, 0.0f32], [-1.0f32, -t, 0.0f32], [1.0f32, -t, 0.0f32],
+        [0.0f32, -1.0f32, t], [0.0f32, 1.0f32, t], [0.0f32, -1.0f32, -t], [0.0f32, 1.0f32, -t],
+        [t, 0.0f32, -1.0f32], [t, 0.0f32, 1.0f32], [-t, 0.0f32, -1.0f32], [-t, 0.0f32, 1.0f32],
+    ]
+    let v: Vec<Vertex3d> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let n: [f32; 3] = norm3(raw[i])
+        v.push(Vertex3d { pos: scale3(n, radius), normal: n, uv: [0.5f32, 0.5f32] })
+        i = i + 1u64
+    }
+    let ix: Vec<u32> = [
+        0u32, 11u32, 5u32,  0u32, 5u32, 1u32,   0u32, 1u32, 7u32,   0u32, 7u32, 10u32,  0u32, 10u32, 11u32,
+        1u32, 5u32, 9u32,   5u32, 11u32, 4u32,  11u32, 10u32, 2u32, 10u32, 7u32, 6u32,  7u32, 1u32, 8u32,
+        3u32, 9u32, 4u32,   3u32, 4u32, 2u32,   3u32, 2u32, 6u32,   3u32, 6u32, 8u32,   3u32, 8u32, 9u32,
+        4u32, 9u32, 5u32,   2u32, 4u32, 11u32,  6u32, 2u32, 10u32,  8u32, 6u32, 7u32,   9u32, 8u32, 1u32,
+    ]
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_grid(size: f32, divs_in: u32) -> Geometry {
+    let divs: u32 = if divs_in < 1u32 { 1u32 } else if divs_in > 64u32 { 64u32 } else { divs_in }
+    let half: f32 = size * 0.5f32
+    let v: Vec<Vertex3d> = []
+    let ix: Vec<u32> = []
+    let i: u32 = 0u32
+    while i <= divs {
+        let f: f32 = i.to_f32() / divs.to_f32()
+        let p: f32 = -half + f * size
+        let base: u32 = v.len().to_u32()
+        v.push(Vertex3d { pos: [p, 0.0f32, -half], normal: [0.0f32, 1.0f32, 0.0f32], uv: [f, 0.0f32] })
+        v.push(Vertex3d { pos: [p, 0.0f32, half], normal: [0.0f32, 1.0f32, 0.0f32], uv: [f, 1.0f32] })
+        v.push(Vertex3d { pos: [-half, 0.0f32, p], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, f] })
+        v.push(Vertex3d { pos: [half, 0.0f32, p], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, f] })
+        ix.push(base); ix.push(base + 1u32)
+        ix.push(base + 2u32); ix.push(base + 3u32)
+        i = i + 1u32
+    }
+    Geometry { vertices: move v, indices: move ix }
+}
+
+pub fn build_primitive(m: lightitup.protocol.Mesh3dSpec) -> Geometry {
+    match m.model {
+        .Some(uri) => match decode_data_uri_bytes(uri.clone()) {
+            .Some(raw) => match load_gltf_bytes(raw.view_of()) {
+                .Ok(asset) => if asset.meshes.len() > 0u64 {
+                    return asset.meshes[0u64].geometry.clone()
+                },
+                .Err(_) => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match m.geometry {
+        .Some(custom) => match build_custom(custom.clone()) {
+            .Ok(g) => return move g,
+            .Err(_) => {},
+        },
+        .None => {},
+    }
+    let p: str = ascii_lower(m.primitive.clone())
+    let segs: u32 = m.segments ?? 24u32
+    if p == "sphere" || p == "orb" { build_sphere(m.radius ?? 0.5f32, segs) }
+    else if p == "cylinder" { build_cylinder(m.radius ?? 0.5f32, m.radius ?? 0.5f32, m.height ?? 1.0f32, segs) }
+    else if p == "cone" { build_cylinder(0.0f32, m.radius ?? 0.5f32, m.height ?? 1.0f32, segs) }
+    else if p == "torus" { build_torus(m.radius ?? 0.5f32, m.tube ?? 0.16f32, segs / 2u32 + 6u32, segs) }
+    else if p == "plane" || p == "quad" { build_plane(m.width ?? 1.0f32, m.height ?? 1.0f32) }
+    else if p == "capsule" { build_capsule(m.radius ?? 0.35f32, m.height ?? 0.7f32, segs) }
+    else if p == "ring" { build_ring(m.inner_radius ?? 0.3f32, m.radius ?? 0.6f32, segs) }
+    else if p == "icosahedron" || p == "octahedron" { build_icosahedron(m.radius ?? 0.5f32) }
+    else if p == "grid" { build_grid(m.width ?? 4.0f32, m.segments ?? 8u32) }
+    else { build_box(m.width ?? 1.0f32, m.height ?? 1.0f32, m.depth ?? 1.0f32) }
+}

@@ -1,0 +1,185 @@
+/// Persistent atomic daemon state (`state.json`) and widget revision snapshots.
+namespace lightitup.daemon
+
+pub const MAX_REVISIONS_PER_WIDGET: u64 = 20u64
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        let t: str = d_trim(local)
+        if t.len() > 0u64 { return "${t}/LightItUp" }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let t: str = d_trim(xdg)
+        if t.len() > 0u64 { return "${t}/lightitup" }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t: str = d_trim(home)
+        if t.len() > 0u64 { return "${t}/.local/share/lightitup" }
+    }
+    ".lightitup"
+}
+
+pub struct PersistedWidget {
+    pub id: str
+    pub dir: str
+    pub x: i32
+    pub y: i32
+    pub layer: lightitup.protocol.WindowLayer
+    pub click_through: lightitup.protocol.ClickThroughMode
+    pub backdrop: lightitup.protocol.BackdropMode
+    pub scale: f32
+    pub locked: bool
+    pub persisted_state: lightitup.protocol.JsonValue
+}
+
+pub struct DaemonPersistedState {
+    pub version: u32
+    pub theme: lightitup.protocol.JsonValue
+    pub policy_mode: SecurityPolicyMode
+    pub approved_grants: Vec<(str, Vec<str>)>
+    pub widgets: Vec<PersistedWidget>
+}
+
+pub fn daemon_persisted_state_default() -> DaemonPersistedState {
+    DaemonPersistedState {
+        version: 1u32,
+        theme: lightitup.protocol.json_empty_object(),
+        policy_mode: SecurityPolicyMode.Balanced,
+        approved_grants: [],
+        widgets: [],
+    }
+}
+
+pub struct WidgetRevision {
+    pub revision: u64
+    pub saved_at_ms: i64
+    pub manifest_toml: str
+    pub entry_source: str
+    pub x: i32
+    pub y: i32
+    pub layer: lightitup.protocol.WindowLayer
+    pub click_through: lightitup.protocol.ClickThroughMode
+    pub backdrop: lightitup.protocol.BackdropMode
+}
+
+pub fn daemon_state_to_json(st: DaemonPersistedState) -> lightitup.protocol.JsonValue {
+    let grant_entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let gi: u64 = 0u64
+    while gi < st.approved_grants.len() {
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let j: u64 = 0u64
+        while j < st.approved_grants[gi].1.len() {
+            arr.push(lightitup.protocol.json_str(st.approved_grants[gi].1[j].clone()))
+            j = j + 1u64
+        }
+        grant_entries.push((st.approved_grants[gi].0.clone(), lightitup.protocol.json_array(move arr)))
+        gi = gi + 1u64
+    }
+    let w_arr: Vec<lightitup.protocol.JsonValue> = []
+    let wi: u64 = 0u64
+    while wi < st.widgets.len() {
+        let w: PersistedWidget = st.widgets[wi].clone()
+        w_arr.push(lightitup.protocol.json_object([
+            ("id", lightitup.protocol.json_str(w.id)),
+            ("dir", lightitup.protocol.json_str(w.dir)),
+            ("x", lightitup.protocol.json_int(w.x.to_i64())),
+            ("y", lightitup.protocol.json_int(w.y.to_i64())),
+            ("layer", lightitup.protocol.json_str(lightitup.protocol.window_layer_to_str(w.layer))),
+            ("clickThrough", lightitup.protocol.json_str(lightitup.protocol.click_through_to_str(w.click_through))),
+            ("backdrop", lightitup.protocol.json_str(lightitup.protocol.backdrop_to_str(w.backdrop))),
+            ("scale", lightitup.protocol.json_float(w.scale.to_f64())),
+            ("locked", lightitup.protocol.json_bool(w.locked)),
+            ("persistedState", w.persisted_state),
+        ]))
+        wi = wi + 1u64
+    }
+    lightitup.protocol.json_object([
+        ("version", lightitup.protocol.json_int(st.version.to_i64())),
+        ("theme", st.theme.clone()),
+        ("policyMode", lightitup.protocol.json_str(policy_mode_to_str(st.policy_mode))),
+        ("approvedGrants", lightitup.protocol.json_object(move grant_entries)),
+        ("widgets", lightitup.protocol.json_array(move w_arr)),
+    ])
+}
+
+pub fn daemon_state_load(data_dir: str) -> DaemonPersistedState needs { std.sys.Fs } {
+    let path: str = "${data_dir}/state.json"
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let raw: str = match raw_opt {
+        .Some(r) => r,
+        .None => return daemon_persisted_state_default(),
+    }
+    let val: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw) {
+        .Ok(v) => move v,
+        .Err(_) => return daemon_persisted_state_default(),
+    }
+    let st: DaemonPersistedState = daemon_persisted_state_default()
+    if lightitup.protocol.json_obj_get(val.clone(), "theme") is .Some(t) { st.theme = move t }
+    if lightitup.protocol.json_obj_get(val.clone(), "policyMode") is .Some(pm) {
+        if lightitup.protocol.json_as_str(pm) is .Some(s) {
+            if policy_mode_from_str(s) is .Ok(m) { st.policy_mode = m }
+        }
+    }
+    if lightitup.protocol.json_obj_get(val.clone(), "approvedGrants") is .Some(gv) {
+        if lightitup.protocol.json_as_object(gv) is .Some(entries) {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let caps: Vec<str> = []
+                if lightitup.protocol.json_as_array(entries[i].1.clone()) is .Some(arr) {
+                    let j: u64 = 0u64
+                    while j < arr.len() {
+                        if lightitup.protocol.json_as_str(arr[j].clone()) is .Some(cs) { caps.push(cs) }
+                        j = j + 1u64
+                    }
+                }
+                st.approved_grants.push((entries[i].0.clone(), move caps))
+                i = i + 1u64
+            }
+        }
+    }
+    if lightitup.protocol.json_obj_get(val, "widgets") is .Some(wv) {
+        if lightitup.protocol.json_as_array(wv) is .Some(arr) {
+            let i: u64 = 0u64
+            while i < arr.len() {
+                let item: lightitup.protocol.JsonValue = arr[i].clone()
+                let id: str = match lightitup.protocol.json_obj_get(item.clone(), "id") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "", .None => "" }
+                let dir: str = match lightitup.protocol.json_obj_get(item.clone(), "dir") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "", .None => "" }
+                if id.len() > 0u64 && dir.len() > 0u64 {
+                    let x: i32 = match lightitup.protocol.json_obj_get(item.clone(), "x") { .Some(v) => (lightitup.protocol.json_as_i64(v) ?? 0i64).to_i32(), .None => 0i32 }
+                    let y: i32 = match lightitup.protocol.json_obj_get(item.clone(), "y") { .Some(v) => (lightitup.protocol.json_as_i64(v) ?? 0i64).to_i32(), .None => 0i32 }
+                    let layer_s: str = match lightitup.protocol.json_obj_get(item.clone(), "layer") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "desktop", .None => "desktop" }
+                    let ct_s: str = match lightitup.protocol.json_obj_get(item.clone(), "clickThrough") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "transparent", .None => "transparent" }
+                    let bd_s: str = match lightitup.protocol.json_obj_get(item.clone(), "backdrop") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "none", .None => "none" }
+                    let scale: f32 = match lightitup.protocol.json_obj_get(item.clone(), "scale") { .Some(v) => lightitup.protocol.json_as_f32(v) ?? 1.0f32, .None => 1.0f32 }
+                    let locked: bool = match lightitup.protocol.json_obj_get(item.clone(), "locked") { .Some(v) => lightitup.protocol.json_as_bool(v) ?? false, .None => false }
+                    let ps_val: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(item, "persistedState") ?? lightitup.protocol.json_empty_object()
+                    st.widgets.push(PersistedWidget {
+                        id, dir, x, y,
+                        layer: match lightitup.protocol.window_layer_from_str(layer_s) { .Ok(v) => v, .Err(_) => lightitup.protocol.WindowLayer.Desktop },
+                        click_through: match lightitup.protocol.click_through_from_str(ct_s) { .Ok(v) => v, .Err(_) => lightitup.protocol.ClickThroughMode.Transparent },
+                        backdrop: match lightitup.protocol.backdrop_from_str(bd_s) { .Ok(v) => v, .Err(_) => lightitup.protocol.BackdropMode.None },
+                        scale, locked, persisted_state: move ps_val,
+                    })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    move st
+}
+
+pub fn daemon_state_save(st: DaemonPersistedState, data_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(data_dir.clone())
+    let path: str = "${data_dir}/state.json"
+    let tmp: str = "${data_dir}/state.json.tmp"
+    let text: str = lightitup.protocol.json_encode_pretty(daemon_state_to_json(st))
+    let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text))
+    if w_res is .Err(_) {
+        return .Err("failed to write `${tmp}`")
+    }
+    let r_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, path.clone())
+    match r_res {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("failed to atomically rename state to `${path}`"),
+    }
+}

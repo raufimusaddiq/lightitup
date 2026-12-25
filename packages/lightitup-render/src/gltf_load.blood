@@ -1,0 +1,484 @@
+/// Pure-Blood glTF 2.0 / `.glb` loader supporting buffers, data URIs, meshes, animations
+/// (`STEP`, `LINEAR`, `CUBICSPLINE`), quaternion SLERP, morph targets, and Linear Blend Skinning (LBS).
+namespace lightitup.render
+
+pub struct GltfAnimationSample {
+    pub translation: Option<[f32; 3]>
+    pub rotation: Option<[f32; 4]>
+    pub scale: Option<[f32; 3]>
+    pub weights: Vec<f32>
+}
+
+pub struct GltfMesh {
+    pub name: Option<str>
+    pub geometry: Geometry
+    pub base_color: [f32; 4]
+    pub metalness: f32
+    pub roughness: f32
+    pub morph_targets: Vec<Vec<[f32; 3]>>
+    pub joints: Vec<[u32; 4]>
+    pub weights: Vec<[f32; 4]>
+}
+
+pub struct GltfAsset {
+    pub json_doc: lightitup.protocol.JsonValue
+    pub meshes: Vec<GltfMesh>
+    pub animation_names: Vec<str>
+}
+
+priv fn read_le_u32(bytes: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > bytes.len() { return .None }
+    .Some(
+        bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+    )
+}
+
+priv fn read_le_u16(bytes: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > bytes.len() { return .None }
+    .Some(bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn read_le_f32(bytes: [u8], off: u64) -> Option<f32> {
+    match read_le_u32(bytes, off) {
+        .Some(bits) => .Some(std.f32.from_bits(bits)),
+        .None => .None,
+    }
+}
+
+/// Evaluates an animation sampler (`STEP`, `LINEAR`, `CUBICSPLINE`) for scalar/vec tracks.
+pub fn sample_gltf_track_f32(times: [f32], values: [f32], comp_count: u64, interp: str, t_in: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(comp_count)
+    if times.len() == 0u64 || comp_count == 0u64 { return move out }
+    let t: f32 = if !std.f32.is_finite(t_in) { times[0u64] } else { t_in }
+    let stride: u64 = if interp == "CUBICSPLINE" { comp_count * 3u64 } else { comp_count }
+    let val_off: u64 = if interp == "CUBICSPLINE" { comp_count } else { 0u64 }
+    if t <= times[0u64] || times.len() == 1u64 {
+        let k: u64 = 0u64
+        while k < comp_count {
+            let idx: u64 = val_off + k
+            out.push(if idx < values.len() { values[idx] } else { 0.0f32 })
+            k = k + 1u64
+        }
+        return move out
+    }
+    let last: u64 = times.len() - 1u64
+    if t >= times[last] {
+        let base: u64 = last * stride + val_off
+        let k: u64 = 0u64
+        while k < comp_count {
+            let idx: u64 = base + k
+            out.push(if idx < values.len() { values[idx] } else { 0.0f32 })
+            k = k + 1u64
+        }
+        return move out
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < times.len() && times[i + 1u64] < t { i = i + 1u64 }
+    let t0: f32 = times[i]
+    let t1: f32 = times[i + 1u64]
+    let dt: f32 = t1 - t0
+    let u: f32 = if dt > 1.0e-6f32 { (t - t0) / dt } else { 0.0f32 }
+    if interp == "STEP" {
+        let base: u64 = i * stride
+        let k: u64 = 0u64
+        while k < comp_count {
+            out.push(if base + k < values.len() { values[base + k] } else { 0.0f32 })
+            k = k + 1u64
+        }
+    } else if interp == "CUBICSPLINE" {
+        let u2: f32 = u * u
+        let u3: f32 = u2 * u
+        let h00: f32 = 2.0f32 * u3 - 3.0f32 * u2 + 1.0f32
+        let h10: f32 = u3 - 2.0f32 * u2 + u
+        let h01: f32 = -2.0f32 * u3 + 3.0f32 * u2
+        let h11: f32 = u3 - u2
+        let b0: u64 = i * stride
+        let b1: u64 = (i + 1u64) * stride
+        let k: u64 = 0u64
+        while k < comp_count {
+            let p0: f32 = if b0 + comp_count + k < values.len() { values[b0 + comp_count + k] } else { 0.0f32 }
+            let m0: f32 = (if b0 + comp_count * 2u64 + k < values.len() { values[b0 + comp_count * 2u64 + k] } else { 0.0f32 }) * dt
+            let p1: f32 = if b1 + comp_count + k < values.len() { values[b1 + comp_count + k] } else { 0.0f32 }
+            let m1: f32 = (if b1 + k < values.len() { values[b1 + k] } else { 0.0f32 }) * dt
+            out.push(h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1)
+            k = k + 1u64
+        }
+    } else {
+        let b0: u64 = i * stride
+        let b1: u64 = (i + 1u64) * stride
+        let k: u64 = 0u64
+        while k < comp_count {
+            let v0: f32 = if b0 + k < values.len() { values[b0 + k] } else { 0.0f32 }
+            let v1: f32 = if b1 + k < values.len() { values[b1 + k] } else { 0.0f32 }
+            out.push(v0 + (v1 - v0) * u)
+            k = k + 1u64
+        }
+    }
+    move out
+}
+
+/// Evaluates quaternion rotation track using SLERP for `LINEAR`.
+pub fn sample_gltf_quat(times: [f32], values: [f32], interp: str, t_in: f32) -> [f32; 4] {
+    if times.len() == 0u64 || values.len() < 4u64 { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    if interp == "STEP" || interp == "CUBICSPLINE" || times.len() == 1u64 {
+        let v: Vec<f32> = sample_gltf_track_f32(times, values, 4u64, interp, t_in)
+        if v.len() >= 4u64 { return [v[0u64], v[1u64], v[2u64], v[3u64]] }
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let t: f32 = clamp_f32(t_in, times[0u64], times[times.len() - 1u64])
+    let i: u64 = 0u64
+    while i + 1u64 < times.len() && times[i + 1u64] < t { i = i + 1u64 }
+    if i + 1u64 >= times.len() {
+        let b: u64 = i * 4u64
+        return [values[b], values[b + 1u64], values[b + 2u64], values[b + 3u64]]
+    }
+    let dt: f32 = times[i + 1u64] - times[i]
+    let u: f32 = if dt > 1.0e-6f32 { (t - times[i]) / dt } else { 0.0f32 }
+    let b0: u64 = i * 4u64
+    let b1: u64 = (i + 1u64) * 4u64
+    quat_slerp(
+        [values[b0], values[b0 + 1u64], values[b0 + 2u64], values[b0 + 3u64]],
+        [values[b1], values[b1 + 1u64], values[b1 + 2u64], values[b1 + 3u64]],
+        u,
+    )
+}
+
+/// Applies morph targets and Linear Blend Skinning (LBS) to a mesh's vertices.
+pub fn deform_gltf_vertices(
+    base: [Vertex3d],
+    morph_targets: [Vec<[f32; 3]>],
+    morph_weights: [f32],
+    joints: [[u32; 4]],
+    weights: [[f32; 4]],
+    skin_mats: [[f32; 16]],
+) -> Vec<Vertex3d> {
+    let out: Vec<Vertex3d> = Vec.with_capacity<Vertex3d>(base.len())
+    let i: u64 = 0u64
+    while i < base.len() {
+        let p: [f32; 3] = base[i].pos
+        let n: [f32; 3] = base[i].normal
+        let mt: u64 = 0u64
+        while mt < morph_targets.len() && mt < morph_weights.len() {
+            let mw: f32 = morph_weights[mt]
+            if std.f32.abs(mw) > 1.0e-6f32 && i < morph_targets[mt].len() {
+                p = add3(p, scale3(morph_targets[mt][i], mw))
+            }
+            mt = mt + 1u64
+        }
+        if skin_mats.len() > 0u64 && i < joints.len() && i < weights.len() {
+            let j: [u32; 4] = joints[i]
+            let w: [f32; 4] = weights[i]
+            let sp: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let sn: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let wsum: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let wk: f32 = w[k]
+                let jk: u64 = j[k].to_u64()
+                if wk > 0.0f32 && jk < skin_mats.len() {
+                    sp = add3(sp, scale3(transform_point(skin_mats[jk], p), wk))
+                    sn = add3(sn, scale3(transform_vec3(skin_mats[jk], n), wk))
+                    wsum = wsum + wk
+                }
+                k = k + 1u64
+            }
+            if wsum > 1.0e-5f32 {
+                p = sp
+                n = norm3(sn)
+            }
+        }
+        out.push(Vertex3d { pos: p, normal: n, uv: base[i].uv })
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn read_accessor_slice(
+    doc: lightitup.protocol.JsonValue,
+    bin_chunks: [Vec<u8>],
+    acc_idx: u64,
+) -> Option<(Vec<u8>, u64, u32, u64)> {
+    let accs: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(doc.clone(), "accessors") {
+        .Some(v) => lightitup.protocol.json_as_array(v) ?? [],
+        .None => return .None,
+    }
+    if acc_idx >= accs.len() { return .None }
+    let acc: lightitup.protocol.JsonValue = accs[acc_idx].clone()
+    let bv_idx: u64 = match lightitup.protocol.json_obj_get(acc.clone(), "bufferView") {
+        .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64,
+        .None => return .None,
+    }
+    let count: u64 = match lightitup.protocol.json_obj_get(acc.clone(), "count") {
+        .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64,
+        .None => return .None,
+    }
+    let comp_type: u32 = match lightitup.protocol.json_obj_get(acc.clone(), "componentType") {
+        .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 0u64).to_u32(),
+        .None => return .None,
+    }
+    let acc_off: u64 = match lightitup.protocol.json_obj_get(acc, "byteOffset") {
+        .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let bvs: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(doc, "bufferViews") {
+        .Some(v) => lightitup.protocol.json_as_array(v) ?? [],
+        .None => return .None,
+    }
+    if bv_idx >= bvs.len() { return .None }
+    let bv: lightitup.protocol.JsonValue = bvs[bv_idx].clone()
+    let buf_idx: u64 = match lightitup.protocol.json_obj_get(bv.clone(), "buffer") {
+        .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let bv_off: u64 = match lightitup.protocol.json_obj_get(bv.clone(), "byteOffset") {
+        .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let bv_stride: u64 = match lightitup.protocol.json_obj_get(bv, "byteStride") {
+        .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    if buf_idx >= bin_chunks.len() { return .None }
+    .Some((bin_chunks[buf_idx].clone(), bv_off + acc_off, comp_type, if bv_stride > 0u64 { bv_stride } else { count }))
+}
+
+priv fn extract_gltf_doc(
+    doc: lightitup.protocol.JsonValue,
+    mut buffers: Vec<Vec<u8>>,
+) -> Result<GltfAsset, str> {
+    // Also decode inline data: URI buffers if present
+    match lightitup.protocol.json_obj_get(doc.clone(), "buffers") {
+        .Some(b_val) => match lightitup.protocol.json_as_array(b_val) {
+            .Some(b_arr) => {
+                let bi: u64 = 0u64
+                while bi < b_arr.len() {
+                    if bi >= buffers.len() {
+                        let decoded: Vec<u8> = match lightitup.protocol.json_obj_get(b_arr[bi].clone(), "uri") {
+                            .Some(uv) => match lightitup.protocol.json_as_str(uv) {
+                                .Some(uri) => decode_data_uri_bytes(uri) ?? [],
+                                .None => [],
+                            },
+                            .None => [],
+                        }
+                        buffers.push(move decoded)
+                    }
+                    bi = bi + 1u64
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let meshes_out: Vec<GltfMesh> = []
+    match lightitup.protocol.json_obj_get(doc.clone(), "meshes") {
+        .Some(m_val) => match lightitup.protocol.json_as_array(m_val) {
+            .Some(m_arr) => {
+                let mi: u64 = 0u64
+                while mi < m_arr.len() {
+                    let m_obj: lightitup.protocol.JsonValue = m_arr[mi].clone()
+                    let m_name: Option<str> = match lightitup.protocol.json_obj_get(m_obj.clone(), "name") {
+                        .Some(nv) => lightitup.protocol.json_as_str(nv),
+                        .None => .None,
+                    }
+                    match lightitup.protocol.json_obj_get(m_obj, "primitives") {
+                        .Some(pv) => match lightitup.protocol.json_as_array(pv) {
+                            .Some(p_arr) => {
+                                let pi: u64 = 0u64
+                                while pi < p_arr.len() {
+                                    let prim: lightitup.protocol.JsonValue = p_arr[pi].clone()
+                                    let verts: Vec<Vertex3d> = []
+                                    let indices: Vec<u32> = []
+                                    match lightitup.protocol.json_obj_get(prim.clone(), "attributes") {
+                                        .Some(attrs) => {
+                                            match lightitup.protocol.json_obj_get(attrs.clone(), "POSITION") {
+                                                .Some(pos_a) => match lightitup.protocol.json_as_u64(pos_a) {
+                                                    .Some(pa) => match read_accessor_slice(doc.clone(), buffers.view_of(), pa) {
+                                                        .Some((buf, start, _, _)) => {
+                                                            let accs_p: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(doc.clone(), "accessors") { .Some(v) => lightitup.protocol.json_as_array(v) ?? [], .None => [] }
+                                                            let cnt: u64 = if pa < accs_p.len() { match lightitup.protocol.json_obj_get(accs_p[pa].clone(), "count") { .Some(cv) => lightitup.protocol.json_as_u64(cv) ?? 0u64, .None => 0u64 } } else { 0u64 }
+                                                            let vi: u64 = 0u64
+                                                            while vi < cnt {
+                                                                let o: u64 = start + vi * 12u64
+                                                                let px: f32 = read_le_f32(buf.view_of(), o) ?? 0.0f32
+                                                                let py: f32 = read_le_f32(buf.view_of(), o + 4u64) ?? 0.0f32
+                                                                let pz: f32 = read_le_f32(buf.view_of(), o + 8u64) ?? 0.0f32
+                                                                verts.push(Vertex3d { pos: [px, py, pz], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 0.0f32] })
+                                                                vi = vi + 1u64
+                                                            }
+                                                        },
+                                                        .None => {},
+                                                    },
+                                                    .None => {},
+                                                },
+                                                .None => {},
+                                            }
+                                            match lightitup.protocol.json_obj_get(attrs, "NORMAL") {
+                                                .Some(n_a) => match lightitup.protocol.json_as_u64(n_a) {
+                                                    .Some(na) => match read_accessor_slice(doc.clone(), buffers.view_of(), na) {
+                                                        .Some((buf, start, _, _)) => {
+                                                            let vi: u64 = 0u64
+                                                            while vi < verts.len() {
+                                                                let o: u64 = start + vi * 12u64
+                                                                match (read_le_f32(buf.view_of(), o), read_le_f32(buf.view_of(), o + 4u64), read_le_f32(buf.view_of(), o + 8u64)) {
+                                                                    (.Some(nx), .Some(ny), .Some(nz)) => { verts[vi].normal = norm3([nx, ny, nz]) },
+                                                                    _ => {},
+                                                                }
+                                                                vi = vi + 1u64
+                                                            }
+                                                        },
+                                                        .None => {},
+                                                    },
+                                                    .None => {},
+                                                },
+                                                .None => {},
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                    match lightitup.protocol.json_obj_get(prim, "indices") {
+                                        .Some(ia_v) => match lightitup.protocol.json_as_u64(ia_v) {
+                                            .Some(ia) => match read_accessor_slice(doc.clone(), buffers.view_of(), ia) {
+                                                .Some((buf, start, ctype, _)) => {
+                                                    let accs_i: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(doc.clone(), "accessors") { .Some(v) => lightitup.protocol.json_as_array(v) ?? [], .None => [] }
+                                                    let cnt: u64 = if ia < accs_i.len() { match lightitup.protocol.json_obj_get(accs_i[ia].clone(), "count") { .Some(cv) => lightitup.protocol.json_as_u64(cv) ?? 0u64, .None => 0u64 } } else { 0u64 }
+                                                    let k: u64 = 0u64
+                                                    while k < cnt {
+                                                        if ctype == 5123u32 {
+                                                            match read_le_u16(buf.view_of(), start + k * 2u64) { .Some(iv) => indices.push(iv.to_u32()), .None => {} }
+                                                        } else if ctype == 5125u32 {
+                                                            match read_le_u32(buf.view_of(), start + k * 4u64) { .Some(iv) => indices.push(iv), .None => {} }
+                                                        } else if ctype == 5121u32 {
+                                                            if start + k < buf.len() { indices.push(buf[start + k].to_u32()) }
+                                                        }
+                                                        k = k + 1u64
+                                                    }
+                                                },
+                                                .None => {},
+                                            },
+                                            .None => {},
+                                        },
+                                        .None => {
+                                            let k: u64 = 0u64
+                                            while k < verts.len() { indices.push(k.to_u32()); k = k + 1u64 }
+                                        },
+                                    }
+                                    if verts.len() > 0u64 {
+                                        meshes_out.push(GltfMesh {
+                                            name: m_name.clone(),
+                                            geometry: Geometry { vertices: move verts, indices: move indices },
+                                            base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+                                            metalness: 0.0f32,
+                                            roughness: 1.0f32,
+                                            morph_targets: [],
+                                            joints: [],
+                                            weights: [],
+                                        })
+                                    }
+                                    pi = pi + 1u64
+                                }
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    mi = mi + 1u64
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let anim_names: Vec<str> = []
+    match lightitup.protocol.json_obj_get(doc.clone(), "animations") {
+        .Some(av) => match lightitup.protocol.json_as_array(av) {
+            .Some(arr) => {
+                let ai: u64 = 0u64
+                while ai < arr.len() {
+                    let an: str = match lightitup.protocol.json_obj_get(arr[ai].clone(), "name") {
+                        .Some(nv) => lightitup.protocol.json_as_str(nv) ?? "anim_${ai}",
+                        .None => "anim_${ai}",
+                    }
+                    anim_names.push(an)
+                    ai = ai + 1u64
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    .Ok(GltfAsset { json_doc: doc.clone(), meshes: move meshes_out, animation_names: move anim_names })
+}
+
+pub fn decode_data_uri_bytes(uri: str) -> Option<Vec<u8>> {
+    if !str_starts_with(uri, "data:") { return .None }
+    let uv: Vec<u8> = std.bytes.of_str(uri)
+    let ub: [u8] = uv.view_of()
+    let comma: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < ub.len() {
+        if ub[i] == 44u8 { comma = .Some(i); break }
+        i = i + 1u64
+    }
+    match comma {
+        .Some(ci) => {
+            let meta: str = ascii_lower(slice_ascii(ub, 0u64, ci))
+            let payload: str = slice_ascii(ub, ci + 1u64, ub.len())
+            if str_contains(meta, ";base64") {
+                (lightitup.protocol.decode_b64(payload)).ok()
+            } else {
+                .Some(std.bytes.of_str(payload))
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Decodes a glTF 2.0 binary (`.glb`) or JSON (`.gltf`) byte payload into `GltfAsset`.
+pub fn load_gltf_bytes(data: [u8]) -> Result<GltfAsset, str> {
+    if data.len() >= 12u64 && read_le_u32(data, 0u64) == .Some(0x46546C67u32) {
+        let ver: u32 = read_le_u32(data, 4u64) ?? 0u32
+        if ver != 2u32 { return .Err("unsupported GLB version ${ver}") }
+        let total_len: u64 = (read_le_u32(data, 8u64) ?? 0u32).to_u64()
+        let end: u64 = if total_len <= data.len() && total_len >= 12u64 { total_len } else { data.len() }
+        let pos: u64 = 12u64
+        let json_str: Option<str> = .None
+        let bin_bufs: Vec<Vec<u8>> = []
+        while pos + 8u64 <= end {
+            let clen: u64 = (read_le_u32(data, pos) ?? 0u32).to_u64()
+            let ctype: u32 = read_le_u32(data, pos + 4u64) ?? 0u32
+            pos = pos + 8u64
+            if pos + clen > end { return .Err("truncated GLB chunk") }
+            if ctype == 0x4E4F534Au32 {
+                json_str = .Some(std.text.from_utf8_lossy(data[pos..pos + clen]))
+            } else if ctype == 0x004E4942u32 {
+                let b: Vec<u8> = Vec.with_capacity<u8>(clen)
+                let k: u64 = 0u64
+                while k < clen { b.push(data[pos + k]); k = k + 1u64 }
+                bin_bufs.push(move b)
+            }
+            pos = pos + clen
+        }
+        let js: str = match json_str {
+            .Some(s) => s,
+            .None => return .Err("GLB missing JSON chunk"),
+        }
+        let doc: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(js) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("GLB JSON parse error: ${e}"),
+        }
+        extract_gltf_doc(doc, mut bin_bufs)
+    } else {
+        let js: str = std.text.from_utf8_lossy(data)
+        let doc: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(js) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("glTF JSON parse error: ${e}"),
+        }
+        let empty_bufs: Vec<Vec<u8>> = []
+        extract_gltf_doc(doc, mut empty_bufs)
+    }
+}

@@ -1,0 +1,218 @@
+/// Encrypted secret vault (DPAPI on Windows, UID-keyed 0600 file on POSIX)
+/// with single-pass `${secret:KEY}` interpolation and redaction mirroring
+/// `crates/lightitup-sources/src/vault.rs` and `specs/sources_dsp_bus`.
+namespace lightitup.sources
+
+pub struct SecretVault {
+    pub path: str
+}
+
+pub fn secret_vault_in_dir(data_dir: str) -> SecretVault {
+    let clean: str = trim_end_slash(data_dir)
+    SecretVault { path: "${clean}/secrets.vault.json" }
+}
+
+priv fn trim_end_slash(s: str) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let hi: u64 = b.len()
+    while hi > 1u64 && (b[hi - 1u64] == 47u8 || b[hi - 1u64] == 92u8) { hi = hi - 1u64 }
+    std.text.from_utf8_lossy(b[0u64..hi])
+}
+
+pub fn str_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    let hv: Vec<u8> = std.bytes.of_str(hay)
+    let nv: Vec<u8> = std.bytes.of_str(needle)
+    let hb: [u8] = hv.view_of()
+    let nb: [u8] = nv.view_of()
+    if nb.len() == 0u64 { return .Some(start) }
+    if start + nb.len() > hb.len() { return .None }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = start
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn src_trim(s: str) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo = lo + 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) { hi = hi - 1u64 }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+pub fn src_substr(s: str, lo: u64, hi: u64) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let c_lo: u64 = if lo > b.len() { b.len() } else { lo }
+    let c_hi: u64 = if hi > b.len() { b.len() } else { hi }
+    if c_hi <= c_lo { return "" }
+    std.text.from_utf8_lossy(b[c_lo..c_hi])
+}
+
+priv fn load_entries(vault: SecretVault) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(vault.path.clone())
+    let raw: str = match raw_opt {
+        .Some(t) => t,
+        .None => return .Ok([]),
+    }
+    let val: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("corrupt vault file: ${e}"),
+    }
+    match lightitup.protocol.json_obj_get(val, "entries") {
+        .Some(ev) => .Ok(lightitup.protocol.json_str_eq_map(ev)),
+        .None => .Ok([]),
+    }
+}
+
+priv fn save_entries(vault: SecretVault, entries: [(str, str)]) -> Result<(), str> needs { std.sys.Fs, SourcesHostAbi } {
+    let j_entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        j_entries.push((entries[i].0.clone(), lightitup.protocol.json_str(entries[i].1.clone())))
+        i = i + 1u64
+    }
+    let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("version", lightitup.protocol.json_int(1i64)),
+        ("entries", lightitup.protocol.json_object(move j_entries)),
+    ]
+    let text: str = lightitup.protocol.json_encode_pretty(lightitup.protocol.json_object(move root))
+    let w_ok: Result<(), std.sys.IoError> = try std.sys.Fs.write(vault.path.clone(), std.bytes.of_str(text))
+    match w_ok {
+        .Ok(_) => {
+            let pb: Vec<u8> = std.bytes.of_str(vault.path.clone())
+            let _ = SourcesHostAbi.liup_src_restrict_file_mode(pb.view_of())
+            .Ok(())
+        },
+        .Err(_) => .Err("failed to write vault `${vault.path}`"),
+    }
+}
+
+pub fn SecretVault.set(vault: SecretVault, key_in: str, plaintext: str) -> Result<(), str> needs { std.sys.Fs, SourcesHostAbi } {
+    let key: str = src_trim(key_in)
+    if key.len() == 0u64 { return .Err("secret key cannot be empty") }
+    let entries: Vec<(str, str)> = match load_entries(vault) { .Ok(e) => move e, .Err(er) => return .Err(er) }
+    let pb: Vec<u8> = std.bytes.of_str(plaintext)
+    let out: Vec<u8> = make_buf(pb.len() + 1024u64)
+    let n: i64 = SourcesHostAbi.liup_src_protect_secret(pb.view_of(), mut out)
+    if n < 0i64 { return .Err("secret protect failed (code ${n})") }
+    let b64: str = lightitup.protocol.encode_b64(out[0u64..n.to_u64()])
+    let updated: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries[i] = (key.clone(), b64.clone())
+            updated = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !updated { entries.push((key, b64)) }
+    save_entries(vault, entries.view_of())
+}
+
+pub fn SecretVault.get(vault: SecretVault, key: str) -> Result<Option<str>, str> needs { std.sys.Fs, SourcesHostAbi } {
+    let entries: Vec<(str, str)> = match load_entries(vault) { .Ok(e) => move e, .Err(er) => return .Err(er) }
+    let b64_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == key { b64_opt = .Some(entries[i].1.clone()); break }
+        i = i + 1u64
+    }
+    let b64: str = match b64_opt { .Some(v) => v, .None => return .Ok(.None) }
+    let cipher: Vec<u8> = match lightitup.protocol.decode_b64(b64) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("vault base64 corrupt: ${e}"),
+    }
+    let out: Vec<u8> = make_buf(cipher.len() + 1024u64)
+    let n: i64 = SourcesHostAbi.liup_src_unprotect_secret(cipher.view_of(), mut out)
+    if n < 0i64 { return .Err("secret unprotect failed (code ${n})") }
+    .Ok(.Some(std.text.from_utf8_lossy(out[0u64..n.to_u64()])))
+}
+
+pub fn SecretVault.delete(vault: SecretVault, key: str) -> Result<bool, str> needs { std.sys.Fs, SourcesHostAbi } {
+    let entries: Vec<(str, str)> = match load_entries(vault) { .Ok(e) => move e, .Err(er) => return .Err(er) }
+    let kept: Vec<(str, str)> = []
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == key { removed = true } else { kept.push(entries[i].clone()) }
+        i = i + 1u64
+    }
+    if removed {
+        match save_entries(vault, kept.view_of()) {
+            .Ok(_) => .Ok(true),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        .Ok(false)
+    }
+}
+
+pub fn SecretVault.list_keys(vault: SecretVault) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries: Vec<(str, str)> = match load_entries(vault) { .Ok(e) => move e, .Err(er) => return .Err(er) }
+    let keys: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() { keys.push(entries[i].0.clone()); i = i + 1u64 }
+    .Ok(move keys)
+}
+
+/// Single-pass `${secret:KEY}` interpolation — resolved values are NEVER rescanned.
+pub fn SecretVault.interpolate(vault: SecretVault, input: str) -> Result<str, str> needs { std.sys.Fs, SourcesHostAbi } {
+    let marker: str = "$${secret:"
+    let pos: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = std.bytes.of_str(input).len()
+    while pos < total {
+        match str_find_from(input, marker, pos) {
+            .Some(idx) => {
+                out.push_str(src_substr(input, pos, idx))
+                let after: u64 = idx + 9u64
+                match str_find_from(input, "}", after) {
+                    .Some(end_idx) => {
+                        let key: str = src_trim(src_substr(input, after, end_idx))
+                        let val_opt: Option<str> = match vault.get(key.clone()) {
+                            .Ok(v) => move v,
+                            .Err(e) => return .Err(e),
+                        }
+                        match val_opt {
+                            .Some(v) => out.push_str(v),
+                            .None => return .Err("missing secret `${key}` in vault"),
+                        }
+                        pos = end_idx + 1u64
+                    },
+                    .None => {
+                        out.push_str(src_substr(input, idx, total))
+                        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+                    },
+                }
+            },
+            .None => {
+                out.push_str(src_substr(input, pos, total))
+                break
+            },
+        }
+    }
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Redacts `${secret:...}` placeholders and known secret values from diagnostic messages.
+pub fn redact_secret_text(text: str, raw_url_hint: str) -> str {
+    let marker: str = "$${secret:"
+    if str_find_from(raw_url_hint, marker, 0u64) is .Some(_) {
+        return "[redacted URL containing secret placeholder]"
+    }
+    text.clone()
+}

@@ -1,0 +1,774 @@
+/// Pure-Blood Flexbox & Grid layout engine mirroring `crates/lightitup-render/src/layout.rs`
+/// and `specs/layout_assets`.
+namespace lightitup.render
+
+pub struct ResolvedNode {
+    pub index: u64
+    pub node: lightitup.protocol.WidgetNode
+    pub style: lightitup.protocol.StyleProps
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub children: Vec<u64>
+}
+
+pub struct ComputedLayout {
+    pub width: f32
+    pub height: f32
+    pub root_idx: u64
+    pub nodes: Vec<ResolvedNode>
+    pub report: lightitup.protocol.LayoutTreeReport
+}
+
+pub struct NodeHitRegion {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub key: Option<str>
+    pub interactive: bool
+    pub pickable: bool
+}
+
+pub struct InteractionState {
+    pub hovered_key: Option<str>
+    pub active_key: Option<str>
+}
+
+pub fn interaction_state_default() -> InteractionState {
+    InteractionState { hovered_key: .None, active_key: .None }
+}
+
+pub fn ComputedLayout.root_corner_radius(layout: ComputedLayout) -> f32 {
+    if layout.root_idx >= layout.nodes.len() { return 0.0f32 }
+    let r: f32 = layout.nodes[layout.root_idx].style.border_radius ?? 0.0f32
+    if r < 0.0f32 { 0.0f32 } else { r }
+}
+
+pub fn ComputedLayout.extract_hit_regions(layout: ComputedLayout) -> Vec<NodeHitRegion> {
+    let out: Vec<NodeHitRegion> = []
+    collect_hit_regions(layout, layout.root_idx, mut out)
+    move out
+}
+
+priv fn collect_hit_regions(layout: ComputedLayout, idx: u64, mut out: Vec<NodeHitRegion>) {
+    if idx >= layout.nodes.len() { return }
+    let n: ResolvedNode = layout.nodes[idx].clone()
+    let is_c3d: bool = n.node.kind == lightitup.protocol.NodeKind.Canvas3d
+    let pickable: bool = is_c3d && match n.node.scene3d {
+        .Some(sc) => sc.pickable,
+        .None => false,
+    }
+    let interactive_3d: bool = is_c3d && match n.node.scene3d {
+        .Some(sc) => sc.orbit || sc.pickable,
+        .None => false,
+    }
+    let interactive: bool = n.node.kind == lightitup.protocol.NodeKind.Slider
+        || n.node.kind == lightitup.protocol.NodeKind.TextInput
+        || interactive_3d
+        || (n.node.handlers.on_click is .Some(_))
+        || (n.node.handlers.on_wheel is .Some(_))
+        || (n.node.handlers.on_hover is .Some(_))
+        || (n.node.handlers.on_drag is .Some(_))
+
+    let has_visual: bool = match n.node.kind {
+        lightitup.protocol.NodeKind.Box => (n.style.background is .Some(_))
+            || (n.style.border_color is .Some(_))
+            || (n.style.backdrop_blur is .Some(_)),
+        lightitup.protocol.NodeKind.Text => match n.node.text {
+            .Some(t) => std.bytes.of_str(t).len() > 0u64,
+            .None => false,
+        },
+        _ => true,
+    }
+    let opacity: f32 = n.style.opacity ?? 1.0f32
+    if (interactive || (has_visual && opacity > 0.02f32)) && n.width > 0.0f32 && n.height > 0.0f32 {
+        out.push(NodeHitRegion {
+            x: n.x,
+            y: n.y,
+            width: n.width,
+            height: n.height,
+            key: n.node.key.clone(),
+            interactive,
+            pickable,
+        })
+    }
+    let i: u64 = 0u64
+    while i < n.children.len() {
+        collect_hit_regions(layout, n.children[i], mut out)
+        i = i + 1u64
+    }
+}
+
+/// Deterministic built-in text measurer matching font size and character width heuristics.
+pub fn measure_text_default(text: str, style: lightitup.protocol.StyleProps, max_width: Option<f32>) -> (f32, f32) {
+    let fs: f32 = style.font_size ?? 14.0f32
+    let lh_mul: f32 = style.line_height ?? 1.25f32
+    let line_h: f32 = if lh_mul > 4.0f32 { lh_mul } else { fs * lh_mul }
+    let ls: f32 = style.letter_spacing ?? 0.0f32
+    let char_w: f32 = fs * 0.56f32 + ls
+    let lines: Vec<str> = split_by_byte(text, 10u8)
+    let max_line_w: f32 = 0.0f32
+    let total_lines: u32 = 0u32
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let lw: f32 = utf8_char_count(lines[i]).to_f32() * (if char_w < 1.0f32 { 1.0f32 } else { char_w })
+        match max_width {
+            .Some(mw) => {
+                if mw > 0.0f32 && lw > mw {
+                    let wrapped: u32 = std.f32.ceil(lw / mw).to_u32()
+                    let add: u32 = if wrapped == 0u32 { 1u32 } else { wrapped }
+                    total_lines = total_lines + add
+                    if mw > max_line_w { max_line_w = mw }
+                } else {
+                    total_lines = total_lines + 1u32
+                    if lw > max_line_w { max_line_w = lw }
+                }
+            },
+            .None => {
+                total_lines = total_lines + 1u32
+                if lw > max_line_w { max_line_w = lw }
+            },
+        }
+        i = i + 1u64
+    }
+    if total_lines == 0u32 { total_lines = 1u32 }
+    match style.max_lines {
+        .Some(ml) => {
+            if ml > 0u32 && total_lines > ml { total_lines = ml }
+        },
+        .None => {},
+    }
+    (max_line_w, total_lines.to_f32() * line_h)
+}
+
+pub fn utf8_char_count(s: str) -> u64 {
+    let b_v: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = b_v.view_of()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        // Count non-continuation bytes
+        if (b[i] & 0xC0u8) != 0x80u8 { count = count + 1u64 }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn utf8_take(s: str, max_chars: u64) -> str {
+    let b_v: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = b_v.view_of()
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if (b[i] & 0xC0u8) != 0x80u8 {
+            if seen == max_chars {
+                return slice_ascii(b, 0u64, i)
+            }
+            seen = seen + 1u64
+        }
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+/// Strict CSS 1/2/3/4-value spacing quad parser. Rejects the entire quad if any token is invalid/non-finite.
+pub fn parse_css_quad(s: str) -> [f32; 4] {
+    let toks: Vec<str> = split_whitespace_ascii(s)
+    let vals: Vec<f32> = []
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        let raw: str = strip_suffix(tok, "px") ?? tok
+        match parse_finite_f32(raw) {
+            .Some(v) => vals.push(v),
+            .None => return [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        }
+        i = i + 1u64
+    }
+    let len: u64 = vals.len()
+    if len == 1u64 { [vals[0u64], vals[0u64], vals[0u64], vals[0u64]] }
+    else if len == 2u64 { [vals[0u64], vals[1u64], vals[0u64], vals[1u64]] }
+    else if len == 3u64 { [vals[0u64], vals[1u64], vals[2u64], vals[1u64]] }
+    else if len == 4u64 { [vals[0u64], vals[1u64], vals[2u64], vals[3u64]] }
+    else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+}
+
+priv fn resolve_dim(v: lightitup.protocol.ScalarOrPx, parent_span: f32) -> Option<f32> {
+    match v {
+        lightitup.protocol.ScalarOrPx.Px { value } => {
+            if std.f32.is_finite(value) { .Some(value) } else { .None }
+        },
+        lightitup.protocol.ScalarOrPx.Text { text } => {
+            let t: str = trim_ascii(text)
+            if ascii_lower(t) == "auto" { return .None }
+            match strip_suffix(t, "%") {
+                .Some(pct) => match parse_finite_f32(pct) {
+                    .Some(p) => .Some(parent_span * p / 100.0f32),
+                    .None => .None,
+                },
+                .None => {
+                    let num_s: str = strip_suffix(t, "px") ?? t
+                    parse_finite_f32(num_s)
+                },
+            }
+        },
+    }
+}
+
+priv fn resolve_dim_or_zero(v: lightitup.protocol.ScalarOrPx, parent_span: f32) -> f32 {
+    resolve_dim(v, parent_span) ?? 0.0f32
+}
+
+priv fn spacing_to_quad(sp: lightitup.protocol.SpacingSpec) -> [f32; 4] {
+    match sp {
+        lightitup.protocol.SpacingSpec.Uniform { value } => [value, value, value, value],
+        lightitup.protocol.SpacingSpec.Pair { v, h } => [v, h, v, h],
+        lightitup.protocol.SpacingSpec.Quad { top, right, bottom, left } => [top, right, bottom, left],
+        lightitup.protocol.SpacingSpec.Text { text } => parse_css_quad(text),
+    }
+}
+
+priv fn get_padding(s: lightitup.protocol.StyleProps, ref_w: f32) -> [f32; 4] {
+    let base: [f32; 4] = match s.padding {
+        .Some(sp) => spacing_to_quad(sp.clone()),
+        .None => [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    let t: f32 = match s.padding_top { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[0u64] }
+    let r: f32 = match s.padding_right { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[1u64] }
+    let b: f32 = match s.padding_bottom { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[2u64] }
+    let l: f32 = match s.padding_left { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[3u64] }
+    [t, r, b, l]
+}
+
+priv fn get_margin(s: lightitup.protocol.StyleProps, ref_w: f32) -> [f32; 4] {
+    let base: [f32; 4] = match s.margin {
+        .Some(sp) => spacing_to_quad(sp.clone()),
+        .None => [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    let t: f32 = match s.margin_top { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[0u64] }
+    let r: f32 = match s.margin_right { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[1u64] }
+    let b: f32 = match s.margin_bottom { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[2u64] }
+    let l: f32 = match s.margin_left { .Some(v) => resolve_dim_or_zero(v.clone(), ref_w), .None => base[3u64] }
+    [t, r, b, l]
+}
+
+priv fn parse_repeat_cols(raw: str) -> Option<u32> {
+    let trimmed: str = trim_ascii(raw)
+    match strip_prefix(trimmed, "repeat(") {
+        .Some(rest) => {
+            let parts: Vec<str> = split_by_byte(rest, 44u8)
+            if parts.len() == 0u64 { return .None }
+            let n_opt: Option<u32> = try std.num.parse_u32(trim_ascii(parts[0u64].clone()))
+            match n_opt {
+                .Some(n) => if n > 0u32 { .Some(n) } else { .None },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn inherit_typography(parent: lightitup.protocol.StyleProps, mut child: lightitup.protocol.StyleProps) {
+    if child.color is .None { child.color = parent.color.clone() }
+    if child.font_family is .None { child.font_family = parent.font_family.clone() }
+    if child.font_size is .None { child.font_size = parent.font_size }
+    if child.font_weight is .None { child.font_weight = parent.font_weight.clone() }
+    if child.letter_spacing is .None { child.letter_spacing = parent.letter_spacing }
+    if child.line_height is .None { child.line_height = parent.line_height }
+    if child.text_align is .None { child.text_align = parent.text_align.clone() }
+    if child.max_lines is .None { child.max_lines = parent.max_lines }
+    if child.font_variant is .None { child.font_variant = parent.font_variant.clone() }
+    if child.text_shadow is .None { child.text_shadow = parent.text_shadow.clone() }
+}
+
+priv fn collect_nodes(
+    node: lightitup.protocol.WidgetNode,
+    parent_style: Option<lightitup.protocol.StyleProps>,
+    mut out: Vec<ResolvedNode>,
+    interaction: InteractionState,
+) -> u64 {
+    let idx: u64 = out.len()
+    let hovered: bool = match (interaction.hovered_key.clone(), node.key.clone()) {
+        (.Some(hk), .Some(nk)) => hk == nk,
+        _ => false,
+    }
+    let active: bool = match (interaction.active_key.clone(), node.key.clone()) {
+        (.Some(ak), .Some(nk)) => ak == nk,
+        _ => false,
+    }
+    let style: lightitup.protocol.StyleProps = resolve_node_style(node.clone(), hovered, active)
+    match parent_style {
+        .Some(ps) => inherit_typography(ps, mut style),
+        .None => {},
+    }
+    let inherited: lightitup.protocol.StyleProps = style.clone()
+    out.push(ResolvedNode {
+        index: idx,
+        node: node.clone(),
+        style: move style,
+        x: 0.0f32,
+        y: 0.0f32,
+        width: 0.0f32,
+        height: 0.0f32,
+        children: [],
+    })
+    let child_ids: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let cid: u64 = collect_nodes(node.children[i].clone(), .Some(inherited.clone()), mut out, interaction.clone())
+        child_ids.push(cid)
+        i = i + 1u64
+    }
+    out[idx].children = move child_ids
+    idx
+}
+
+priv fn clamp_min_max(val: f32, s: lightitup.protocol.StyleProps, ref_span: f32, is_width: bool) -> f32 {
+    let r: f32 = if val < 0.0f32 { 0.0f32 } else { val }
+    let min_opt: Option<f32> = if is_width {
+        match s.min_width { .Some(v) => resolve_dim(v.clone(), ref_span), .None => .None }
+    } else {
+        match s.min_height { .Some(v) => resolve_dim(v.clone(), ref_span), .None => .None }
+    }
+    let max_opt: Option<f32> = if is_width {
+        match s.max_width { .Some(v) => resolve_dim(v.clone(), ref_span), .None => .None }
+    } else {
+        match s.max_height { .Some(v) => resolve_dim(v.clone(), ref_span), .None => .None }
+    }
+    match min_opt { .Some(mn) => if r < mn { r = mn }, .None => {} }
+    match max_opt { .Some(mx) => if r > mx { r = mx }, .None => {} }
+    r
+}
+
+priv fn explicit_width(n: ResolvedNode, parent_w: f32) -> Option<f32> {
+    match n.style.width {
+        .Some(v) => resolve_dim(v.clone(), parent_w),
+        .None => match n.node.kind {
+            lightitup.protocol.NodeKind.Canvas => n.node.width,
+            lightitup.protocol.NodeKind.Canvas3d => n.node.width,
+            lightitup.protocol.NodeKind.Image => n.node.width,
+            lightitup.protocol.NodeKind.Svg => n.node.width,
+            _ => .None,
+        },
+    }
+}
+
+priv fn explicit_height(n: ResolvedNode, parent_h: f32) -> Option<f32> {
+    match n.style.height {
+        .Some(v) => resolve_dim(v.clone(), parent_h),
+        .None => match n.node.kind {
+            lightitup.protocol.NodeKind.Canvas => n.node.height,
+            lightitup.protocol.NodeKind.Canvas3d => n.node.height,
+            lightitup.protocol.NodeKind.Image => n.node.height,
+            lightitup.protocol.NodeKind.Svg => n.node.height,
+            _ => .None,
+        },
+    }
+}
+
+priv fn is_hidden(s: lightitup.protocol.StyleProps) -> bool {
+    match s.display {
+        .Some(d) => d == "none",
+        .None => false,
+    }
+}
+
+priv fn is_absolute(s: lightitup.protocol.StyleProps) -> bool {
+    match s.position {
+        .Some(p) => p == "absolute",
+        .None => false,
+    }
+}
+
+priv fn measure_intrinsic(nodes: [ResolvedNode], idx: u64, avail_w: f32, avail_h: f32) -> (f32, f32) {
+    let n: ResolvedNode = nodes[idx].clone()
+    if is_hidden(n.style.clone()) { return (0.0f32, 0.0f32) }
+    let pad: [f32; 4] = get_padding(n.style.clone(), avail_w)
+    let bw: f32 = n.style.border_width ?? 0.0f32
+    let extra_w: f32 = pad[1u64] + pad[3u64] + bw * 2.0f32
+    let extra_h: f32 = pad[0u64] + pad[2u64] + bw * 2.0f32
+    let ew: Option<f32> = explicit_width(n.clone(), avail_w)
+    let eh: Option<f32> = explicit_height(n.clone(), avail_h)
+    let inner_avail_w: f32 = (ew ?? avail_w) - extra_w
+    if inner_avail_w < 0.0f32 { inner_avail_w = 0.0f32 }
+
+    let content_w: f32 = 0.0f32
+    let content_h: f32 = 0.0f32
+    if n.node.kind == lightitup.protocol.NodeKind.Text {
+        let txt: str = n.node.text.clone() ?? ""
+        let (tw, th): (f32, f32) = measure_text_default(txt, n.style.clone(), .Some(inner_avail_w))
+        content_w = tw
+        content_h = th
+    } else if n.node.kind == lightitup.protocol.NodeKind.Slider {
+        content_w = n.node.width ?? 120.0f32
+        content_h = n.node.height ?? 24.0f32
+    } else if n.node.kind == lightitup.protocol.NodeKind.TextInput {
+        content_w = n.node.width ?? 180.0f32
+        content_h = n.node.height ?? 32.0f32
+    } else if n.node.kind == lightitup.protocol.NodeKind.Canvas
+        || n.node.kind == lightitup.protocol.NodeKind.Canvas3d
+        || n.node.kind == lightitup.protocol.NodeKind.Image
+        || n.node.kind == lightitup.protocol.NodeKind.Svg
+    {
+        content_w = n.node.width ?? 0.0f32
+        content_h = n.node.height ?? 0.0f32
+    } else {
+        let disp: str = n.style.display.clone() ?? "flex"
+        let dir: str = n.style.flex_direction.clone() ?? "row"
+        let is_row: bool = disp != "grid" && (dir == "row" || dir == "row-reverse")
+        let gap_base: f32 = match n.style.gap { .Some(g) => resolve_dim_or_zero(g.clone(), avail_w), .None => 0.0f32 }
+        let col_gap: f32 = match n.style.column_gap { .Some(g) => resolve_dim_or_zero(g.clone(), avail_w), .None => gap_base }
+        let row_gap: f32 = match n.style.row_gap { .Some(g) => resolve_dim_or_zero(g.clone(), avail_h), .None => gap_base }
+        let flow_count: u64 = 0u64
+        let cols: u32 = match n.style.grid_template_columns {
+            .Some(gt) => parse_repeat_cols(gt.clone()) ?? 1u32,
+            .None => 1u32,
+        }
+        if disp == "grid" {
+            let max_cell_w: f32 = 0.0f32
+            let max_cell_h: f32 = 0.0f32
+            let c: u64 = 0u64
+            while c < n.children.len() {
+                let cid: u64 = n.children[c]
+                if !is_hidden(nodes[cid].style.clone()) && !is_absolute(nodes[cid].style.clone()) {
+                    let (cw, ch): (f32, f32) = measure_intrinsic(nodes, cid, inner_avail_w, avail_h)
+                    if cw > max_cell_w { max_cell_w = cw }
+                    if ch > max_cell_h { max_cell_h = ch }
+                    flow_count = flow_count + 1u64
+                }
+                c = c + 1u64
+            }
+            if flow_count > 0u64 {
+                let rows: u64 = (flow_count + cols.to_u64() - 1u64) / cols.to_u64()
+                content_w = cols.to_f32() * max_cell_w + (cols - 1u32).to_f32() * col_gap
+                content_h = rows.to_f32() * max_cell_h + (rows - 1u64).to_f32() * row_gap
+            }
+        } else {
+            let c: u64 = 0u64
+            while c < n.children.len() {
+                let cid: u64 = n.children[c]
+                if !is_hidden(nodes[cid].style.clone()) && !is_absolute(nodes[cid].style.clone()) {
+                    let cm: [f32; 4] = get_margin(nodes[cid].style.clone(), inner_avail_w)
+                    let (cw, ch): (f32, f32) = measure_intrinsic(nodes, cid, inner_avail_w, avail_h)
+                    let tw: f32 = cw + cm[1u64] + cm[3u64]
+                    let th: f32 = ch + cm[0u64] + cm[2u64]
+                    if is_row {
+                        content_w = content_w + tw
+                        if flow_count > 0u64 { content_w = content_w + col_gap }
+                        if th > content_h { content_h = th }
+                    } else {
+                        content_h = content_h + th
+                        if flow_count > 0u64 { content_h = content_h + row_gap }
+                        if tw > content_w { content_w = tw }
+                    }
+                    flow_count = flow_count + 1u64
+                }
+                c = c + 1u64
+            }
+        }
+    }
+    let final_w: f32 = ew ?? (content_w + extra_w)
+    let final_h: f32 = eh ?? (content_h + extra_h)
+    (
+        clamp_min_max(final_w, n.style.clone(), avail_w, true),
+        clamp_min_max(final_h, n.style.clone(), avail_h, false),
+    )
+}
+
+priv fn layout_node(mut nodes: Vec<ResolvedNode>, idx: u64, x: f32, y: f32, w: f32, h: f32) {
+    nodes[idx].x = x
+    nodes[idx].y = y
+    nodes[idx].width = w
+    nodes[idx].height = h
+    if is_hidden(nodes[idx].style.clone()) { return }
+    let s: lightitup.protocol.StyleProps = nodes[idx].style.clone()
+    let pad: [f32; 4] = get_padding(s.clone(), w)
+    let bw: f32 = s.border_width ?? 0.0f32
+    let inner_x: f32 = x + pad[3u64] + bw
+    let inner_y: f32 = y + pad[0u64] + bw
+    let inner_w: f32 = w - pad[1u64] - pad[3u64] - bw * 2.0f32
+    let inner_h: f32 = h - pad[0u64] - pad[2u64] - bw * 2.0f32
+    if inner_w < 0.0f32 { inner_w = 0.0f32 }
+    if inner_h < 0.0f32 { inner_h = 0.0f32 }
+
+    let children: Vec<u64> = nodes[idx].children.clone()
+    if children.len() == 0u64 { return }
+
+    // Separate flow vs absolute children
+    let flow: Vec<u64> = []
+    let abs_kids: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < children.len() {
+        let cid: u64 = children[i]
+        if is_hidden(nodes[cid].style.clone()) {
+            layout_node(mut nodes, cid, x, y, 0.0f32, 0.0f32)
+        } else if is_absolute(nodes[cid].style.clone()) {
+            abs_kids.push(cid)
+        } else {
+            flow.push(cid)
+        }
+        i = i + 1u64
+    }
+
+    let disp: str = s.display.clone() ?? "flex"
+    let gap_base: f32 = match s.gap { .Some(g) => resolve_dim_or_zero(g.clone(), w), .None => 0.0f32 }
+    let col_gap: f32 = match s.column_gap { .Some(g) => resolve_dim_or_zero(g.clone(), w), .None => gap_base }
+    let row_gap: f32 = match s.row_gap { .Some(g) => resolve_dim_or_zero(g.clone(), h), .None => gap_base }
+
+    if disp == "grid" && flow.len() > 0u64 {
+        let cols: u32 = match s.grid_template_columns {
+            .Some(gt) => parse_repeat_cols(gt.clone()) ?? 1u32,
+            .None => 1u32,
+        }
+        let rows: u64 = (flow.len() + cols.to_u64() - 1u64) / cols.to_u64()
+        let cell_w: f32 = (inner_w - (cols - 1u32).to_f32() * col_gap) / cols.to_f32()
+        if cell_w < 0.0f32 { cell_w = 0.0f32 }
+        let row_heights: Vec<f32> = Vec.with_capacity<f32>(rows)
+        let r: u64 = 0u64
+        while r < rows {
+            let max_rh: f32 = 0.0f32
+            let c: u64 = 0u64
+            while c < cols.to_u64() {
+                let fi: u64 = r * cols.to_u64() + c
+                if fi < flow.len() {
+                    let (_, ch): (f32, f32) = measure_intrinsic(nodes.view_of(), flow[fi], cell_w, inner_h)
+                    if ch > max_rh { max_rh = ch }
+                }
+                c = c + 1u64
+            }
+            row_heights.push(max_rh)
+            r = r + 1u64
+        }
+        let ry: f32 = inner_y
+        let rr: u64 = 0u64
+        while rr < rows {
+            let rh: f32 = row_heights[rr]
+            let cc: u64 = 0u64
+            while cc < cols.to_u64() {
+                let fi: u64 = rr * cols.to_u64() + cc
+                if fi < flow.len() {
+                    let cx: f32 = inner_x + cc.to_f32() * (cell_w + col_gap)
+                    layout_node(mut nodes, flow[fi], cx, ry, cell_w, rh)
+                }
+                cc = cc + 1u64
+            }
+            ry = ry + rh + row_gap
+            rr = rr + 1u64
+        }
+    } else if flow.len() > 0u64 {
+        let dir: str = s.flex_direction.clone() ?? "row"
+        let is_row: bool = dir == "row" || dir == "row-reverse"
+        let main_gap: f32 = if is_row { col_gap } else { row_gap }
+        let main_avail: f32 = if is_row { inner_w } else { inner_h }
+        let cross_avail: f32 = if is_row { inner_h } else { inner_w }
+        let justify: str = s.justify_content.clone() ?? "flex-start"
+        let align: str = s.align_items.clone() ?? "stretch"
+
+        let bases_w: Vec<f32> = Vec.with_capacity<f32>(flow.len())
+        let bases_h: Vec<f32> = Vec.with_capacity<f32>(flow.len())
+        let grows: Vec<f32> = Vec.with_capacity<f32>(flow.len())
+        let shrinks: Vec<f32> = Vec.with_capacity<f32>(flow.len())
+        let total_main: f32 = main_gap * (flow.len() - 1u64).to_f32()
+        let total_grow: f32 = 0.0f32
+        let total_shrink: f32 = 0.0f32
+
+        let k: u64 = 0u64
+        while k < flow.len() {
+            let cid: u64 = flow[k]
+            let cs: lightitup.protocol.StyleProps = nodes[cid].style.clone()
+            let (iw, ih): (f32, f32) = measure_intrinsic(nodes.view_of(), cid, inner_w, inner_h)
+            let cm: [f32; 4] = get_margin(cs.clone(), inner_w)
+            let basis_opt: Option<f32> = match cs.flex_basis {
+                .Some(fb) => resolve_dim(fb.clone(), main_avail),
+                .None => .None,
+            }
+            let mw: f32 = iw
+            let mh: f32 = ih
+            match basis_opt {
+                .Some(b) => { if is_row { mw = b } else { mh = b } },
+                .None => {},
+            }
+            bases_w.push(mw)
+            bases_h.push(mh)
+            let g: f32 = cs.flex_grow ?? 0.0f32
+            let sh: f32 = cs.flex_shrink ?? 1.0f32
+            grows.push(g)
+            shrinks.push(sh)
+            total_grow = total_grow + g
+            total_shrink = total_shrink + sh
+            if is_row {
+                total_main = total_main + mw + cm[1u64] + cm[3u64]
+            } else {
+                total_main = total_main + mh + cm[0u64] + cm[2u64]
+            }
+            k = k + 1u64
+        }
+
+        let free: f32 = main_avail - total_main
+        if free > 0.0f32 && total_grow > 0.0f32 {
+            let m: u64 = 0u64
+            while m < flow.len() {
+                if grows[m] > 0.0f32 {
+                    let delta: f32 = free * (grows[m] / total_grow)
+                    if is_row { bases_w[m] = bases_w[m] + delta } else { bases_h[m] = bases_h[m] + delta }
+                }
+                m = m + 1u64
+            }
+            free = 0.0f32
+        } else if free < 0.0f32 && total_shrink > 0.0f32 {
+            let m: u64 = 0u64
+            while m < flow.len() {
+                if shrinks[m] > 0.0f32 {
+                    let delta: f32 = free * (shrinks[m] / total_shrink)
+                    if is_row {
+                        let nv: f32 = bases_w[m] + delta
+                        bases_w[m] = if nv < 0.0f32 { 0.0f32 } else { nv }
+                    } else {
+                        let nv: f32 = bases_h[m] + delta
+                        bases_h[m] = if nv < 0.0f32 { 0.0f32 } else { nv }
+                    }
+                }
+                m = m + 1u64
+            }
+            free = 0.0f32
+        }
+
+        let cursor: f32 = 0.0f32
+        let extra_gap: f32 = 0.0f32
+        let cnt: f32 = flow.len().to_f32()
+        if free > 0.0f32 {
+            if justify == "center" { cursor = free * 0.5f32 }
+            else if justify == "flex-end" || justify == "end" { cursor = free }
+            else if justify == "space-between" && flow.len() > 1u64 { extra_gap = free / (cnt - 1.0f32) }
+            else if justify == "space-around" { extra_gap = free / cnt; cursor = extra_gap * 0.5f32 }
+            else if justify == "space-evenly" { extra_gap = free / (cnt + 1.0f32); cursor = extra_gap }
+        }
+
+        let idx_f: u64 = 0u64
+        while idx_f < flow.len() {
+            let cid: u64 = flow[idx_f]
+            let cs: lightitup.protocol.StyleProps = nodes[cid].style.clone()
+            let cm: [f32; 4] = get_margin(cs.clone(), inner_w)
+            let eff_align: str = cs.align_self.clone() ?? align
+            let cw: f32 = clamp_min_max(bases_w[idx_f], cs.clone(), inner_w, true)
+            let ch: f32 = clamp_min_max(bases_h[idx_f], cs.clone(), inner_h, false)
+            if is_row {
+                if eff_align == "stretch" && (explicit_height(nodes[cid].clone(), inner_h) is .None) {
+                    let st: f32 = cross_avail - cm[0u64] - cm[2u64]
+                    ch = clamp_min_max(if st < 0.0f32 { 0.0f32 } else { st }, cs.clone(), inner_h, false)
+                }
+                let cy_off: f32 = if eff_align == "center" { (cross_avail - ch - cm[0u64] - cm[2u64]) * 0.5f32 }
+                    else if eff_align == "flex-end" || eff_align == "end" { cross_avail - ch - cm[0u64] - cm[2u64] }
+                    else { 0.0f32 }
+                layout_node(mut nodes, cid, inner_x + cursor + cm[3u64], inner_y + cy_off + cm[0u64], cw, ch)
+                cursor = cursor + cw + cm[1u64] + cm[3u64] + main_gap + extra_gap
+            } else {
+                if eff_align == "stretch" && (explicit_width(nodes[cid].clone(), inner_w) is .None) {
+                    let st: f32 = cross_avail - cm[1u64] - cm[3u64]
+                    cw = clamp_min_max(if st < 0.0f32 { 0.0f32 } else { st }, cs.clone(), inner_w, true)
+                }
+                let cx_off: f32 = if eff_align == "center" { (cross_avail - cw - cm[1u64] - cm[3u64]) * 0.5f32 }
+                    else if eff_align == "flex-end" || eff_align == "end" { cross_avail - cw - cm[1u64] - cm[3u64] }
+                    else { 0.0f32 }
+                layout_node(mut nodes, cid, inner_x + cx_off + cm[3u64], inner_y + cursor + cm[0u64], cw, ch)
+                cursor = cursor + ch + cm[0u64] + cm[2u64] + main_gap + extra_gap
+            }
+            idx_f = idx_f + 1u64
+        }
+    }
+
+    // Place absolute children relative to parent padding box
+    let a: u64 = 0u64
+    while a < abs_kids.len() {
+        let cid: u64 = abs_kids[a]
+        let cs: lightitup.protocol.StyleProps = nodes[cid].style.clone()
+        let (iw, ih): (f32, f32) = measure_intrinsic(nodes.view_of(), cid, w, h)
+        let left_opt: Option<f32> = match cs.left { .Some(v) => resolve_dim(v.clone(), w), .None => .None }
+        let right_opt: Option<f32> = match cs.right { .Some(v) => resolve_dim(v.clone(), w), .None => .None }
+        let top_opt: Option<f32> = match cs.top { .Some(v) => resolve_dim(v.clone(), h), .None => .None }
+        let bot_opt: Option<f32> = match cs.bottom { .Some(v) => resolve_dim(v.clone(), h), .None => .None }
+        let cw: f32 = match (left_opt, right_opt, explicit_width(nodes[cid].clone(), w)) {
+            (.Some(l), .Some(r), .None) => if w - l - r > 0.0f32 { w - l - r } else { 0.0f32 },
+            _ => iw,
+        }
+        let ch: f32 = match (top_opt, bot_opt, explicit_height(nodes[cid].clone(), h)) {
+            (.Some(t), .Some(b), .None) => if h - t - b > 0.0f32 { h - t - b } else { 0.0f32 },
+            _ => ih,
+        }
+        let ax: f32 = match (left_opt, right_opt) {
+            (.Some(l), _) => x + l,
+            (.None, .Some(r)) => x + w - r - cw,
+            _ => inner_x,
+        }
+        let ay: f32 = match (top_opt, bot_opt) {
+            (.Some(t), _) => y + t,
+            (.None, .Some(b)) => y + h - b - ch,
+            _ => inner_y,
+        }
+        layout_node(mut nodes, cid, ax, ay, cw, ch)
+        a = a + 1u64
+    }
+}
+
+pub fn compute_layout(root: lightitup.protocol.WidgetNode, viewport_width: f32, viewport_height: f32) -> ComputedLayout {
+    compute_layout_with_interaction(root, viewport_width, viewport_height, interaction_state_default())
+}
+
+pub fn compute_layout_with_interaction(
+    root: lightitup.protocol.WidgetNode,
+    viewport_width: f32,
+    viewport_height: f32,
+    interaction: InteractionState,
+) -> ComputedLayout {
+    let nodes: Vec<ResolvedNode> = []
+    let root_idx: u64 = collect_nodes(root, .None, mut nodes, interaction)
+    let rw: f32 = explicit_width(nodes[root_idx].clone(), viewport_width) ?? viewport_width
+    let rh: f32 = explicit_height(nodes[root_idx].clone(), viewport_height) ?? viewport_height
+    layout_node(mut nodes, root_idx, 0.0f32, 0.0f32, rw, rh)
+
+    let root_w: f32 = if nodes[root_idx].width > viewport_width { nodes[root_idx].width } else { viewport_width }
+    let root_h: f32 = if nodes[root_idx].height > viewport_height { nodes[root_idx].height } else { viewport_height }
+
+    let report: lightitup.protocol.LayoutTreeReport = lightitup.protocol.layout_tree_report_default()
+    report.width = root_w
+    report.height = root_h
+
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n: ResolvedNode = nodes[i].clone()
+        let hidden: bool = is_hidden(n.style.clone())
+        let zero_sized: bool = !hidden && (n.width <= 0.0f32 || n.height <= 0.0f32)
+        let clipped: bool = !hidden && (
+            n.x < -0.5f32
+            || n.y < -0.5f32
+            || n.x + n.width > root_w + 0.5f32
+            || n.y + n.height > root_h + 0.5f32
+        )
+        let label: str = n.node.key.clone() ?? "${lightitup.protocol.node_kind_to_str(n.node.kind)}#${n.index}"
+        if zero_sized { report.zero_sized_nodes.push(label.clone()) }
+        if clipped { report.clipped_nodes.push(label) }
+        let preview: Option<str> = match n.node.text {
+            .Some(t) => .Some(utf8_take(t.clone(), 48u64)),
+            .None => .None,
+        }
+        report.nodes.push(lightitup.protocol.LayoutNodeReport {
+            index: n.index,
+            key: n.node.key.clone(),
+            kind: n.node.kind,
+            x: n.x,
+            y: n.y,
+            width: n.width,
+            height: n.height,
+            clipped,
+            zero_sized,
+            text_preview: preview,
+        })
+        i = i + 1u64
+    }
+    if report.clipped_nodes.len() > 0u64 {
+        report.warnings.push("${report.clipped_nodes.len()} node(s) extend outside viewport bounds")
+    }
+    ComputedLayout { width: root_w, height: root_h, root_idx, nodes: move nodes, report: move report }
+}

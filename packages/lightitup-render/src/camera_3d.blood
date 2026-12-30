@@ -70,43 +70,36 @@ pub fn norm3(v: [f32; 3]) -> [f32; 3] {
 }
 
 pub fn asin_f32(x: f32) -> f32 {
-    let c: f32 = clamp_f32(x, -1.0f32, 1.0f32)
-    std.f32.PI * 0.5f32 - std.f32.acos(c)
+    std.f32.asin(clamp_f32(x, -1.0f32, 1.0f32))
 }
 
 pub fn atan2_f32(y: f32, x: f32) -> f32 {
-    let r: f32 = std.f32.sqrt(x * x + y * y)
-    if r < 1.0e-12f32 { return 0.0f32 }
-    let ang: f32 = std.f32.acos(clamp_f32(x / r, -1.0f32, 1.0f32))
-    if y < 0.0f32 { -ang } else { ang }
+    std.f32.atan2(y, x)
 }
 
 pub fn tan_f32(rad: f32) -> f32 {
-    let c: f32 = std.f32.cos(rad)
-    if std.f32.abs(c) < 1.0e-6f32 { 1.0e6f32 } else { std.f32.sin(rad) / c }
+    std.f32.tan(rad)
 }
 
 /// Column-major 4x4 matrix multiply: index `c * 4 + r`.
 pub fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
-    let out: Vec<f32> = Vec.with_capacity<f32>(16u64)
-    let c: u64 = 0u64
-    while c < 4u64 {
-        let r: u64 = 0u64
-        while r < 4u64 {
-            let sum: f32 = a[r] * b[c * 4u64]
-                + a[4u64 + r] * b[c * 4u64 + 1u64]
-                + a[8u64 + r] * b[c * 4u64 + 2u64]
-                + a[12u64 + r] * b[c * 4u64 + 3u64]
-            out.push(sum)
-            r = r + 1u64
-        }
-        c = c + 1u64
-    }
     [
-        out[0u64], out[1u64], out[2u64], out[3u64],
-        out[4u64], out[5u64], out[6u64], out[7u64],
-        out[8u64], out[9u64], out[10u64], out[11u64],
-        out[12u64], out[13u64], out[14u64], out[15u64],
+        a[0u64] * b[0u64] + a[4u64] * b[1u64] + a[8u64] * b[2u64] + a[12u64] * b[3u64],
+        a[1u64] * b[0u64] + a[5u64] * b[1u64] + a[9u64] * b[2u64] + a[13u64] * b[3u64],
+        a[2u64] * b[0u64] + a[6u64] * b[1u64] + a[10u64] * b[2u64] + a[14u64] * b[3u64],
+        a[3u64] * b[0u64] + a[7u64] * b[1u64] + a[11u64] * b[2u64] + a[15u64] * b[3u64],
+        a[0u64] * b[4u64] + a[4u64] * b[5u64] + a[8u64] * b[6u64] + a[12u64] * b[7u64],
+        a[1u64] * b[4u64] + a[5u64] * b[5u64] + a[9u64] * b[6u64] + a[13u64] * b[7u64],
+        a[2u64] * b[4u64] + a[6u64] * b[5u64] + a[10u64] * b[6u64] + a[14u64] * b[7u64],
+        a[3u64] * b[4u64] + a[7u64] * b[5u64] + a[11u64] * b[6u64] + a[15u64] * b[7u64],
+        a[0u64] * b[8u64] + a[4u64] * b[9u64] + a[8u64] * b[10u64] + a[12u64] * b[11u64],
+        a[1u64] * b[8u64] + a[5u64] * b[9u64] + a[9u64] * b[10u64] + a[13u64] * b[11u64],
+        a[2u64] * b[8u64] + a[6u64] * b[9u64] + a[10u64] * b[10u64] + a[14u64] * b[11u64],
+        a[3u64] * b[8u64] + a[7u64] * b[9u64] + a[11u64] * b[10u64] + a[15u64] * b[11u64],
+        a[0u64] * b[12u64] + a[4u64] * b[13u64] + a[8u64] * b[14u64] + a[12u64] * b[15u64],
+        a[1u64] * b[12u64] + a[5u64] * b[13u64] + a[9u64] * b[14u64] + a[13u64] * b[15u64],
+        a[2u64] * b[12u64] + a[6u64] * b[13u64] + a[10u64] * b[14u64] + a[14u64] * b[15u64],
+        a[3u64] * b[12u64] + a[7u64] * b[13u64] + a[11u64] * b[14u64] + a[15u64] * b[15u64],
     ]
 }
 
@@ -179,12 +172,9 @@ pub fn mat4_trs(pos: [f32; 3], rot_deg: [f32; 3], scale: [f32; 3]) -> [f32; 16] 
     let rx: f32 = deg_to_rad(rot_deg[0u64])
     let ry: f32 = deg_to_rad(rot_deg[1u64])
     let rz: f32 = deg_to_rad(rot_deg[2u64])
-    let a: f32 = std.f32.cos(rx)
-    let b: f32 = std.f32.sin(rx)
-    let c: f32 = std.f32.cos(ry)
-    let d: f32 = std.f32.sin(ry)
-    let e: f32 = std.f32.cos(rz)
-    let f: f32 = std.f32.sin(rz)
+    let (b, a): (f32, f32) = std.f32.sin_cos(rx)
+    let (d, c): (f32, f32) = std.f32.sin_cos(ry)
+    let (f, e): (f32, f32) = std.f32.sin_cos(rz)
     let ae: f32 = a * e
     let af: f32 = a * f
     let be: f32 = b * e
@@ -484,8 +474,8 @@ pub fn quat_slerp(a: [f32; 4], b_in: [f32; 4], t: f32) -> [f32; 4] {
     let theta0: f32 = std.f32.acos(clamp_f32(dot, -1.0f32, 1.0f32))
     let theta: f32 = theta0 * t
     let sin0: f32 = std.f32.sin(theta0)
-    let sint: f32 = std.f32.sin(theta)
-    let s0: f32 = std.f32.cos(theta) - dot * sint / sin0
+    let (sint, cost): (f32, f32) = std.f32.sin_cos(theta)
+    let s0: f32 = cost - dot * sint / sin0
     let s1: f32 = sint / sin0
     [
         s0 * a[0u64] + s1 * b[0u64],

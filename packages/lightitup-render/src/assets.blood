@@ -13,30 +13,20 @@ priv fn read_render_ffi_str(n: i64, buf: [u8]) -> Option<str> {
     if n < 0i64 { return .None }
     let len: u64 = n.to_u64()
     if len > buf.len() { return .None }
-    let out: Vec<u8> = Vec.with_capacity<u8>(len)
-    let i: u64 = 0u64
-    while i < len {
-        out.push(buf[i])
-        i = i + 1u64
-    }
-    .Some(std.text.from_utf8_lossy(out.view_of()))
+    .Some(std.text.from_utf8_lossy(buf[0u64..len]))
 }
 
 pub fn canonicalize_file(path: str) -> Option<str> needs { RenderHostAbi } {
-    let bytes: Vec<u8> = std.bytes.of_str(path)
-    let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
-    let k: u64 = 0u64
-    while k < 4096u64 { buf.push(0u8); k = k + 1u64 }
-    let n: i64 = RenderHostAbi.liup_render_canonical_file(bytes.view_of(), mut buf)
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096u64)
+    let bytes: [u8] = path
+    let n: i64 = RenderHostAbi.liup_render_canonical_file(bytes, mut buf)
     read_render_ffi_str(n, buf.view_of())
 }
 
 pub fn canonicalize_dir(path: str) -> Option<str> needs { RenderHostAbi } {
-    let bytes: Vec<u8> = std.bytes.of_str(path)
-    let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
-    let k: u64 = 0u64
-    while k < 4096u64 { buf.push(0u8); k = k + 1u64 }
-    let n: i64 = RenderHostAbi.liup_render_canonical_dir(bytes.view_of(), mut buf)
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096u64)
+    let bytes: [u8] = path
+    let n: i64 = RenderHostAbi.liup_render_canonical_dir(bytes, mut buf)
     read_render_ffi_str(n, buf.view_of())
 }
 

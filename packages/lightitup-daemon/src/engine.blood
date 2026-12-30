@@ -99,24 +99,15 @@ priv fn json_err(msg: str) -> lightitup.protocol.JsonValue {
 }
 
 priv fn json_get_str_or(obj: lightitup.protocol.JsonValue, key: str, fallback: str) -> str {
-    match lightitup.protocol.json_obj_get(obj, key) {
-        .Some(v) => lightitup.protocol.json_as_str(v) ?? fallback,
-        .None => fallback,
-    }
+    lightitup.protocol.json_get_str(obj, key) ?? fallback
 }
 
 priv fn json_get_i64_opt(obj: lightitup.protocol.JsonValue, key: str) -> Option<i64> {
-    match lightitup.protocol.json_obj_get(obj, key) {
-        .Some(v) => lightitup.protocol.json_as_i64(v),
-        .None => .None,
-    }
+    lightitup.protocol.json_get_i64(obj, key)
 }
 
 priv fn json_get_bool_opt(obj: lightitup.protocol.JsonValue, key: str) -> Option<bool> {
-    match lightitup.protocol.json_obj_get(obj, key) {
-        .Some(v) => lightitup.protocol.json_as_bool(v),
-        .None => .None,
-    }
+    lightitup.protocol.json_get_bool(obj, key)
 }
 
 priv fn read_entry_mtime(path: str) -> u64 needs { std.sys.Fs } {
@@ -547,19 +538,15 @@ pub fn DaemonEngine.rpc_dispatch(
         let id: str = json_get_str_or(params, "id", "")
         return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
             .Some(idx) => {
-                if json_get_i64_opt(params.clone(), "x") is .Some(xv) { engine.widgets[idx].rect.x = xv.to_i32() }
-                if json_get_i64_opt(params.clone(), "y") is .Some(yv) { engine.widgets[idx].rect.y = yv.to_i32() }
-                if json_get_i64_opt(params.clone(), "width") is .Some(wv) { engine.widgets[idx].rect.width = wv.to_i32() }
-                if json_get_i64_opt(params.clone(), "height") is .Some(hv) { engine.widgets[idx].rect.height = hv.to_i32() }
-                if lightitup.protocol.json_obj_get(params.clone(), "layer") is .Some(lv) {
-                    if lightitup.protocol.json_as_str(lv) is .Some(ls) {
-                        if lightitup.protocol.window_layer_from_str(ls) is .Ok(l) { engine.widgets[idx].layer = l }
-                    }
+                if json_get_i64_opt(params, "x") is .Some(xv) { engine.widgets[idx].rect.x = xv.to_i32() }
+                if json_get_i64_opt(params, "y") is .Some(yv) { engine.widgets[idx].rect.y = yv.to_i32() }
+                if json_get_i64_opt(params, "width") is .Some(wv) { engine.widgets[idx].rect.width = wv.to_i32() }
+                if json_get_i64_opt(params, "height") is .Some(hv) { engine.widgets[idx].rect.height = hv.to_i32() }
+                if lightitup.protocol.json_get_str(params, "layer") is .Some(ls) {
+                    if lightitup.protocol.window_layer_from_str(ls) is .Ok(l) { engine.widgets[idx].layer = l }
                 }
-                if lightitup.protocol.json_obj_get(params, "clickThrough") is .Some(cv) {
-                    if lightitup.protocol.json_as_str(cv) is .Some(cs) {
-                        if lightitup.protocol.click_through_from_str(cs) is .Ok(c) { engine.widgets[idx].click_through = c }
-                    }
+                if lightitup.protocol.json_get_str(params, "clickThrough") is .Some(cs) {
+                    if lightitup.protocol.click_through_from_str(cs) is .Ok(c) { engine.widgets[idx].click_through = c }
                 }
                 sync_persisted(mut engine)
                 widget_summary_json(engine.widgets[idx].clone())
@@ -682,13 +669,10 @@ pub fn DaemonEngine.rpc_dispatch(
         ])
     }
     if method == "data.push" {
-        let topic: str = json_get_str_or(params.clone(), "topic", "")
+        let topic: str = json_get_str_or(params, "topic", "")
         if topic.len() == 0u64 { return json_err("data.push requires `topic`") }
-        let data: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params.clone(), "data") ?? lightitup.protocol.json_null()
-        let ttl_ms: Option<u64> = match lightitup.protocol.json_obj_get(params, "ttlMs") {
-            .Some(v) => lightitup.protocol.json_as_u64(v),
-            .None => .None,
-        }
+        let data: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params, "data") ?? lightitup.protocol.json_null()
+        let ttl_ms: Option<u64> = lightitup.protocol.json_get_u64(params, "ttlMs")
         let now_ms: i64 = lightitup.sources.now_unix_ms()
         let env: lightitup.protocol.TopicEnvelope = lightitup.protocol.TopicEnvelope {
             topic: topic.clone(),
@@ -883,7 +867,7 @@ pub fn run_daemon_ipc_loop(
     if server < 0i64 {
         return .Err("failed to bind daemon IPC at `${engine.config.pipe_name}` (code ${server})")
     }
-    let req_buf: Vec<u8> = make_ipc_buf(1_048_576u64)
+    let req_buf: Vec<u8> = std.Vec.zeroed_u8(1_048_576u64)
     while engine.running {
         let conn: i64 = IpcHostAbi.liup_ipc_accept(server, 250u64)
         if conn > 0i64 {

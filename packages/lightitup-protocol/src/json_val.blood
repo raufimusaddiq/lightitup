@@ -124,7 +124,87 @@ pub fn json_obj_get_first(v: JsonValue, keys: [str]) -> Option<JsonValue> {
 }
 
 pub fn json_obj_has(v: JsonValue, key: str) -> bool {
-    json_obj_get(v, key) is .Some(_)
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn json_get_str(v: JsonValue, key: str) -> Option<str> {
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return json_as_str(entries[i].1)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_get_i64(v: JsonValue, key: str) -> Option<i64> {
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return json_as_i64(entries[i].1)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_get_u64(v: JsonValue, key: str) -> Option<u64> {
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return json_as_u64(entries[i].1)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_get_f64(v: JsonValue, key: str) -> Option<f64> {
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return json_as_f64(entries[i].1)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_get_bool(v: JsonValue, key: str) -> Option<bool> {
+    match v {
+        JsonValue.Object { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return json_as_bool(entries[i].1)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 pub fn json_obj_set(mut v: JsonValue, key: str, move val: JsonValue) {
@@ -209,10 +289,15 @@ pub fn json_eq(a: JsonValue, b: JsonValue) -> bool {
         (JsonValue.Object { entries: xs }, JsonValue.Object { entries: ys }) => {
             if xs.len() != ys.len() { return false }
             for i in 0u64..xs.len() {
-                match json_obj_get(JsonValue.Object { entries: ys.clone() }, xs[i].0) {
-                    .Some(yv) => if !json_eq(xs[i].1, yv) { return false },
-                    .None => return false,
+                let matched: bool = false
+                for j in 0u64..ys.len() {
+                    if ys[j].0 == xs[i].0 {
+                        if !json_eq(xs[i].1, ys[j].1) { return false }
+                        matched = true
+                        break
+                    }
                 }
+                if !matched { return false }
             }
             true
         }
@@ -261,7 +346,7 @@ pub fn json_push_escaped_str(mut out: std.bytes.Bytes, s: str) {
 }
 
 priv fn json_f64_is_finite(f: f64) -> bool {
-    f == f && (f - f) == 0.0
+    std.f64.is_finite(f)
 }
 
 priv fn json_encode_into(v: JsonValue, mut out: std.bytes.Bytes, pretty: bool, depth: u64) {
@@ -428,8 +513,7 @@ priv fn jp_parse_string(mut p: JsonParser) -> Result<str, str> {
                         }
                         if low >= 56320u32 && low <= 57343u32 {
                             let full: u32 = 65536u32 + (((code - 55296u32) << 10u32) | (low - 56320u32))
-                            let ch_s: str = std.text.from_scalar(full)
-                            out.push_str(ch_s)
+                            let _ = out.push_scalar(full)
                         } else {
                             return .Err("invalid low surrogate in JSON string")
                         }
@@ -439,8 +523,7 @@ priv fn jp_parse_string(mut p: JsonParser) -> Result<str, str> {
                 } else if code >= 56320u32 && code <= 57343u32 {
                     return .Err("lone low surrogate in JSON string")
                 } else {
-                    let ch_s: str = std.text.from_scalar(code)
-                    out.push_str(ch_s)
+                    let _ = out.push_scalar(code)
                 }
             } else {
                 return .Err("invalid escape sequence in JSON string")
@@ -596,17 +679,20 @@ priv fn jp_parse_value(mut p: JsonParser, depth: u64) -> Result<JsonValue, str> 
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }
-            let val_copy: JsonValue = val.clone()
-            let replaced: bool = false
+            let dup_idx: Option<u64> = .None
             for i in 0u64..entries.len() {
                 if entries[i].0 == key {
-                    let _ = std.mem.replace(mut entries[i].1, move val_copy)
-                    replaced = true
+                    dup_idx = .Some(i)
                     break
                 }
             }
-            if !replaced {
-                entries.push((move key, move val))
+            match dup_idx {
+                .Some(idx) => {
+                    let _ = std.mem.replace(mut entries[idx].1, move val)
+                }
+                .None => {
+                    entries.push((move key, move val))
+                }
             }
             jp_skip_ws(mut p)
             if p.pos >= p.src.len() { return .Err("unterminated JSON object") }
@@ -641,8 +727,8 @@ pub fn json_parse_bytes(bytes: [u8]) -> Result<JsonValue, str> {
 }
 
 pub fn json_parse(s: str) -> Result<JsonValue, str> {
-    let bytes: Vec<u8> = std.bytes.of_str(s)
-    json_parse_bytes(bytes.view_of())
+    let bytes: [u8] = s
+    json_parse_bytes(bytes)
 }
 
 /// Converts a parsed `toml.Value` into `JsonValue` via `toml.encode_json`.

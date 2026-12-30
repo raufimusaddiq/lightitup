@@ -23,6 +23,15 @@ priv fn tone_map_channel(x_in: f32, mode: lightitup.protocol.ToneMapping) -> f32
     }
 }
 
+priv struct ResolvedLight {
+    kind: lightitup.protocol.LightKind
+    position: [f32; 3]
+    target: [f32; 3]
+    lin_rgb: [f32; 3]
+    ground_lin: [f32; 3]
+    intensity: f32
+}
+
 priv fn shade_vertex_color(
     world_pos: [f32; 3],
     world_n: [f32; 3],
@@ -31,6 +40,9 @@ priv fn shade_vertex_color(
     emissive_rgb: [f32; 3],
     metalness: f32,
     roughness: f32,
+    amb_c: Rgba,
+    lights: [ResolvedLight],
+    fog_lin: [f32; 3],
     scene: lightitup.protocol.Scene3dSpec,
 ) -> [f32; 3] {
     let n: [f32; 3] = norm3(world_n)
@@ -40,10 +52,6 @@ priv fn shade_vertex_color(
     if shininess < 2.0f32 { shininess = 2.0f32 }
     if shininess > 128.0f32 { shininess = 128.0f32 }
 
-    let amb_c: Rgba = match scene.ambient_color {
-        .Some(s) => parse_color(s.clone()) ?? rgba_new(0.2f32, 0.24f32, 0.32f32, 1.0f32),
-        .None => rgba_new(0.22f32, 0.26f32, 0.35f32, 1.0f32),
-    }
     let amb_i: f32 = if scene.ambient_intensity > 0.0f32 { scene.ambient_intensity } else { 0.35f32 }
     let out_r: f32 = base_rgb[0u64] * amb_c.r * amb_i * (1.0f32 - metalness * 0.5f32) + emissive_rgb[0u64]
     let out_g: f32 = base_rgb[1u64] * amb_c.g * amb_i * (1.0f32 - metalness * 0.5f32) + emissive_rgb[1u64]
@@ -60,7 +68,7 @@ priv fn shade_vertex_color(
     let f0_g: f32 = 0.04f32 * (1.0f32 - metalness) + base_rgb[1u64] * metalness
     let f0_b: f32 = 0.04f32 * (1.0f32 - metalness) + base_rgb[2u64] * metalness
 
-    let light_count: u64 = scene.lights.len()
+    let light_count: u64 = lights.len()
     if light_count == 0u64 {
         // Default key light from upper-right-front so unlit previews remain legible
         let l: [f32; 3] = norm3([0.55f32, 0.8f32, 0.65f32])
@@ -74,11 +82,10 @@ priv fn shade_vertex_color(
     } else {
         let li: u64 = 0u64
         while li < light_count {
-            let lt: lightitup.protocol.Light3dSpec = scene.lights[li].clone()
-            let lc: Rgba = parse_color(lt.color.clone()) ?? rgba_white()
-            let lr: f32 = srgb_to_linear(lc.r) * lt.intensity
-            let lg: f32 = srgb_to_linear(lc.g) * lt.intensity
-            let lb: f32 = srgb_to_linear(lc.b) * lt.intensity
+            let lt: ResolvedLight = lights[li]
+            let lr: f32 = lt.lin_rgb[0u64] * lt.intensity
+            let lg: f32 = lt.lin_rgb[1u64] * lt.intensity
+            let lb: f32 = lt.lin_rgb[2u64] * lt.intensity
             match lt.kind {
                 lightitup.protocol.LightKind.Ambient => {
                     out_r = out_r + base_rgb[0u64] * lr * 0.3f32
@@ -86,11 +93,10 @@ priv fn shade_vertex_color(
                     out_b = out_b + base_rgb[2u64] * lb * 0.3f32
                 },
                 lightitup.protocol.LightKind.Hemisphere => {
-                    let gc: Rgba = match lt.ground_color { .Some(gs) => parse_color(gs.clone()) ?? rgba_new(0.15f32, 0.15f32, 0.18f32, 1.0f32), .None => rgba_new(0.15f32, 0.15f32, 0.18f32, 1.0f32) }
                     let ht: f32 = clamp_f32(n[1u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
-                    out_r = out_r + base_rgb[0u64] * (srgb_to_linear(gc.r) * (1.0f32 - ht) + srgb_to_linear(lc.r) * ht) * lt.intensity * 0.4f32
-                    out_g = out_g + base_rgb[1u64] * (srgb_to_linear(gc.g) * (1.0f32 - ht) + srgb_to_linear(lc.g) * ht) * lt.intensity * 0.4f32
-                    out_b = out_b + base_rgb[2u64] * (srgb_to_linear(gc.b) * (1.0f32 - ht) + srgb_to_linear(lc.b) * ht) * lt.intensity * 0.4f32
+                    out_r = out_r + base_rgb[0u64] * (lt.ground_lin[0u64] * (1.0f32 - ht) + lt.lin_rgb[0u64] * ht) * lt.intensity * 0.4f32
+                    out_g = out_g + base_rgb[1u64] * (lt.ground_lin[1u64] * (1.0f32 - ht) + lt.lin_rgb[1u64] * ht) * lt.intensity * 0.4f32
+                    out_b = out_b + base_rgb[2u64] * (lt.ground_lin[2u64] * (1.0f32 - ht) + lt.lin_rgb[2u64] * ht) * lt.intensity * 0.4f32
                 },
                 _ => {
                     let l_vec: [f32; 3] = match lt.kind {
@@ -119,19 +125,18 @@ priv fn shade_vertex_color(
     // Apply distance fog if configured
     match scene.fog {
         .Some(fg) => {
-            let fc: Rgba = parse_color(fg.color.clone()) ?? rgba_new(0.05f32, 0.07f32, 0.12f32, 1.0f32)
             let d: f32 = len3(sub3(cam_pos, world_pos))
             let f_amt: f32 = match fg.density {
-                .Some(den) => clamp_f32(1.0f32 - std.f32.pow(2.7182818f32, -den * den * d * d), 0.0f32, 1.0f32),
+                .Some(den) => clamp_f32(1.0f32 - std.f32.exp(-den * den * d * d), 0.0f32, 1.0f32),
                 .None => {
                     let nf: f32 = fg.near ?? 5.0f32
                     let ff: f32 = fg.far ?? 30.0f32
                     if ff > nf { clamp_f32((d - nf) / (ff - nf), 0.0f32, 1.0f32) } else { 0.0f32 }
                 },
             }
-            out_r = out_r * (1.0f32 - f_amt) + srgb_to_linear(fc.r) * f_amt
-            out_g = out_g * (1.0f32 - f_amt) + srgb_to_linear(fc.g) * f_amt
-            out_b = out_b * (1.0f32 - f_amt) + srgb_to_linear(fc.b) * f_amt
+            out_r = out_r * (1.0f32 - f_amt) + fog_lin[0u64] * f_amt
+            out_g = out_g * (1.0f32 - f_amt) + fog_lin[1u64] * f_amt
+            out_b = out_b * (1.0f32 - f_amt) + fog_lin[2u64] * f_amt
         },
         .None => {},
     }
@@ -251,6 +256,36 @@ pub fn render_scene_3d_to_rgba(
     }
     let cam: ResolvedCamera = resolve_camera(cam_spec, aspect)
     let exp: f32 = if std.f32.is_finite(scene.exposure) && scene.exposure > 0.0f32 { scene.exposure } else { 1.0f32 }
+    let amb_c: Rgba = match scene.ambient_color {
+        .Some(s) => parse_color(s.clone()) ?? rgba_new(0.2f32, 0.24f32, 0.32f32, 1.0f32),
+        .None => rgba_new(0.22f32, 0.26f32, 0.35f32, 1.0f32),
+    }
+    let lights: Vec<ResolvedLight> = Vec.with_capacity<ResolvedLight>(scene.lights.len())
+    let rli: u64 = 0u64
+    while rli < scene.lights.len() {
+        let lt: lightitup.protocol.Light3dSpec = scene.lights[rli].clone()
+        let lc: Rgba = parse_color(lt.color.clone()) ?? rgba_white()
+        let gc: Rgba = match lt.ground_color {
+            .Some(gs) => parse_color(gs.clone()) ?? rgba_new(0.15f32, 0.15f32, 0.18f32, 1.0f32),
+            .None => rgba_new(0.15f32, 0.15f32, 0.18f32, 1.0f32),
+        }
+        lights.push(ResolvedLight {
+            kind: lt.kind,
+            position: lt.position,
+            target: lt.target,
+            lin_rgb: [srgb_to_linear(lc.r), srgb_to_linear(lc.g), srgb_to_linear(lc.b)],
+            ground_lin: [srgb_to_linear(gc.r), srgb_to_linear(gc.g), srgb_to_linear(gc.b)],
+            intensity: lt.intensity,
+        })
+        rli = rli + 1u64
+    }
+    let fog_lin: [f32; 3] = match scene.fog {
+        .Some(fg) => {
+            let fc: Rgba = parse_color(fg.color.clone()) ?? rgba_new(0.05f32, 0.07f32, 0.12f32, 1.0f32)
+            [srgb_to_linear(fc.r), srgb_to_linear(fc.g), srgb_to_linear(fc.b)]
+        },
+        .None => [0.0f32, 0.0f32, 0.0f32],
+    }
 
     let mi: u64 = 0u64
     while mi < scene.meshes.len() {
@@ -349,9 +384,9 @@ pub fn render_scene_3d_to_rgba(
                                 if mesh.side == lightitup.protocol.Side.Back {
                                     n0 = scale3(n0, -1.0f32); n1 = scale3(n1, -1.0f32); n2 = scale3(n2, -1.0f32)
                                 }
-                                let c0: [f32; 3] = shade_vertex_color(w0, n0, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, scene.clone())
-                                let c1: [f32; 3] = shade_vertex_color(w1, n1, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, scene.clone())
-                                let c2: [f32; 3] = shade_vertex_color(w2, n2, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, scene.clone())
+                                let c0: [f32; 3] = shade_vertex_color(w0, n0, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, amb_c, lights.view_of(), fog_lin, scene)
+                                let c1: [f32; 3] = shade_vertex_color(w1, n1, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, amb_c, lights.view_of(), fog_lin, scene)
+                                let c2: [f32; 3] = shade_vertex_color(w2, n2, cam.position, base_lin, em_rgb, mesh.metalness, mesh.roughness, amb_c, lights.view_of(), fog_lin, scene)
                                 let minx_f: f32 = clamp_f32(std.f32.floor(min3(s0[0u64], s1[0u64], s2[0u64])), 0.0f32, (w - 1u32).to_f32())
                                 let maxx_f: f32 = clamp_f32(std.f32.ceil(max3(s0[0u64], s1[0u64], s2[0u64])), 0.0f32, (w - 1u32).to_f32())
                                 let miny_f: f32 = clamp_f32(std.f32.floor(min3(s0[1u64], s1[1u64], s2[1u64])), 0.0f32, (h - 1u32).to_f32())

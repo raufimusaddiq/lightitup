@@ -36,18 +36,9 @@ pub fn run_argv_raw(argv: [str], working_dir: Option<str>, timeout_ms: u64) -> R
         .Ok(v) => move v,
         .Err(e) => return .Err("invalid command runner output: ${e}"),
     }
-    let code: i32 = match lightitup.protocol.json_obj_get(val.clone(), "exitCode") {
-        .Some(cv) => (lightitup.protocol.json_as_i64(cv) ?? -1i64).to_i32(),
-        .None => -1i32,
-    }
-    let stdout_s: str = match lightitup.protocol.json_obj_get(val.clone(), "stdout") {
-        .Some(sv) => lightitup.protocol.json_as_str(sv) ?? "",
-        .None => "",
-    }
-    let stderr_s: str = match lightitup.protocol.json_obj_get(val, "stderr") {
-        .Some(sv) => lightitup.protocol.json_as_str(sv) ?? "",
-        .None => "",
-    }
+    let code: i32 = (lightitup.protocol.json_get_i64(val, "exitCode") ?? -1i64).to_i32()
+    let stdout_s: str = lightitup.protocol.json_get_str(val, "stdout") ?? ""
+    let stderr_s: str = lightitup.protocol.json_get_str(val, "stderr") ?? ""
     .Ok((code, stdout_s, stderr_s))
 }
 
@@ -149,21 +140,11 @@ pub fn run_command_source(
 }
 
 pub fn ascii_lower_src(s: str) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
-    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
-    let i: u64 = 0u64
-    while i < b.len() {
-        let ch: u8 = b[i]
-        if ch >= 65u8 && ch <= 90u8 { out.push(ch + 32u8) } else { out.push(ch) }
-        i = i + 1u64
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    std.text.ascii_lower_str(s)
 }
 
 pub fn trim_end_ws_src(s: str) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
+    let b: [u8] = s
     let hi: u64 = b.len()
     while hi > 0u64 && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) {
         hi = hi - 1u64

@@ -3,53 +3,20 @@
 namespace lightitup.runtime
 
 priv fn rt_trim(s: str) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
-    let lo: u64 = 0u64
-    let hi: u64 = b.len()
-    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo = lo + 1u64 }
-    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) { hi = hi - 1u64 }
-    std.text.from_utf8_lossy(b[lo..hi])
+    std.text.trim(s)
 }
 
 priv fn rt_ascii_lower(s: str) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < b.len() {
-        let ch: u8 = b[i]
-        if ch >= 65u8 && ch <= 90u8 { out.push_byte(ch + 32u8) } else { out.push_byte(ch) }
-        i = i + 1u64
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    std.text.ascii_lower_str(s)
 }
 
 priv fn rt_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
-    let hv: Vec<u8> = std.bytes.of_str(hay)
-    let nv: Vec<u8> = std.bytes.of_str(needle)
-    let hb: [u8] = hv.view_of()
-    let nb: [u8] = nv.view_of()
-    if nb.len() == 0u64 { return .Some(start) }
-    if start + nb.len() > hb.len() { return .None }
-    let lim: u64 = hb.len() - nb.len()
-    let i: u64 = start
-    while i <= lim {
-        let ok: bool = true
-        let j: u64 = 0u64
-        while j < nb.len() {
-            if hb[i + j] != nb[j] { ok = false; break }
-            j = j + 1u64
-        }
-        if ok { return .Some(i) }
-        i = i + 1u64
-    }
-    .None
+    if needle.len() == 0u64 { return .Some(start) }
+    try { .Some(std.text.find_from(hay, needle, start)?) } catch { _ => .None }
 }
 
 priv fn rt_substr(s: str, lo: u64, hi: u64) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
+    let b: [u8] = s
     let c_lo: u64 = if lo > b.len() { b.len() } else { lo }
     let c_hi: u64 = if hi > b.len() { b.len() } else { hi }
     if c_hi <= c_lo { return "" }
@@ -57,18 +24,7 @@ priv fn rt_substr(s: str, lo: u64, hi: u64) -> str {
 }
 
 priv fn rt_ends_with(s: str, suf: str) -> bool {
-    let sv: Vec<u8> = std.bytes.of_str(s)
-    let fv: Vec<u8> = std.bytes.of_str(suf)
-    let sb: [u8] = sv.view_of()
-    let fb: [u8] = fv.view_of()
-    if fb.len() > sb.len() { return false }
-    let off: u64 = sb.len() - fb.len()
-    let i: u64 = 0u64
-    while i < fb.len() {
-        if sb[off + i] != fb[i] { return false }
-        i = i + 1u64
-    }
-    true
+    std.text.ends_with(s, suf)
 }
 
 priv fn rt_split_byte(s: str, delim: u8) -> Vec<str> {

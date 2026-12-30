@@ -173,14 +173,14 @@ pub fn build_sphere(radius: f32, segs_in: u32) -> Geometry {
     while y <= rings {
         let vf: f32 = y.to_f32() / rings.to_f32()
         let phi: f32 = vf * std.f32.PI
-        let sy: f32 = std.f32.cos(phi)
-        let sr: f32 = std.f32.sin(phi)
+        let (sr, sy): (f32, f32) = std.f32.sin_cos(phi)
         let x: u32 = 0u32
         while x <= segs {
             let uf: f32 = x.to_f32() / segs.to_f32()
             let th: f32 = uf * 2.0f32 * std.f32.PI
-            let nx: f32 = sr * std.f32.cos(th)
-            let nz: f32 = sr * std.f32.sin(th)
+            let (st, ct): (f32, f32) = std.f32.sin_cos(th)
+            let nx: f32 = sr * ct
+            let nz: f32 = sr * st
             v.push(Vertex3d { pos: [nx * radius, sy * radius, nz * radius], normal: [nx, sy, nz], uv: [uf, vf] })
             x = x + 1u32
         }
@@ -212,8 +212,7 @@ pub fn build_cylinder(radius_top: f32, radius_bot: f32, height: f32, segs_in: u3
     while i <= segs {
         let u: f32 = i.to_f32() / segs.to_f32()
         let th: f32 = u * 2.0f32 * std.f32.PI
-        let ct: f32 = std.f32.cos(th)
-        let st: f32 = std.f32.sin(th)
+        let (st, ct): (f32, f32) = std.f32.sin_cos(th)
         let n: [f32; 3] = norm3([ct, slope, st])
         v.push(Vertex3d { pos: [ct * radius_top, hy, st * radius_top], normal: n, uv: [u, 0.0f32] })
         v.push(Vertex3d { pos: [ct * radius_bot, -hy, st * radius_bot], normal: n, uv: [u, 1.0f32] })
@@ -233,7 +232,7 @@ pub fn build_cylinder(radius_top: f32, radius_bot: f32, height: f32, segs_in: u3
         let k: u32 = 0u32
         while k <= segs {
             let th: f32 = (k.to_f32() / segs.to_f32()) * 2.0f32 * std.f32.PI
-            let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+            let (st, ct): (f32, f32) = std.f32.sin_cos(th)
             v.push(Vertex3d { pos: [ct * radius_top, hy, st * radius_top], normal: [0.0f32, 1.0f32, 0.0f32], uv: [ct * 0.5f32 + 0.5f32, st * 0.5f32 + 0.5f32] })
             k = k + 1u32
         }
@@ -250,7 +249,7 @@ pub fn build_cylinder(radius_top: f32, radius_bot: f32, height: f32, segs_in: u3
         let k: u32 = 0u32
         while k <= segs {
             let th: f32 = (k.to_f32() / segs.to_f32()) * 2.0f32 * std.f32.PI
-            let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+            let (st, ct): (f32, f32) = std.f32.sin_cos(th)
             v.push(Vertex3d { pos: [ct * radius_bot, -hy, st * radius_bot], normal: [0.0f32, -1.0f32, 0.0f32], uv: [ct * 0.5f32 + 0.5f32, st * 0.5f32 + 0.5f32] })
             k = k + 1u32
         }
@@ -272,12 +271,12 @@ pub fn build_torus(major_r: f32, tube_r: f32, radial_segs: u32, tubular_segs: u3
     while i <= ts {
         let u: f32 = i.to_f32() / ts.to_f32()
         let phi: f32 = u * 2.0f32 * std.f32.PI
-        let cp: f32 = std.f32.cos(phi); let sp: f32 = std.f32.sin(phi)
+        let (sp, cp): (f32, f32) = std.f32.sin_cos(phi)
         let j: u32 = 0u32
         while j <= rs {
             let vf: f32 = j.to_f32() / rs.to_f32()
             let th: f32 = vf * 2.0f32 * std.f32.PI
-            let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+            let (st, ct): (f32, f32) = std.f32.sin_cos(th)
             let rr: f32 = major_r + tube_r * ct
             v.push(Vertex3d {
                 pos: [rr * cp, tube_r * st, rr * sp],
@@ -323,7 +322,7 @@ pub fn build_ring(inner_r: f32, outer_r: f32, segs_in: u32) -> Geometry {
     let i: u32 = 0u32
     while i <= segs {
         let th: f32 = (i.to_f32() / segs.to_f32()) * 2.0f32 * std.f32.PI
-        let ct: f32 = std.f32.cos(th); let st: f32 = std.f32.sin(th)
+        let (st, ct): (f32, f32) = std.f32.sin_cos(th)
         v.push(Vertex3d { pos: [ct * inner_r, 0.0f32, st * inner_r], normal: [0.0f32, 1.0f32, 0.0f32], uv: [i.to_f32() / segs.to_f32(), 0.0f32] })
         v.push(Vertex3d { pos: [ct * outer_r, 0.0f32, st * outer_r], normal: [0.0f32, 1.0f32, 0.0f32], uv: [i.to_f32() / segs.to_f32(), 1.0f32] })
         i = i + 1u32
@@ -353,14 +352,14 @@ pub fn build_capsule(radius: f32, height: f32, segs_in: u32) -> Geometry {
         } else {
             (-half_h, std.f32.PI * 0.5f32 + ((r - rings_cap - 1u32).to_f32() / rings_cap.to_f32()) * std.f32.PI * 0.5f32)
         }
-        let ny: f32 = std.f32.cos(phi)
-        let nr: f32 = std.f32.sin(phi)
+        let (nr, ny): (f32, f32) = std.f32.sin_cos(phi)
         let c: u32 = 0u32
         while c <= segs {
             let u: f32 = c.to_f32() / segs.to_f32()
             let th: f32 = u * 2.0f32 * std.f32.PI
-            let nx: f32 = nr * std.f32.cos(th)
-            let nz: f32 = nr * std.f32.sin(th)
+            let (st, ct): (f32, f32) = std.f32.sin_cos(th)
+            let nx: f32 = nr * ct
+            let nz: f32 = nr * st
             v.push(Vertex3d { pos: [nx * radius, y_off + ny * radius, nz * radius], normal: [nx, ny, nz], uv: [u, r.to_f32() / total_rings.to_f32()] })
             c = c + 1u32
         }

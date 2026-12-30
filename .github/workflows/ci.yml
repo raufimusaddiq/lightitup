@@ -78,20 +78,22 @@ jobs:
           done
 
   blood-conformance:
-    name: Blood v0.0.22 Workspace, Tests & Build (ubuntu-latest)
+    name: Blood v0.0.26 Workspace, Tests & Build (ubuntu-latest)
     needs: bend-proofs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Blood v0.0.22 toolchain
+      - name: Install Blood v0.0.26 toolchain
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz -o /tmp/blood.tar.gz
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o /tmp/blood.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.blood"
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
           BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood | head -n 1)"
           BLOOD_DIR="$(dirname "$BLOOD_BIN")"
           chmod +x "$BLOOD_BIN"
@@ -109,5 +111,5 @@ jobs:
             blood test "$p/src/"
           done
           blood test vendor/psychoscript/src/runtime_tests.blood
-          blood build lightitup.cli.main -o ./lightitup
+          blood build --release lightitup.cli.main -o ./lightitup
           ./lightitup --version

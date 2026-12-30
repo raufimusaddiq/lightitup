@@ -27,9 +27,7 @@ priv fn stitch_filmstrip_rgba(frames: [lightitup.render.RenderOutput]) -> (Vec<u
         i = i + 1u64
     }
     let cap: u64 = total_w.to_u64() * max_h.to_u64() * 4u64
-    let dst: Vec<u8> = Vec.with_capacity<u8>(cap)
-    let k: u64 = 0u64
-    while k < cap { dst.push(0u8); k = k + 1u64 }
+    let dst: Vec<u8> = std.Vec.zeroed_u8(cap)
 
     let x_off: u32 = 0u32
     let fi: u64 = 0u64
@@ -305,50 +303,30 @@ priv fn render_dir_with_state(
 }
 
 pub fn preview_widget_draft(opts: lightitup.protocol.JsonValue) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Clock, std.sys.Fs, lightitup.runtime.ProcHostAbi } {
-    let dir: str = match lightitup.protocol.json_obj_get(opts.clone(), "dir") {
-        .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
-        .None => "",
-    }
-    let code: str = match lightitup.protocol.json_obj_get(opts.clone(), "code") {
-        .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
-        .None => "",
-    }
+    let dir: str = lightitup.protocol.json_get_str(opts, "dir") ?? ""
+    let code: str = lightitup.protocol.json_get_str(opts, "code") ?? ""
     if dir.len() == 0u64 && code.len() == 0u64 {
         return .Err("previewDraft requires `dir` or inline `code`")
     }
-    let frames: u32 = match lightitup.protocol.json_obj_get(opts.clone(), "frames") {
-        .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 1u64).to_u32(),
-        .None => 1u32,
-    }
-    let dt_ms: u32 = match lightitup.protocol.json_obj_get(opts.clone(), "dtMs") {
-        .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 100u64).to_u32(),
-        .None => 100u32,
-    }
+    let frames: u32 = (lightitup.protocol.json_get_u64(opts, "frames") ?? 1u64).to_u32()
+    let dt_ms: u32 = (lightitup.protocol.json_get_u64(opts, "dtMs") ?? 100u64).to_u32()
     let mock_srcs: Vec<(str, lightitup.protocol.JsonValue)> = extract_mock_sources(opts.clone())
-    let theme: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(opts.clone(), "theme") ?? lightitup.protocol.json_empty_object()
+    let theme: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(opts, "theme") ?? lightitup.protocol.json_empty_object()
     let rep: PreviewDraftReport = if dir.len() > 0u64 {
         match preview_widget_dir(dir, mock_srcs.view_of(), theme, frames, dt_ms) {
             .Ok(r) => move r,
             .Err(e) => return .Err(e),
         }
     } else {
-        let w: u32 = match lightitup.protocol.json_obj_get(opts.clone(), "width") {
-            .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 280u64).to_u32(),
-            .None => 280u32,
-        }
-        let h: u32 = match lightitup.protocol.json_obj_get(opts.clone(), "height") {
-            .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 120u64).to_u32(),
-            .None => 120u32,
-        }
+        let w: u32 = (lightitup.protocol.json_get_u64(opts, "width") ?? 280u64).to_u32()
+        let h: u32 = (lightitup.protocol.json_get_u64(opts, "height") ?? 120u64).to_u32()
         match preview_inline_code(code, w, h, mock_srcs.view_of(), theme, lightitup.render.interaction_state_default()) {
             .Ok(r) => move r,
             .Err(e) => return .Err(e),
         }
     }
-    if lightitup.protocol.json_obj_get(opts, "outPath") is .Some(op) {
-        if lightitup.protocol.json_as_str(op) is .Some(out_p) {
-            let _ = try std.sys.Fs.write(out_p, rep.png.clone())
-        }
+    if lightitup.protocol.json_get_str(opts, "outPath") is .Some(out_p) {
+        let _ = try std.sys.Fs.write(out_p, rep.png.clone())
     }
     let logs_j: Vec<lightitup.protocol.JsonValue> = []
     let li: u64 = 0u64
@@ -380,35 +358,17 @@ priv fn state_item_json(label: str, rep: PreviewDraftReport) -> lightitup.protoc
 }
 
 pub fn preview_widget_states(opts: lightitup.protocol.JsonValue) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Clock, std.sys.Fs, lightitup.runtime.ProcHostAbi } {
-    let dir: str = match lightitup.protocol.json_obj_get(opts.clone(), "dir") {
-        .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
-        .None => "",
-    }
-    let code: str = match lightitup.protocol.json_obj_get(opts.clone(), "code") {
-        .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
-        .None => "",
-    }
+    let dir: str = lightitup.protocol.json_get_str(opts, "dir") ?? ""
+    let code: str = lightitup.protocol.json_get_str(opts, "code") ?? ""
     if dir.len() == 0u64 && code.len() == 0u64 {
         return .Err("previewStates requires `dir` or inline `code`")
     }
     let base_mocks: Vec<(str, lightitup.protocol.JsonValue)> = extract_mock_sources(opts.clone())
-    let theme: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(opts.clone(), "theme") ?? lightitup.protocol.json_empty_object()
-    let w: u32 = match lightitup.protocol.json_obj_get(opts.clone(), "width") {
-        .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 280u64).to_u32(),
-        .None => 280u32,
-    }
-    let h: u32 = match lightitup.protocol.json_obj_get(opts.clone(), "height") {
-        .Some(v) => (lightitup.protocol.json_as_u64(v) ?? 120u64).to_u32(),
-        .None => 120u32,
-    }
-    let hover_key: Option<str> = match lightitup.protocol.json_obj_get(opts.clone(), "hoverKey") {
-        .Some(v) => lightitup.protocol.json_as_str(v),
-        .None => .None,
-    }
-    let active_key: Option<str> = match lightitup.protocol.json_obj_get(opts.clone(), "activeKey") {
-        .Some(v) => lightitup.protocol.json_as_str(v),
-        .None => .None,
-    }
+    let theme: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(opts, "theme") ?? lightitup.protocol.json_empty_object()
+    let w: u32 = (lightitup.protocol.json_get_u64(opts, "width") ?? 280u64).to_u32()
+    let h: u32 = (lightitup.protocol.json_get_u64(opts, "height") ?? 120u64).to_u32()
+    let hover_key: Option<str> = lightitup.protocol.json_get_str(opts, "hoverKey")
+    let active_key: Option<str> = lightitup.protocol.json_get_str(opts, "activeKey")
 
     let items: Vec<lightitup.protocol.JsonValue> = []
     let specs: Vec<(str, lightitup.render.InteractionState, lightitup.protocol.JsonValue)> = [
@@ -426,11 +386,8 @@ pub fn preview_widget_states(opts: lightitup.protocol.JsonValue) -> Result<light
             let vi: u64 = 0u64
             while vi < varr.len() {
                 let vobj: lightitup.protocol.JsonValue = varr[vi].clone()
-                let label: str = match lightitup.protocol.json_obj_get(vobj.clone(), "label") {
-                    .Some(lv) => lightitup.protocol.json_as_str(lv) ?? "variant-${vi}",
-                    .None => "variant-${vi}",
-                }
-                let vmocks: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(vobj.clone(), "mocks")
+                let label: str = lightitup.protocol.json_get_str(vobj, "label") ?? "variant-${vi}"
+                let vmocks: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(vobj, "mocks")
                     ?? lightitup.protocol.json_obj_get(vobj, "mockSources")
                     ?? lightitup.protocol.json_empty_object()
                 specs.push((label, lightitup.render.interaction_state_default(), move vmocks))

@@ -142,10 +142,7 @@ priv fn parse_render_envelope(raw_json_val: str, extra_logs: [str], eval_ms: f64
             let i: u64 = 0u64
             while i < arr.len() {
                 let item: lightitup.protocol.JsonValue = arr[i].clone()
-                let act_id: str = match lightitup.protocol.json_obj_get(item.clone(), "action") {
-                    .Some(a) => lightitup.protocol.json_as_str(a) ?? "",
-                    .None => "",
-                }
+                let act_id: str = lightitup.protocol.json_get_str(item, "action") ?? ""
                 let act_args: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(item, "args") ?? lightitup.protocol.json_empty_object()
                 if act_id.len() > 0u64 {
                     queued.push(QueuedAction { action: act_id, args: move act_args })
@@ -167,17 +164,19 @@ priv fn parse_render_envelope(raw_json_val: str, extra_logs: [str], eval_ms: f64
 
 priv fn build_session_bundle(transpiled: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Psychoscript v0.22.0 still gates `globalThis` behind `vm.use_blood_host` (false for
+    // `rt_session_start`) and lacks `Symbol.for` (so prelude_js uses an object sentinel `__Frag`).
+    // Keep the leading `;` before `({ render, dispatch })` so ASI does not call the prior statement.
     b.push_str("const globalThis = {};\n")
     b.push_str(prelude_js())
     b.push_str("\nconst useSource = globalThis.useSource;\nconst useTheme = globalThis.useTheme;\nconst useConfig = globalThis.useConfig;\nconst useState = globalThis.useState;\nconst usePersistedState = globalThis.usePersistedState;\nconst useEffect = globalThis.useEffect;\nconst useAction = globalThis.useAction;\nconst __Frag = globalThis.__Frag;\nconst __h = globalThis.__h;\n")
     b.push_str(transpiled)
     b.push_str(";\n({ render: globalThis.__lightitup_render_stateful, dispatch: globalThis.__lightitup_dispatch });\n")
-    std.text.from_utf8_lossy(b.view_of())
+    b.into_str_lossy()
 }
 
 priv fn fnv1a_hash(s: str) -> u64 {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
+    let b: [u8] = s
     let h: u64 = 14695981039346656037u64
     let i: u64 = 0u64
     while i < b.len() {

@@ -12,15 +12,8 @@ pub shareable extern service IpcHostAbi {
     fn liup_ipc_tcp_listen_loopback(port: u16) -> i64 = "liup_ipc_tcp_listen_loopback"
 }
 
-priv fn make_ipc_buf(cap: u64) -> Vec<u8> {
-    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
-    let i: u64 = 0u64
-    while i < cap { b.push(0u8); i = i + 1u64 }
-    move b
-}
-
 pub fn default_pipe_name() -> str needs { IpcHostAbi } {
-    let buf: Vec<u8> = make_ipc_buf(512u64)
+    let buf: Vec<u8> = std.Vec.zeroed_u8(512u64)
     let n: i64 = IpcHostAbi.liup_ipc_default_pipe(mut buf)
     if n > 0i64 {
         std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
@@ -47,7 +40,7 @@ pub fn PipeClient.call(client: PipeClient, method: str, params: lightitup.protoc
     let line: str = "${lightitup.protocol.json_encode(lightitup.protocol.rpc_request_to_json(req))}\n"
     let path_b: Vec<u8> = std.bytes.of_str(client.pipe_name.clone())
     let req_b: Vec<u8> = std.bytes.of_str(line)
-    let out: Vec<u8> = make_ipc_buf(4_194_304u64)
+    let out: Vec<u8> = std.Vec.zeroed_u8(4_194_304u64)
     let n: i64 = IpcHostAbi.liup_ipc_client_call(path_b.view_of(), req_b.view_of(), mut out, 10_000u64)
     if n < 0i64 {
         return .Err("failed to connect to daemon IPC `${client.pipe_name}` (code ${n})")

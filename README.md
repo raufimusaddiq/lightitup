@@ -3,9 +3,9 @@
   LightItUp
 </h1>
 
-**A desktop widget engine built in Blood `v0.0.22` and `anomalyco/psychoscript`** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets — with zero Electron, Chromium, or Rust overhead. 🖥️
+**A desktop widget engine built in Blood `v0.0.26` and `anomalyco/psychoscript`** for crisp frosted-glass 2D widgets and real-time 3D PBR / WGSL shader widgets — with zero Electron, Chromium, or Rust overhead. 🖥️
 
-> **🎉 Full Blood + Psychoscript Rewrite (`v0.3.0`)** replaces the original Rust workspace completely with **8 Blood `v0.0.22` packages** (`packages/lightitup-*`), **`anomalyco/psychoscript`** (`vendor/psychoscript/`) powering **both** Tier 1 TSX/JS widgets + `script` datasources **and** Code Mode (`engine.*` via native `ps.Host.resolve`), a **pure-Blood headless 2D/3D software renderer** (runnable on Linux & Windows), and **C11 Windows native FFI backend shims** (`Ffi.windows`). All **11 Bend 2 formal proof domains** in `specs/`, curated `examples/`, and `showcase/index.html` are preserved.
+> **🎉 Full Blood + Psychoscript Rewrite (`v0.3.0`)** replaces the original Rust workspace completely with **8 Blood `v0.0.26` packages** (`packages/lightitup-*`), **`anomalyco/psychoscript`** (`vendor/psychoscript/`) powering **both** Tier 1 TSX/JS widgets + `script` datasources **and** Code Mode (`engine.*` via native `ps.Host.resolve`), a **pure-Blood headless 2D/3D software renderer** (runnable on Linux & Windows), and **C11 Windows native FFI backend shims** (`Ffi.windows`). All **11 Bend 2 formal proof domains** in `specs/`, curated `examples/`, and `showcase/index.html` are preserved.
 
 <p align="center">
   <img src="examples/lunar-observatory/preview.png" alt="Lunar Observatory 3D Moon widget rendered by LightItUp" width="480" />
@@ -95,7 +95,7 @@ See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for previews and full technical specs
 
 ### Build from Source
 
-- **Prerequisites:** [Blood `v0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22) (Linux x86_64 or Windows x86_64), plus C11 compiler for host/Windows FFI shims.
+- **Prerequisites:** [Blood `v0.0.26`](https://github.com/anomalyco/blood/releases/tag/v0.0.26) (Linux x86_64 or Windows x86_64), plus C11 compiler for host/Windows FFI shims.
 
 ```bash
 # Lock workspace dependencies and check all packages + Psychoscript

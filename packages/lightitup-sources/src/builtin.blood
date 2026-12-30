@@ -15,10 +15,7 @@ pub shareable extern service SourcesHostAbi {
 }
 
 pub fn make_buf(cap: u64) -> Vec<u8> {
-    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
-    let i: u64 = 0u64
-    while i < cap { b.push(0u8); i = i + 1u64 }
-    move b
+    std.Vec.zeroed_u8(cap)
 }
 
 pub fn read_src_str(n: i64, buf: [u8]) -> Option<str> {

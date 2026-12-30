@@ -249,9 +249,7 @@ test "bundle: round-trips export/import and rejects unsafe/oversized atomically"
         assert (try std.sys.Fs.exists("${d_mix}/ok.txt")) == .Ok(false)
 
         // Oversized entry rejected on both export and import
-        let big: Vec<u8> = Vec.with_capacity<u8>(4_194_305u64)
-        let bi: u64 = 0u64
-        while bi < 4_194_305u64 { big.push(0u8); bi = bi + 1u64 }
+        let big: Vec<u8> = std.Vec.zeroed_u8(4_194_305u64)
         let _ = try std.sys.Fs.write("${src}/big.bin", big.clone())
         assert export_liup_bundle(src, "${base}/big-out.liup") is .Err(_)
         let big_in: str = "${base}/big-in.liup"

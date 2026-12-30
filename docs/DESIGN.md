@@ -424,7 +424,7 @@ Supports both `stdio` (local IDE/coding agents) and `Streamable HTTP`:
 - **Prompts**: `co_design_widget`, `audit_desktop_layout`, `build_custom_source`.
 
 ### C. Confined Codemode (`execute_code` / `lightitup exec`)
-Runs in a sandboxed `rquickjs` isolate exposed *only* to a `Proxy`-backed `engine` API (behind a `CodemodeEngine` trait so `psychoscript` can be plugged in if cross-restart resumable scripts are ever needed):
+Runs in a sandboxed Psychoscript (`vendor/psychoscript`) isolate exposed *only* to a host-resolved `engine` API (via `ps.Host.resolve` effect handlers):
 - **Lazy Namespace Discovery & Typo Self-Correction**: Accessing unknown methods returns structured suggestions (`Unknown method engine.layot -> did you mean engine.layout?`).
 - **Single-Roundtrip Co-Design**:
 

@@ -59,7 +59,7 @@ pub fn interpolate_params(input: str, args: lightitup.protocol.JsonValue) -> Res
                     },
                     .None => {
                         out.push_str(src_substr(input, start, total))
-                        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+                        return .Ok(out.into_str_lossy())
                     },
                 }
             },
@@ -69,12 +69,11 @@ pub fn interpolate_params(input: str, args: lightitup.protocol.JsonValue) -> Res
             },
         }
     }
-    .Ok(std.text.from_utf8_lossy(out.view_of()))
+    .Ok(out.into_str_lossy())
 }
 
 priv fn has_illegal_ctl(s: str) -> bool {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
+    let b: [u8] = s
     let i: u64 = 0u64
     while i < b.len() {
         if b[i] == 10u8 || b[i] == 13u8 || b[i] == 0u8 { return true }
@@ -84,8 +83,7 @@ priv fn has_illegal_ctl(s: str) -> bool {
 }
 
 priv fn clean_append_text(s: str) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
+    let b: [u8] = s
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < b.len() {
@@ -93,7 +91,7 @@ priv fn clean_append_text(s: str) -> str {
         if ch == 10u8 || ch == 13u8 || ch == 0u8 { out.push_byte(32u8) } else { out.push_byte(ch) }
         i = i + 1u64
     }
-    std.text.from_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }
 
 priv fn execute_builtin_op(op: str, args: lightitup.protocol.JsonValue) -> Result<lightitup.protocol.JsonValue, str> needs { SourcesHostAbi } {
@@ -186,8 +184,7 @@ priv fn execute_fs_op(
             i = i + 1u64
         }
         if trailing_nl && lines.len() > 0u64 { rebuilt.push_str(nl) }
-        let out_s: str = std.text.from_utf8_lossy(rebuilt.view_of())
-        let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), std.bytes.of_str(out_s))
+        let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), rebuilt.into_vec())
         match w_res {
             .Ok(_) => {
                 let d: Vec<(str, lightitup.protocol.JsonValue)> = [

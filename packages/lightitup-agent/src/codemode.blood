@@ -109,7 +109,7 @@ priv fn join_comma(items: [str]) -> str {
         out.push_str(items[i].clone())
         i = i + 1u64
     }
-    std.text.from_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }
 
 priv fn dispatch_host_call(

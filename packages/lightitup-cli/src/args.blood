@@ -5,29 +5,15 @@ namespace lightitup.cli
 pub const LIGHTITUP_VERSION: str = "0.3.0"
 
 pub fn cli_trim(s: str) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
-    let lo: u64 = 0u64
-    let hi: u64 = b.len()
-    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo = lo + 1u64 }
-    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) { hi = hi - 1u64 }
-    std.text.from_utf8_lossy(b[lo..hi])
+    std.text.trim(s)
 }
 
 pub fn cli_starts_with(s: str, prefix: str) -> bool {
-    let sv: Vec<u8> = std.bytes.of_str(s)
-    let pv: Vec<u8> = std.bytes.of_str(prefix)
-    if pv.len() > sv.len() { return false }
-    let i: u64 = 0u64
-    while i < pv.len() {
-        if sv[i] != pv[i] { return false }
-        i = i + 1u64
-    }
-    true
+    std.text.starts_with(s, prefix)
 }
 
 pub fn cli_find_byte(s: str, needle: u8) -> Option<u64> {
-    let bv: Vec<u8> = std.bytes.of_str(s)
+    let bv: [u8] = s
     let i: u64 = 0u64
     while i < bv.len() {
         if bv[i] == needle { return .Some(i) }
@@ -37,8 +23,7 @@ pub fn cli_find_byte(s: str, needle: u8) -> Option<u64> {
 }
 
 pub fn cli_substr(s: str, lo: u64, hi: u64) -> str {
-    let bv: Vec<u8> = std.bytes.of_str(s)
-    let b: [u8] = bv.view_of()
+    let b: [u8] = s
     let c_lo: u64 = if lo > b.len() { b.len() } else { lo }
     let c_hi: u64 = if hi > b.len() { b.len() } else { hi }
     if c_hi <= c_lo { return "" }
@@ -46,31 +31,13 @@ pub fn cli_substr(s: str, lo: u64, hi: u64) -> str {
 }
 
 pub fn cli_parse_u64(s: str) -> Option<u64> {
-    let t: str = cli_trim(s)
-    let bv: Vec<u8> = std.bytes.of_str(t)
-    if bv.len() == 0u64 { return .None }
-    let acc: u64 = 0u64
-    let i: u64 = 0u64
-    while i < bv.len() {
-        let ch: u8 = bv[i]
-        if ch < 48u8 || ch > 57u8 { return .None }
-        acc = acc * 10u64 + (ch - 48u8).to_u64()
-        i = i + 1u64
-    }
-    .Some(acc)
+    let t: str = std.text.trim(s)
+    try { .Some(std.text.parse_u64(t)?) } catch { _ => .None }
 }
 
 pub fn cli_parse_i64(s: str) -> Option<i64> {
-    let t: str = cli_trim(s)
-    let bv: Vec<u8> = std.bytes.of_str(t.clone())
-    if bv.len() == 0u64 { return .None }
-    let neg: bool = bv[0u64] == 45u8
-    let start: u64 = if neg || bv[0u64] == 43u8 { 1u64 } else { 0u64 }
-    if start >= bv.len() { return .None }
-    match cli_parse_u64(cli_substr(t, start, bv.len())) {
-        .Some(u) => if neg { .Some(0i64 - u.to_i64()) } else { .Some(u.to_i64()) },
-        .None => .None,
-    }
+    let t: str = std.text.trim(s)
+    try { .Some(std.text.parse_i64(t)?) } catch { _ => .None }
 }
 
 pub fn cli_parse_f64(s: str) -> Option<f64> {
@@ -81,14 +48,14 @@ pub fn cli_parse_f64(s: str) -> Option<f64> {
             .None => .None,
         },
         .Some(dot) => {
-            let len: u64 = std.bytes.of_str(t.clone()).len()
+            let len: u64 = t.len()
             let neg: bool = cli_starts_with(t.clone(), "-")
             let int_s: str = cli_substr(t.clone(), if neg { 1u64 } else { 0u64 }, dot)
             let frac_s: str = cli_substr(t, dot + 1u64, len)
             let ip: u64 = if int_s.len() == 0u64 { 0u64 } else { match cli_parse_u64(int_s) { .Some(v) => v, .None => return .None } }
             let fp: f64 = 0.0
             let scale: f64 = 1.0
-            let fb: Vec<u8> = std.bytes.of_str(frac_s)
+            let fb: [u8] = frac_s
             let i: u64 = 0u64
             while i < fb.len() {
                 if fb[i] < 48u8 || fb[i] > 57u8 { return .None }
@@ -161,7 +128,7 @@ pub fn parse_cli_args(argv: [str]) -> Result<ParsedArgs, str> {
             continue
         }
         if cli_starts_with(arg.clone(), "--") {
-            let blen: u64 = std.bytes.of_str(arg.clone()).len()
+            let blen: u64 = arg.len()
             let key: str = ""
             let eq_val: Option<str> = .None
             match cli_find_byte(arg.clone(), 61u8) {
@@ -255,24 +222,6 @@ pub fn args_pos(a: ParsedArgs, idx: u64) -> Option<str> {
     if idx < a.positionals.len() { .Some(a.positionals[idx].clone()) } else { .None }
 }
 
-priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
 /// Decodes UTF-8 (with optional EF BB BF BOM), UTF-16LE (FF FE), or UTF-16BE (FE FF) into UTF-8 text.
 pub fn decode_text_strip_bom(bytes: [u8]) -> str {
     if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
@@ -285,13 +234,13 @@ pub fn decode_text_strip_bom(bytes: [u8]) -> str {
                 let lo: u32 = bytes[i].to_u32() | (bytes[i + 1u64].to_u32() << 8u32)
                 if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
                     i = i + 2u64
-                    push_utf8_cp(mut out, 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                    let _ = out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
                     continue
                 }
             }
-            push_utf8_cp(mut out, u)
+            let _ = out.push_scalar(u)
         }
-        return std.text.from_utf8_lossy(out.view_of())
+        return out.into_str_lossy()
     }
     if bytes.len() >= 2u64 && bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8 {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -303,13 +252,13 @@ pub fn decode_text_strip_bom(bytes: [u8]) -> str {
                 let lo: u32 = (bytes[i].to_u32() << 8u32) | bytes[i + 1u64].to_u32()
                 if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
                     i = i + 2u64
-                    push_utf8_cp(mut out, 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                    let _ = out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
                     continue
                 }
             }
-            push_utf8_cp(mut out, u)
+            let _ = out.push_scalar(u)
         }
-        return std.text.from_utf8_lossy(out.view_of())
+        return out.into_str_lossy()
     }
     let start: u64 = 0u64
     while start + 2u64 < bytes.len() && bytes[start] == 0xEFu8 && bytes[start + 1u64] == 0xBBu8 && bytes[start + 2u64] == 0xBFu8 {
@@ -330,7 +279,7 @@ pub fn read_text_strip_bom(file_path: str) -> Result<str, str> needs { std.sys.F
 pub fn apply_cli_mock(mut entries: Vec<(str, lightitup.protocol.JsonValue)>, raw_mock: str) -> Result<(), str> needs { std.sys.Fs } {
     let trimmed: str = cli_trim(raw_mock)
     if cli_starts_with(trimmed.clone(), "@") {
-        let len: u64 = std.bytes.of_str(trimmed.clone()).len()
+        let len: u64 = trimmed.len()
         let path: str = cli_substr(trimmed, 1u64, len)
         let content: str = match read_text_strip_bom(path.clone()) {
             .Ok(s) => s,
@@ -357,11 +306,11 @@ pub fn apply_cli_mock(mut entries: Vec<(str, lightitup.protocol.JsonValue)>, raw
         .Some(pos) => pos,
         .None => return .Err("invalid --mock format: expected `topic={...}`, `topic=@payload.json`, or `@mocks.json`"),
     }
-    let len: u64 = std.bytes.of_str(trimmed.clone()).len()
+    let len: u64 = trimmed.len()
     let topic: str = cli_trim(cli_substr(trimmed.clone(), 0u64, eq))
     let val_str: str = cli_trim(cli_substr(trimmed, eq + 1u64, len))
     let val_raw: str = if cli_starts_with(val_str.clone(), "@") {
-        let vlen: u64 = std.bytes.of_str(val_str.clone()).len()
+        let vlen: u64 = val_str.len()
         let fpath: str = cli_substr(val_str, 1u64, vlen)
         match read_text_strip_bom(fpath) {
             .Ok(s) => s,

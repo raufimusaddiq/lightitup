@@ -45,15 +45,7 @@ pub fn parse_sse_chunk(chunk: str, parser: Option<str>) -> Vec<lightitup.protoco
 }
 
 pub fn src_starts_with(s: str, prefix: str) -> bool {
-    let sv: Vec<u8> = std.bytes.of_str(s)
-    let pv: Vec<u8> = std.bytes.of_str(prefix)
-    if pv.len() > sv.len() { return false }
-    let i: u64 = 0u64
-    while i < pv.len() {
-        if sv[i] != pv[i] { return false }
-        i = i + 1u64
-    }
-    true
+    std.text.starts_with(s, prefix)
 }
 
 priv fn join_nl(parts: [str]) -> str {
@@ -64,5 +56,5 @@ priv fn join_nl(parts: [str]) -> str {
         out.push_str(parts[i].clone())
         i = i + 1u64
     }
-    std.text.from_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }

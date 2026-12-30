@@ -48,7 +48,7 @@ pub fn validate_bundle_rel_path(rel: str) -> Result<str, str> {
         if ch == 92u8 { norm.push_byte(47u8) } else { norm.push_byte(ch) }
         i = i + 1u64
     }
-    let norm_s: str = std.text.from_utf8_lossy(norm.view_of())
+    let norm_s: str = norm.into_str_lossy()
     let segs: Vec<str> = d_split_byte(norm_s, 47u8)
     let clean: Vec<str> = []
     let si: u64 = 0u64
@@ -72,7 +72,7 @@ pub fn validate_bundle_rel_path(rel: str) -> Result<str, str> {
         out.push_str(clean[ci].clone())
         ci = ci + 1u64
     }
-    .Ok(std.text.from_utf8_lossy(out.view_of()))
+    .Ok(out.into_str_lossy())
 }
 
 priv fn parent_dir_of(path: str) -> Option<str> {
@@ -212,8 +212,8 @@ pub fn import_liup_bundle(archive_path: str, dest_dir: str) -> Result<BundleRepo
     if fmt != BUNDLE_FORMAT {
         return .Err("unsupported bundle format `${fmt}` (expected `${BUNDLE_FORMAT}`)")
     }
-    let id: str = match lightitup.protocol.json_obj_get(val.clone(), "id") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "", .None => "" }
-    let name: str = match lightitup.protocol.json_obj_get(val.clone(), "name") { .Some(v) => lightitup.protocol.json_as_str(v) ?? id.clone(), .None => id.clone() }
+    let id: str = lightitup.protocol.json_get_str(val, "id") ?? ""
+    let name: str = lightitup.protocol.json_get_str(val, "name") ?? id.clone()
     let files_arr: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(val, "files") {
         .Some(v) => lightitup.protocol.json_as_array(v) ?? [],
         .None => [],
@@ -227,16 +227,13 @@ pub fn import_liup_bundle(archive_path: str, dest_dir: str) -> Result<BundleRepo
     let i: u64 = 0u64
     while i < files_arr.len() {
         let item: lightitup.protocol.JsonValue = files_arr[i].clone()
-        let rel_raw: str = match lightitup.protocol.json_obj_get(item.clone(), "path") {
-            .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
-            .None => "",
-        }
+        let rel_raw: str = lightitup.protocol.json_get_str(item, "path") ?? ""
         let clean_rel: str = match validate_bundle_rel_path(rel_raw) {
             .Ok(c) => move c,
             .Err(e) => return .Err(e),
         }
-        let b64: str = match lightitup.protocol.json_obj_get(item, "contentBase64") {
-            .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
+        let b64: str = match lightitup.protocol.json_get_str(item, "contentBase64") {
+            .Some(s) => s,
             .None => return .Err("bundle entry `${clean_rel}` missing contentBase64"),
         }
         let bytes: Vec<u8> = match lightitup.protocol.decode_b64(b64) {

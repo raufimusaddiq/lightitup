@@ -12,9 +12,7 @@ pub fn framebuffer_new(width: u32, height: u32) -> Framebuffer {
     let w: u32 = if width == 0u32 { 1u32 } else { width }
     let h: u32 = if height == 0u32 { 1u32 } else { height }
     let total: u64 = w.to_u64() * h.to_u64() * 4u64
-    let pixels: Vec<u8> = Vec.with_capacity<u8>(total)
-    let i: u64 = 0u64
-    while i < total { pixels.push(0u8); i = i + 1u64 }
+    let pixels: Vec<u8> = std.Vec.zeroed_u8(total)
     Framebuffer { width: w, height: h, pixels: move pixels }
 }
 
@@ -53,8 +51,8 @@ priv fn sample_gradient(angle_deg: f32, stops: [GradientStop], u: f32, v: f32) -
     if stops.len() == 0u64 { return rgba_transparent() }
     if stops.len() == 1u64 { return stops[0u64].color }
     let rad: f32 = deg_to_rad(angle_deg)
-    let dx: f32 = std.f32.sin(rad)
-    let dy: f32 = -std.f32.cos(rad)
+    let (dx, c_rad): (f32, f32) = std.f32.sin_cos(rad)
+    let dy: f32 = -c_rad
     let t: f32 = clamp_f32((u - 0.5f32) * dx + (v - 0.5f32) * dy + 0.5f32, 0.0f32, 1.0f32)
     if t <= stops[0u64].offset { return stops[0u64].color }
     let i: u64 = 0u64
@@ -697,9 +695,7 @@ pub fn render_widget_to_png(
 }
 
 pub fn probe_gpu_report() -> lightitup.protocol.GpuCheckReport needs { RenderHostAbi } {
-    let buf: Vec<u8> = Vec.with_capacity<u8>(1024u64)
-    let k: u64 = 0u64
-    while k < 1024u64 { buf.push(0u8); k = k + 1u64 }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(1024u64)
     let n: i64 = RenderHostAbi.liup_render_probe_gpu(mut buf)
     match read_render_ffi_str(n, buf.view_of()) {
         .Some(j) => match lightitup.protocol.json_parse(j) {

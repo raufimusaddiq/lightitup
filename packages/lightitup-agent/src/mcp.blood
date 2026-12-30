@@ -327,17 +327,14 @@ priv fn mcp_read_widget_resource(
         .None => return .Err((-32602i64, "invalid widget resource URI `${uri}`")),
     }
     let wid: str = a_substr(rest.clone(), 0u64, slash)
-    let leaf: str = a_substr(rest, slash + 1u64, std.bytes.of_str(a_substr(uri.clone(), 9u64, std.bytes.of_str(uri.clone()).len())).len())
+    let leaf: str = a_substr(rest, slash + 1u64, rest.len())
     let report: lightitup.protocol.JsonValue = match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.inspect", lightitup.protocol.json_object([("id", lightitup.protocol.json_str(wid))])) {
         .Ok(r) => move r,
         .Err(e) => return .Err((-32000i64, e)),
     }
     if leaf == "manifest" {
         let dir: str = match lightitup.protocol.json_obj_get(report, "summary") {
-            .Some(s) => match lightitup.protocol.json_obj_get(s, "dir") {
-                .Some(d) => lightitup.protocol.json_as_str(d) ?? "",
-                .None => "",
-            },
+            .Some(s) => lightitup.protocol.json_get_str(s, "dir") ?? "",
             .None => "",
         }
         let text_opt: Option<str> = try std.sys.Fs.read_text("${dir}/widget.toml")
@@ -349,12 +346,12 @@ priv fn mcp_read_widget_resource(
         let tree: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(report, "tree") ?? lightitup.protocol.json_null()
         .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(tree)))
     } else if leaf == "logs" {
-        let summary_err: lightitup.protocol.JsonValue = match lightitup.protocol.json_obj_get(report.clone(), "summary") {
+        let summary_err: lightitup.protocol.JsonValue = match lightitup.protocol.json_obj_get(report, "summary") {
             .Some(s) => lightitup.protocol.json_obj_get(s, "lastError") ?? lightitup.protocol.json_null(),
             .None => lightitup.protocol.json_null(),
         }
         let logs: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
-            ("consoleLogs", lightitup.protocol.json_obj_get(report.clone(), "consoleLogs") ?? lightitup.protocol.json_empty_array()),
+            ("consoleLogs", lightitup.protocol.json_obj_get(report, "consoleLogs") ?? lightitup.protocol.json_empty_array()),
             ("warnings", lightitup.protocol.json_obj_get(report, "warnings") ?? lightitup.protocol.json_empty_array()),
             ("lastError", move summary_err),
         ])
@@ -365,10 +362,7 @@ priv fn mcp_read_widget_resource(
 }
 
 priv fn mcp_get_str(obj: lightitup.protocol.JsonValue, key: str, fallback: str) -> str {
-    match lightitup.protocol.json_obj_get(obj, key) {
-        .Some(v) => lightitup.protocol.json_as_str(v) ?? fallback,
-        .None => fallback,
-    }
+    lightitup.protocol.json_get_str(obj, key) ?? fallback
 }
 
 priv fn mcp_call_tool(
@@ -383,51 +377,45 @@ priv fn mcp_call_tool(
         return .Ok(mcp_text_tool_result(render_capabilities_json()))
     }
     if name == "source_test" {
-        let kind: str = mcp_get_str(args.clone(), "kind", "builtin")
+        let kind: str = mcp_get_str(args, "kind", "builtin")
         let env: lightitup.protocol.TopicEnvelope = if kind == "fs" {
-            let path: str = match lightitup.protocol.json_obj_get(args.clone(), "path") {
-                .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
+            let path: str = match lightitup.protocol.json_get_str(args, "path") {
+                .Some(s) => s,
                 .None => return .Err("missing `path`"),
             }
             let parser: str = mcp_get_str(args, "parser", "raw")
             lightitup.sources.read_fs_source_with_query("fs-test", path, parser, .None, .None)
         } else if kind == "http" {
-            let url: str = match lightitup.protocol.json_obj_get(args.clone(), "url") {
-                .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
+            let url: str = match lightitup.protocol.json_get_str(args, "url") {
+                .Some(s) => s,
                 .None => return .Err("missing `url`"),
             }
-            let method: str = mcp_get_str(args.clone(), "method", "GET")
-            let parser_opt: Option<str> = match lightitup.protocol.json_obj_get(args, "parser") {
-                .Some(v) => lightitup.protocol.json_as_str(v),
-                .None => .None,
-            }
+            let method: str = mcp_get_str(args, "method", "GET")
+            let parser_opt: Option<str> = lightitup.protocol.json_get_str(args, "parser")
             lightitup.sources.fetch_http_source_with_vault("http-test", url, method, [], parser_opt, .None)
         } else if kind == "shm" {
-            let sname: str = match lightitup.protocol.json_obj_get(args.clone(), "name") {
-                .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
+            let sname: str = match lightitup.protocol.json_get_str(args, "name") {
+                .Some(s) => s,
                 .None => return .Err("missing `name`"),
             }
-            let max_b: Option<u64> = match lightitup.protocol.json_obj_get(args, "maxBytes") {
-                .Some(v) => lightitup.protocol.json_as_u64(v),
-                .None => .None,
-            }
+            let max_b: Option<u64> = lightitup.protocol.json_get_u64(args, "maxBytes")
             lightitup.sources.read_shm_source("shm-test", sname, max_b)
         } else if kind == "command" {
-            let argv_j: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(args.clone(), "cmd") {
+            let argv_j: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(args, "cmd") {
                 .Some(v) => lightitup.protocol.json_as_array(v) ?? [],
                 .None => return .Err("missing string[] `cmd`"),
             }
             let argv: Vec<str> = []
             let i: u64 = 0u64
             while i < argv_j.len() {
-                if lightitup.protocol.json_as_str(argv_j[i].clone()) is .Some(s) { argv.push(s) }
+                if lightitup.protocol.json_as_str(argv_j[i]) is .Some(s) { argv.push(s) }
                 i = i + 1u64
             }
             if argv.len() == 0u64 { return .Err("missing string[] `cmd`") }
             let parser: str = mcp_get_str(args, "parser", "raw")
             lightitup.sources.run_command_source("cmd-test", argv.view_of(), parser, .None, 4000u64)
         } else if kind == "stream" {
-            let url: str = mcp_get_str(args.clone(), "url", "")
+            let url: str = mcp_get_str(args, "url", "")
             let proto: str = mcp_get_str(args, "protocol", "ws")
             lightitup.protocol.TopicEnvelope {
                 topic: "stream-test",
@@ -873,13 +861,6 @@ pub fn serve_mcp_stdio(
     .Ok(())
 }
 
-priv fn make_mcp_buf(cap: u64) -> Vec<u8> {
-    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
-    let i: u64 = 0u64
-    while i < cap { b.push(0u8); i = i + 1u64 }
-    move b
-}
-
 priv fn mcp_http_reply(conn: i64, status: str, body: str) needs { lightitup.daemon.IpcHostAbi } {
     let blen: u64 = std.bytes.of_str(body.clone()).len()
     let resp: str = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${body}"
@@ -900,7 +881,7 @@ pub fn serve_mcp_http(
     if server < 0i64 {
         return .Err("failed to bind loopback MCP HTTP server on 127.0.0.1:${port} (code ${server})")
     }
-    let buf: Vec<u8> = make_mcp_buf(1_048_576u64)
+    let buf: Vec<u8> = std.Vec.zeroed_u8(1_048_576u64)
     while true {
         let conn: i64 = lightitup.daemon.IpcHostAbi.liup_ipc_accept(server, 500u64)
         if conn > 0i64 {
@@ -914,7 +895,7 @@ pub fn serve_mcp_http(
                 line_count = line_count + 1u32
             }
             if line_count > 0u32 {
-                let head: str = std.text.from_utf8_lossy(head_b.view_of())
+                let head: str = head_b.into_str_lossy()
                 match check_mcp_http_request(head, cfg.bearer_token.clone()) {
                     HttpGate.ForbiddenOrigin => mcp_http_reply(conn, "403 Forbidden", "{\"error\":\"forbidden origin\"}"),
                     HttpGate.Unauthorized => mcp_http_reply(conn, "401 Unauthorized", "{\"error\":\"unauthorized\"}"),

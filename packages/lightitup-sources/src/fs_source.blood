@@ -122,7 +122,7 @@ priv fn parse_csv_row(line: str) -> Vec<str> {
         }
         i = i + 1u64
     }
-    fields.push(src_trim(std.text.from_utf8_lossy(cur.view_of())))
+    fields.push(src_trim(cur.into_str_lossy()))
     move fields
 }
 

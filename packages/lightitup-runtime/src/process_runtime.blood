@@ -12,13 +12,6 @@ pub shareable extern service ProcHostAbi {
     ) -> i64 = "liup_proc_run_ndjson"
 }
 
-priv fn make_proc_buf(cap: u64) -> Vec<u8> {
-    let b: Vec<u8> = Vec.with_capacity<u8>(cap)
-    let i: u64 = 0u64
-    while i < cap { b.push(0u8); i = i + 1u64 }
-    move b
-}
-
 priv fn ext_lower(path: str) -> str {
     let bv: Vec<u8> = std.bytes.of_str(path)
     let b: [u8] = bv.view_of()
@@ -111,7 +104,7 @@ pub fn render_process_widget(
         .Some(d) => std.bytes.of_str(d),
         .None => [],
     }
-    let out: Vec<u8> = make_proc_buf(1_048_576u64)
+    let out: Vec<u8> = std.Vec.zeroed_u8(1_048_576u64)
     let n: i64 = ProcHostAbi.liup_proc_run_ndjson(
         packed.view_of(),
         cwd_bytes.view_of(),

@@ -86,13 +86,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Blood v0.0.22 toolchain
+      - name: Install Blood v0.0.26 toolchain
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip -o /tmp/blood.zip
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -o /tmp/blood.zip
+          echo "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb  /tmp/blood.zip" | sha256sum -c -
           mkdir -p "$HOME/.blood"
           unzip -q /tmp/blood.zip -d "$HOME/.blood"
+          rm -f /tmp/blood.zip
           BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood.exe | head -n 1)"
           BLOOD_DIR="$(dirname "$BLOOD_BIN")"
           echo "$BLOOD_DIR" >> "$GITHUB_PATH"
@@ -113,7 +115,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          blood build lightitup.cli.main -o dist/lightitup.exe
+          blood build --release lightitup.cli.main -o dist/lightitup.exe
 
       - name: Digitally sign lightitup.exe (zero-leak PFX or ephemeral Authenticode)
         shell: pwsh

@@ -1,0 +1,359 @@
+/// Conformance & integration tests for `lightitup.runtime`:
+/// - All 14 tests from `crates/lightitup-runtime/tests/declarative_conformance.rs`
+/// - Pure-Blood JSX transpiler (incl. WGSL `vec4<f32>` inside template literals)
+/// - Psychoscript Tier 1 hooks, dispatch, Canvas2D, Canvas3D, TS erasure, watchdog
+/// - Derived-topic `script` transformer
+/// - Smoke render of ALL 7 curated `examples/*/src/widget.tsx` bundles
+/// - Tier 2 polyglot Python NDJSON smoke test (`examples/python-monitor/widget.py`)
+namespace lightitup.runtime
+
+priv fn rt_test_str_contains(hay: str, needle: str) -> bool {
+    rt_find_from(hay, needle, 0u64) is .Some(_)
+}
+
+priv fn rt_test_node(tpl: str, entry: str, srcs: [(str, lightitup.protocol.JsonValue)], theme: lightitup.protocol.JsonValue) -> lightitup.protocol.WidgetNode {
+    match render_declarative_widget(tpl, entry, srcs, theme, lightitup.protocol.json_empty_object()) {
+        .Ok(node) => move node,
+        .Err(_) => {
+            assert false
+            lightitup.protocol.widget_node_default()
+        },
+    }
+}
+
+priv fn rt_test_child_text(node: lightitup.protocol.WidgetNode, idx: u64) -> str {
+    if idx < node.children.len() {
+        match node.children[idx].text.clone() {
+            .Some(s) => s,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn rt_count_ci(hay: str, needle_lower: str) -> u64 {
+    let lower: str = rt_ascii_lower(hay)
+    let nlen: u64 = std.bytes.of_str(needle_lower.clone()).len()
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while true {
+        match rt_find_from(lower.clone(), needle_lower.clone(), pos) {
+            .Some(idx) => { count = count + 1u64; pos = idx + nlen },
+            .None => break,
+        }
+    }
+    count
+}
+
+priv fn assert_no_script_breakout(out: str) {
+    assert rt_count_ci(out.clone(), "</script") == 1u64
+    assert !rt_test_str_contains(out.clone(), "<!--")
+    assert rt_test_str_contains(out, "window.lightitup=")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Declarative conformance (7 tests)
+// ---------------------------------------------------------------------------
+
+test "decl: dotted key prefix wins without parent key" {
+    let srcs: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("system.cpu", lightitup.protocol.json_object([("usage", lightitup.protocol.json_int(34i64))])),
+    ]
+    let tpl: str = "{\"kind\":\"Box\",\"children\":[{\"kind\":\"Text\",\"text\":\"{{system.cpu.usage}}\"}]}"
+    let node: lightitup.protocol.WidgetNode = rt_test_node(tpl, "widget.json", srcs.view_of(), lightitup.protocol.json_empty_object())
+    assert rt_test_child_text(node, 0u64) == "34"
+}
+
+test "decl: dotted key does not shadow longer dotted key" {
+    let srcs: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("system", lightitup.protocol.json_object([("cpu", lightitup.protocol.json_object([("usage", lightitup.protocol.json_int(1i64))]))])),
+        ("system.cpu", lightitup.protocol.json_object([("usage", lightitup.protocol.json_int(2i64))])),
+    ]
+    let tpl: str = "{\"kind\":\"Box\",\"children\":[{\"kind\":\"Text\",\"text\":\"{{system.cpu.usage}}\"}]}"
+    let node: lightitup.protocol.WidgetNode = rt_test_node(tpl, "widget.json", srcs.view_of(), lightitup.protocol.json_empty_object())
+    assert rt_test_child_text(node, 0u64) == "2"
+}
+
+test "decl: array index lookup, out of bounds, and non-numeric" {
+    let srcs: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("system.cpu", lightitup.protocol.json_object([("cores", lightitup.protocol.json_array([lightitup.protocol.json_int(18i64), lightitup.protocol.json_int(42i64)]))])),
+    ]
+    let tpl: str = "{\"kind\":\"Box\",\"children\":[{\"kind\":\"Text\",\"text\":\"{{system.cpu.cores.0}}|{{system.cpu.cores.1}}|{{system.cpu.cores.9 | OOB}}|{{system.cpu.cores.nope | NN}}\"}]}"
+    let node: lightitup.protocol.WidgetNode = rt_test_node(tpl, "widget.json", srcs.view_of(), lightitup.protocol.json_empty_object())
+    assert rt_test_child_text(node, 0u64) == "18|42|OOB|NN"
+}
+
+test "decl: fallback semantics with and without pipe" {
+    let tpl: str = "{\"kind\":\"Box\",\"children\":[{\"kind\":\"Text\",\"text\":\"[{{missing.path | fallback}}][{{missing.path}}]\"}]}"
+    let node: lightitup.protocol.WidgetNode = rt_test_node(tpl, "widget.json", [], lightitup.protocol.json_empty_object())
+    assert rt_test_child_text(node, 0u64) == "[fallback][]"
+}
+
+test "decl: substitution is single-pass and not recursive" {
+    let srcs: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("a", lightitup.protocol.json_str("{{b}}")),
+        ("b", lightitup.protocol.json_str("LEAK")),
+    ]
+    let tpl: str = "{\"kind\":\"Box\",\"children\":[{\"kind\":\"Text\",\"text\":\"{{a}}\"}]}"
+    let node: lightitup.protocol.WidgetNode = rt_test_node(tpl, "widget.json", srcs.view_of(), lightitup.protocol.json_empty_object())
+    assert rt_test_child_text(node, 0u64) == "{{b}}"
+}
+
+test "decl: structural values and keys are preserved" {
+    let tpl: str = "{\"kind\":\"Box\",\"style\":{\"width\":220,\"height\":90,\"background\":\"{{theme.bg | #111}}\"},\"children\":[{\"kind\":\"Text\",\"text\":\"x\"},{\"kind\":\"Text\",\"text\":\"y\"}]}"
+    let theme: lightitup.protocol.JsonValue = lightitup.protocol.json_object([("bg", lightitup.protocol.json_str("#abc"))])
+    let node: lightitup.protocol.WidgetNode = rt_test_node(tpl, "widget.json", [], theme)
+    assert node.children.len() == 2u64
+    assert node.style.background == .Some("#abc")
+    assert node.kind == lightitup.protocol.NodeKind.Box
+}
+
+test "decl: toml template keys and arrays are preserved" {
+    let tpl: str = "kind = \"Box\"\n[style]\nwidth = 160\nheight = 60\nbackground = \"#222\"\n\n[[children]]\nkind = \"Text\"\ntext = \"Hello {{config.user | World}}\"\n\n[[children]]\nkind = \"Text\"\ntext = \"{{config.user}}\"\n"
+    let cfg: lightitup.protocol.JsonValue = lightitup.protocol.json_object([("user", lightitup.protocol.json_str("LightItUp"))])
+    match render_declarative_widget(tpl, "view.toml", [], lightitup.protocol.json_empty_object(), cfg) {
+        .Ok(w) => {
+            assert w.children.len() == 2u64
+            assert w.children[0u64].text == .Some("Hello LightItUp")
+            assert w.children[1u64].text == .Some("LightItUp")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. JSX transpiler & export rewrite (2 conformance + WGSL template test)
+// ---------------------------------------------------------------------------
+
+test "tsx: default export rewrites to global binding" {
+    let src: str = "export default function Demo() { return <div>hi</div>; }"
+    match transpile_tsx(src, "widget.tsx") {
+        .Ok(js) => {
+            assert rt_test_str_contains(js.clone(), "globalThis.__widget_default = function Demo")
+            assert !rt_test_str_contains(js.clone(), "export default")
+            assert rt_test_str_contains(js, "__h(\"div\", null, \"hi\")")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "tsx: named export strips keyword and preserves non-export lines" {
+    let src: str = "const answer = 42;\nexport const doubled = answer * 2;\nexport default doubled;\n"
+    match transpile_tsx(src, "widget.tsx") {
+        .Ok(js) => {
+            assert rt_test_str_contains(js.clone(), "const answer = 42;")
+            assert rt_test_str_contains(js.clone(), "const doubled = answer * 2;")
+            assert rt_test_str_contains(js.clone(), "globalThis.__widget_default = doubled;")
+            assert !rt_test_str_contains(js.clone(), "export ")
+            assert rt_split_byte(js, 10u8).len() == rt_split_byte(src, 10u8).len()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "tsx: preserves WGSL generics inside template literals" {
+    let src: str = "const wgsl = `let c = vec4<f32>(1.0, 0.0, 0.0, 1.0);`;\nexport default function W() { return <shader code={wgsl} />; }"
+    match transpile_tsx(src, "widget.tsx") {
+        .Ok(js) => {
+            assert rt_test_str_contains(js.clone(), "vec4<f32>(1.0, 0.0, 0.0, 1.0)")
+            assert rt_test_str_contains(js, "__h(\"shader\", { code: (wgsl) })")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. WebView2 XSS bridge & traversal rejection (5 conformance tests)
+// ---------------------------------------------------------------------------
+
+test "bridge: escapes lowercase script breakout payload" {
+    let out: str = build_webview_bridge_html(
+        "<html><head></head><body></body></html>",
+        lightitup.protocol.json_object([("x", lightitup.protocol.json_str("</script><script>alert(1)</script>"))]),
+        lightitup.protocol.json_empty_object(),
+    )
+    assert_no_script_breakout(out.clone())
+    assert !rt_test_str_contains(out, "<script>alert(1)")
+}
+
+test "bridge: escapes uppercase script breakout payload" {
+    let out: str = build_webview_bridge_html(
+        "<html><head></head><body></body></html>",
+        lightitup.protocol.json_object([("x", lightitup.protocol.json_str("</SCRIPT><SCRIPT>alert(1)</SCRIPT>"))]),
+        lightitup.protocol.json_empty_object(),
+    )
+    assert_no_script_breakout(out.clone())
+    assert !rt_test_str_contains(rt_ascii_lower(out), "<script>alert(1)")
+}
+
+test "bridge: escapes theme breakout and comment payloads" {
+    let out: str = build_webview_bridge_html(
+        "<html><head></head><body></body></html>",
+        lightitup.protocol.json_object([("ok", lightitup.protocol.json_bool(true))]),
+        lightitup.protocol.json_object([("x", lightitup.protocol.json_str("<!--</script><script>alert(1)//-->"))]),
+    )
+    assert_no_script_breakout(out)
+}
+
+test "bridge: placement prefers head then body then prepend" {
+    let with_both: str = build_webview_bridge_html("<html><head><title>t</title></head><body>hi</body></html>", lightitup.protocol.json_empty_object(), lightitup.protocol.json_empty_object())
+    let s1: u64 = rt_find_from(with_both.clone(), "window.lightitup", 0u64) ?? 0u64
+    let h1: u64 = rt_find_from(with_both.clone(), "<head>", 0u64) ?? 0u64
+    let b1: u64 = rt_find_from(with_both, "<body>", 0u64) ?? 0u64
+    assert s1 > h1 && s1 < b1
+
+    let body_only: str = build_webview_bridge_html("<html><body>hi</body></html>", lightitup.protocol.json_empty_object(), lightitup.protocol.json_empty_object())
+    let s2: u64 = rt_find_from(body_only.clone(), "window.lightitup", 0u64) ?? 0u64
+    let b2: u64 = rt_find_from(body_only, "<body>", 0u64) ?? 0u64
+    assert s2 > b2
+
+    let bare: str = build_webview_bridge_html("<div>hi</div>", lightitup.protocol.json_empty_object(), lightitup.protocol.json_empty_object())
+    let start_pos: u64 = rt_find_from(bare, "<script>window.lightitup=", 0u64) ?? 99u64
+    assert start_pos == 0u64
+}
+
+test "webview: session rejects path traversal widget ids" {
+    provide { std.sys.Host } {
+        let root: str = "/tmp/liup-t7-webview"
+        let _ = try std.sys.Fs.make_dir_all(root.clone())
+        let bads: Vec<str> = ["../escape", "a/b", "a\\b", "C:\\evil", "..", ".", "", "a/../../b"]
+        let i: u64 = 0u64
+        while i < bads.len() {
+            assert prepare_webview_session(root.clone(), bads[i].clone(), "<div></div>", lightitup.protocol.json_empty_object(), lightitup.protocol.json_empty_object()) is .Err(_)
+            i = i + 1u64
+        }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Psychoscript Tier 1 runtime, hooks, dispatch, script_source, watchdog
+// ---------------------------------------------------------------------------
+
+test "js: hooks, state dispatch, queued action, and TypeScript erasure" {
+    provide { std.sys.Host } {
+        let code: str = "interface Props { label?: string }\nexport default function Counter(_props: Props) {\n  const [n, setN] = useState(1);\n  const [saved, setSaved] = usePersistedState(\"saved\", 10);\n  const cpu = useSource(\"system.cpu\");\n  const run = useAction(\"ping\");\n  let frameIdx = 0;\n  return (\n    <div key=\"root\" onClick={() => { setN(n + 1); setSaved(saved + 5); run({ n: n + 1 }); }}>\n      <canvas3d width={64} height={64} draw={(_ctx, f) => { frameIdx = f.index; }} />\n      <span>{cpu.usage + \":\" + n + \":\" + saved + \":\" + frameIdx}</span>\n    </div>\n  );\n}\n"
+        let srcs: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("system.cpu", lightitup.protocol.json_object([("usage", lightitup.protocol.json_int(42i64))])),
+        ]
+        let cfg: JsRenderConfig = js_render_config_default()
+        let out1_res: Result<JsRenderOutput, str> = render_js_widget_with_frame(
+            code.clone(),
+            srcs.view_of(),
+            lightitup.protocol.json_empty_object(),
+            lightitup.protocol.json_empty_object(),
+            .Some(lightitup.protocol.Frame3dInfo { time: 0.5f32, dt: 0.1f32, index: 3u64 }),
+            cfg.clone(),
+        )
+        assert out1_res is .Ok(_)
+        if out1_res is .Ok(out1) {
+            assert out1.tree.children.len() == 2u64
+            assert out1.tree.children[1u64].text == .Some("42:1:10:3")
+            let tx: str = match transpile_tsx(code, "src/widget.tsx") { .Ok(s) => s, .Err(_) => "" }
+            let disp_res: Result<JsRenderOutput, str> = dispatch_js_event(
+                tx,
+                srcs.view_of(),
+                lightitup.protocol.json_empty_object(),
+                lightitup.protocol.json_empty_object(),
+                out1.state,
+                "root:onClick",
+                lightitup.protocol.json_empty_object(),
+                cfg,
+            )
+            assert disp_res is .Ok(_)
+            if disp_res is .Ok(out2) {
+                assert out2.tree.children[1u64].text == .Some("42:2:15:0")
+                assert out2.queued_actions.len() == 1u64
+                assert out2.queued_actions[0u64].action == "ping"
+            }
+        }
+    }
+}
+
+test "js: infinite loop trips timeout watchdog cleanly" {
+    provide { std.sys.Host } {
+        let code: str = "export default function Hang() { while (true) {} return <div />; }"
+        let cfg: JsRenderConfig = JsRenderConfig { entry_name: "src/widget.tsx", timeout_ms: 80u64, memory_limit_bytes: 8_388_608u64 }
+        let res: Result<JsRenderOutput, str> = render_js_widget(code, [], lightitup.protocol.json_empty_object(), lightitup.protocol.json_empty_object(), cfg)
+        assert res is .Err(_)
+    }
+}
+
+test "script: derived topic transformer evaluates TypeScript module" {
+    provide { std.sys.Host } {
+        let code: str = "export default function transform(inputs: Record<string, any>) {\n  const cpu = inputs[\"system.cpu\"]?.usage ?? 0;\n  const mem = inputs[\"system.memory\"]?.usagePercent ?? 0;\n  return { pressure: Math.round((cpu * 0.6 + mem * 0.4) * 10) / 10, hot: cpu > 75 || mem > 85 };\n}\n"
+        let inputs: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("system.cpu", lightitup.protocol.json_object([("usage", lightitup.protocol.json_int(50i64))])),
+            ("system.memory", lightitup.protocol.json_object([("usagePercent", lightitup.protocol.json_int(60i64))])),
+        ]
+        match run_script_transformer(code, "derive.ts", inputs.view_of(), 500u64) {
+            .Ok(v) => {
+                assert match lightitup.protocol.json_obj_get(v.clone(), "pressure") { .Some(p) => lightitup.protocol.json_as_f64(p) == .Some(54.0), .None => false }
+                assert match lightitup.protocol.json_obj_get(v, "hot") { .Some(h) => lightitup.protocol.json_as_bool(h) == .Some(false), .None => false }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Smoke-render ALL 7 curated examples/*/src/widget.tsx + python-monitor
+// ---------------------------------------------------------------------------
+
+test "examples: all 7 curated TSX widgets transpile and render in Psychoscript" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = [
+            "atelier-desk",
+            "lunar-observatory",
+            "media-pill",
+            "minimal-clock",
+            "mist-suite",
+            "orbital-3d",
+            "shader-aurora",
+        ]
+        let cfg: JsRenderConfig = JsRenderConfig { entry_name: "src/widget.tsx", timeout_ms: 2000u64, memory_limit_bytes: 33_554_432u64 }
+        let i: u64 = 0u64
+        while i < names.len() {
+            let path: str = "examples/${names[i]}/src/widget.tsx"
+            let src_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+            match src_opt {
+                .Some(code) => {
+                    let res: Result<JsRenderOutput, str> = render_js_widget(
+                        code,
+                        [],
+                        lightitup.protocol.json_empty_object(),
+                        lightitup.protocol.json_empty_object(),
+                        cfg.clone(),
+                    )
+                    assert res is .Ok(_)
+                },
+                .None => assert false,
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+test "process: python-monitor emits valid render tree over NDJSON stdio" {
+    provide { ProcHostAbi } {
+        let srcs: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("system.cpu", lightitup.protocol.json_object([("usage", lightitup.protocol.json_int(25i64))])),
+            ("system.gpu", lightitup.protocol.json_object([("name", lightitup.protocol.json_str("TestGPU")), ("vramUsedMb", lightitup.protocol.json_int(1024i64)), ("vramBudgetMb", lightitup.protocol.json_int(8192i64))])),
+        ]
+        let res: Result<lightitup.protocol.WidgetNode, str> = render_process_widget(
+            "python-monitor",
+            "examples/python-monitor/widget.py",
+            .None,
+            srcs.view_of(),
+            lightitup.protocol.json_empty_object(),
+            lightitup.protocol.Rect { x: 0i32, y: 0i32, width: 280i32, height: 104i32 },
+            3000u64,
+        )
+        assert res is .Ok(_)
+        if res is .Ok(tree) {
+            assert tree.children.len() == 3u64
+            assert tree.children[0u64].text == .Some("TestGPU")
+        }
+    }
+}

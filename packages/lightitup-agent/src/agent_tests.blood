@@ -1,0 +1,267 @@
+/// Conformance & integration tests for `lightitup.agent`:
+/// - All 9 tests from `crates/lightitup-agent/tests/agent_mcp_conformance.rs`
+/// - Tool/resource/prompt counts (21 tools, 8 static resources, 3 prompts)
+/// - Code Mode `engine.help()`, `engine.render.capabilities()`, TS erasure, console capture, watchdog
+/// - Headless PNG draft preview on `examples/minimal-clock` and 3-frame `examples/lunar-observatory`
+namespace lightitup.agent
+
+priv fn test_mcp_cfg() -> McpServerConfig {
+    McpServerConfig { pipe_name: "/tmp/liup-nonexistent-mcp-test.sock", bearer_token: "test-token" }
+}
+
+priv fn mcp_call(
+    method: str,
+    id: lightitup.protocol.JsonValue,
+) -> Option<lightitup.protocol.JsonValue> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let msg: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+        ("jsonrpc", lightitup.protocol.json_str("2.0")),
+        ("id", id.clone()),
+        ("method", lightitup.protocol.json_str(method)),
+        ("params", lightitup.protocol.json_empty_object()),
+    ])
+    handle_mcp_message(msg, test_mcp_cfg())
+}
+
+priv fn mcp_response_must(
+    method: str,
+    id: lightitup.protocol.JsonValue,
+) -> lightitup.protocol.JsonValue needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    match mcp_call(method, id) {
+        .Some(r) => move r,
+        .None => lightitup.protocol.json_null(),
+    }
+}
+
+priv fn mcp_err_code(resp: lightitup.protocol.JsonValue) -> Option<i64> {
+    match lightitup.protocol.json_obj_get(resp, "error") {
+        .Some(e) => match lightitup.protocol.json_obj_get(e, "code") {
+            .Some(c) => lightitup.protocol.json_as_i64(c),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+test "mcp: notifications without id never respond" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let methods: Vec<str> = ["initialize", "ping", "tools/list", "prompts/list", "no/such-method", "notifications/initialized"]
+        let i: u64 = 0u64
+        while i < methods.len() {
+            let msg: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+                ("jsonrpc", lightitup.protocol.json_str("2.0")),
+                ("method", lightitup.protocol.json_str(methods[i].clone())),
+                ("params", lightitup.protocol.json_empty_object()),
+            ])
+            assert handle_mcp_message(msg, test_mcp_cfg()) is .None
+            i = i + 1u64
+        }
+    }
+}
+
+test "mcp: requests echo the exact id" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let methods: Vec<str> = ["initialize", "ping", "tools/list", "prompts/list", "no/such-method"]
+        let ids: Vec<lightitup.protocol.JsonValue> = [
+            lightitup.protocol.json_int(0i64),
+            lightitup.protocol.json_int(1i64),
+            lightitup.protocol.json_int(-42i64),
+            lightitup.protocol.json_str("req-1"),
+            lightitup.protocol.json_float(2.5),
+        ]
+        let mi: u64 = 0u64
+        while mi < methods.len() {
+            let ii: u64 = 0u64
+            while ii < ids.len() {
+                let want: str = lightitup.protocol.json_encode(ids[ii].clone())
+                let resp: lightitup.protocol.JsonValue = mcp_response_must(methods[mi].clone(), ids[ii].clone())
+                let got: str = match lightitup.protocol.json_obj_get(resp, "id") {
+                    .Some(v) => lightitup.protocol.json_encode(v),
+                    .None => "",
+                }
+                assert got == want
+                ii = ii + 1u64
+            }
+            mi = mi + 1u64
+        }
+    }
+}
+
+test "mcp: notification method with id is answered with -32601" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let resp: lightitup.protocol.JsonValue = mcp_response_must("notifications/initialized", lightitup.protocol.json_int(7i64))
+        assert match lightitup.protocol.json_obj_get(resp.clone(), "id") { .Some(v) => lightitup.protocol.json_as_i64(v) == .Some(7i64), .None => false }
+        assert mcp_err_code(resp) == .Some(-32601i64)
+    }
+}
+
+test "mcp: unknown method is method not found (-32601)" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let resp: lightitup.protocol.JsonValue = mcp_response_must("no/such-method", lightitup.protocol.json_str("x"))
+        assert mcp_err_code(resp) == .Some(-32601i64)
+    }
+}
+
+test "mcp: every response declares jsonrpc 2.0" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let methods: Vec<str> = ["initialize", "ping", "tools/list", "prompts/list", "no/such-method"]
+        let i: u64 = 0u64
+        while i < methods.len() {
+            let resp: lightitup.protocol.JsonValue = mcp_response_must(methods[i].clone(), lightitup.protocol.json_int(1i64))
+            assert match lightitup.protocol.json_obj_get(resp, "jsonrpc") { .Some(v) => lightitup.protocol.json_as_str(v) == .Some("2.0"), .None => false }
+            i = i + 1u64
+        }
+    }
+}
+
+test "mcp: loopback origins are accepted" {
+    let goods: Vec<str> = [
+        "http://localhost",
+        "http://127.0.0.1",
+        "http://[::1]",
+        "https://localhost",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "http://localhost:8080",
+        "http://127.0.0.1:1",
+        "https://127.0.0.1:3000",
+        "http://[::1]:65535",
+    ]
+    let i: u64 = 0u64
+    while i < goods.len() { assert is_loopback_http_origin(goods[i].clone()); i = i + 1u64 }
+}
+
+test "mcp: origin bypass payloads are rejected" {
+    let bads: Vec<str> = [
+        "http://localhost.attacker.com",
+        "http://127.0.0.1.attacker.com",
+        "http://[::1].attacker.com",
+        "http://localhost.evil",
+        "http://[::1",
+        "http://[::1]evil",
+        "http://evil.com\\@localhost",
+        "http://user@localhost",
+        "http://evil.com@localhost",
+        "http://localhost:evil.com",
+        "http://localhost:",
+        "http://localhost:65536",
+        "http://localhost:+80",
+        "javascript://localhost",
+        "ftp://localhost",
+        "file://localhost",
+        "http://localhost/",
+        "http://localhost/mcp",
+        "http://localhost?x=1",
+        "http://localhost#frag",
+        "",
+        "http://",
+        "localhost",
+    ]
+    let i: u64 = 0u64
+    while i < bads.len() { assert !is_loopback_http_origin(bads[i].clone()); i = i + 1u64 }
+}
+
+test "mcp: http gate requires origin and bearer token with exact precedence" {
+    let token: str = "s3cret"
+    assert check_mcp_http_request("POST /mcp HTTP/1.1\r\nOrigin: http://localhost\r\nAuthorization: Bearer s3cret\r\n", token) is HttpGate.Allow
+    assert check_mcp_http_request("POST /mcp HTTP/1.1\r\nOrigin: http://localhost\r\n", token) is HttpGate.Unauthorized
+    assert check_mcp_http_request("POST /mcp HTTP/1.1\r\nOrigin: http://localhost\r\nAuthorization: Bearer nope\r\n", token) is HttpGate.Unauthorized
+    assert check_mcp_http_request("POST /mcp HTTP/1.1\r\nOrigin: http://localhost.attacker.com\r\nAuthorization: Bearer s3cret\r\n", token) is HttpGate.ForbiddenOrigin
+    assert check_mcp_http_request("POST /mcp HTTP/1.1\r\nOrigin: http://127.0.0.1.attacker.com\r\n", token) is HttpGate.ForbiddenOrigin
+    assert check_mcp_http_request("POST /mcp HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n", token) is HttpGate.Allow
+}
+
+test "codemode: levenshtein metric and suggestion threshold via Psychoscript" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let script: str = "const strs = [\"\", \"a\", \"b\", \"ab\", \"abc\", \"kitten\", \"sitting\", \"engine.widgets.lst\"];\nconst checks: Record<string, boolean> = {};\nchecks.identity = strs.every((s) => __levenshtein(s, s) === 0);\nchecks.positive = strs.every((a, i) => strs.every((b, j) => i === j || __levenshtein(a, b) > 0));\nchecks.symmetric = strs.every((a) => strs.every((b) => __levenshtein(a, b) === __levenshtein(b, a)));\nchecks.triangle = strs.every((a) => strs.every((b) => strs.every((c) => __levenshtein(a, c) <= __levenshtein(a, b) + __levenshtein(b, c))));\nchecks.known = __levenshtein(\"kitten\", \"sitting\") === 3;\nchecks.suggestExact = __suggest(\"widgets\", [\"context\", \"widgets\"]) === \"widgets\";\nchecks.suggestTypo = __suggest(\"widgtes\", [\"widgets\"]) === \"widgets\";\nchecks.suggestThreshold3 = __suggest(\"abcd\", [\"a\"]) === \"a\";\nchecks.suggestBeyond3 = __suggest(\"abcde\", [\"a\"]) === null;\nchecks.suggestFar = __suggest(\"zzzzzzzzzz\", [\"widgets\"]) === null;\nlet near = \"\";\ntry { engine.widgets.lst(); } catch (e) { near = e.message; }\nlet far = \"\";\ntry { engine.widgets.zzzzzzzz(); } catch (e) { far = e.message; }\nchecks.nearHint = near.indexOf(\"did you mean engine.widgets.list\") >= 0;\nchecks.farHint = far.indexOf(\"did you mean\") < 0;\nreturn checks;"
+        let cfg: CodemodeConfig = CodemodeConfig { pipe_name: "/tmp/liup-nonexistent-cm.sock", max_eval_ms: 5000u64, memory_limit_bytes: 33_554_432u64 }
+        let res: Result<CodemodeOutput, str> = execute_codemode(script, cfg)
+        assert res is .Ok(_)
+        if res is .Ok(out) {
+            if lightitup.protocol.json_as_object(out.result) is .Some(entries) {
+                assert entries.len() == 12u64
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    assert lightitup.protocol.json_as_bool(entries[i].1.clone()) == .Some(true)
+                    i = i + 1u64
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "mcp: exposes 21 tools, 8 static resources, 3 prompts, and execute_code tool" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let t_resp: lightitup.protocol.JsonValue = mcp_response_must("tools/list", lightitup.protocol.json_int(1i64))
+        let tools_len: u64 = match lightitup.protocol.json_obj_get(t_resp, "result") {
+            .Some(r) => match lightitup.protocol.json_obj_get(r, "tools") { .Some(t) => (lightitup.protocol.json_as_array(t) ?? []).len(), .None => 0u64 },
+            .None => 0u64,
+        }
+        assert tools_len == 21u64
+
+        let r_resp: lightitup.protocol.JsonValue = mcp_response_must("resources/list", lightitup.protocol.json_int(2i64))
+        let res_len: u64 = match lightitup.protocol.json_obj_get(r_resp, "result") {
+            .Some(r) => match lightitup.protocol.json_obj_get(r, "resources") { .Some(a) => (lightitup.protocol.json_as_array(a) ?? []).len(), .None => 0u64 },
+            .None => 0u64,
+        }
+        assert res_len == 8u64
+
+        let p_resp: lightitup.protocol.JsonValue = mcp_response_must("prompts/list", lightitup.protocol.json_int(3i64))
+        let pr_len: u64 = match lightitup.protocol.json_obj_get(p_resp, "result") {
+            .Some(r) => match lightitup.protocol.json_obj_get(r, "prompts") { .Some(a) => (lightitup.protocol.json_as_array(a) ?? []).len(), .None => 0u64 },
+            .None => 0u64,
+        }
+        assert pr_len == 3u64
+
+        let exec_req: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+            ("jsonrpc", lightitup.protocol.json_str("2.0")),
+            ("id", lightitup.protocol.json_int(4i64)),
+            ("method", lightitup.protocol.json_str("tools/call")),
+            ("params", lightitup.protocol.json_object([
+                ("name", lightitup.protocol.json_str("execute_code")),
+                ("arguments", lightitup.protocol.json_object([
+                    ("code", lightitup.protocol.json_str("console.log('hi'); const caps: any = engine.render.capabilities(); return { nsCount: engine.help().length, prims: caps.canvas3d.primitives.length };")),
+                ])),
+            ])),
+        ])
+        let exec_resp: Option<lightitup.protocol.JsonValue> = handle_mcp_message(exec_req, test_mcp_cfg())
+        assert exec_resp is .Some(_)
+        if exec_resp is .Some(er) {
+            assert lightitup.protocol.json_obj_get(er, "result") is .Some(_)
+        }
+    }
+}
+
+test "codemode: timeout watchdog terminates infinite loop" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub), lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+        let cfg: CodemodeConfig = CodemodeConfig { pipe_name: "/tmp/liup-nonexistent-cm2.sock", max_eval_ms: 80u64, memory_limit_bytes: 8_388_608u64 }
+        assert execute_codemode("while (true) {}", cfg) is .Err(_)
+    }
+}
+
+test "preview: renders minimal-clock and 3-frame lunar-observatory PNG filmstrip" {
+    provide { std.sys.Host, lightitup.runtime.ProcHostAbi } {
+        let r1: Result<PreviewDraftReport, str> = preview_widget_dir("examples/minimal-clock", [], lightitup.protocol.json_empty_object(), 1u32, 100u32)
+        assert r1 is .Ok(_)
+        if r1 is .Ok(rep) {
+            assert rep.png.len() > 100u64
+            assert rep.png[0u64] == 137u8 && rep.png[1u64] == 80u8 && rep.png[2u64] == 78u8 && rep.png[3u64] == 71u8
+        }
+        let r2: Result<PreviewDraftReport, str> = preview_widget_dir("examples/lunar-observatory", [], lightitup.protocol.json_empty_object(), 3u32, 100u32)
+        assert r2 is .Ok(_)
+        if r2 is .Ok(rep2) {
+            assert rep2.frames == 3u32
+            assert rep2.png.len() > 200u64
+            assert rep2.png[0u64] == 137u8 && rep2.png[1u64] == 80u8 && rep2.png[2u64] == 78u8 && rep2.png[3u64] == 71u8
+        }
+    }
+}

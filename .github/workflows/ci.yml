@@ -77,21 +77,39 @@ jobs:
             fi
           done
 
-  rust-conformance:
-    name: Rust Workspace & Conformance (windows-x86_64)
+  blood-conformance:
+    name: Blood v0.0.26 Workspace, Tests & Build (ubuntu-latest)
     needs: bend-proofs
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
+      - name: Install Blood v0.0.26 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o /tmp/blood.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood | head -n 1)"
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          chmod +x "$BLOOD_BIN"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run full workspace & conformance test suite
-        run: cargo test --workspace
+      - name: Verify lockfile, type/effect checks, full test suite, and CLI binary build
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg lock
+          blood check --all-errors packages/lightitup-*/src/ vendor/psychoscript/src/
+          for p in packages/lightitup-*; do
+            echo "=== Testing $p ==="
+            blood test "$p/src/"
+          done
+          blood test vendor/psychoscript/src/runtime_tests.blood
+          blood build --release lightitup.cli.main -o ./lightitup
+          ./lightitup --version

@@ -1,0 +1,270 @@
+/// Portable `.liup` bundle archive export/import (`lightitup-bundle-v1`, 4 MiB entry cap)
+/// with strict relative-path confinement and atomic whole-archive validation mirroring
+/// `crates/lightitup-daemon/src/bundle.rs`.
+namespace lightitup.daemon
+
+pub const BUNDLE_FORMAT: str = "lightitup-bundle-v1"
+pub const MAX_BUNDLE_FILE_BYTES: u64 = 4_194_304u64
+
+pub struct BundleFileEntry {
+    pub path: str
+    pub content_base64: str
+}
+
+pub struct LiupBundleArchive {
+    pub format: str
+    pub id: str
+    pub name: str
+    pub version: str
+    pub files: Vec<BundleFileEntry>
+}
+
+pub struct BundleReport {
+    pub id: str
+    pub name: str
+    pub file_count: u64
+    pub path: str
+}
+
+/// Validates that a bundle archive member path is strictly relative, non-empty,
+/// free of `..`, drive letters, absolute roots, and NUL bytes.
+pub fn validate_bundle_rel_path(rel: str) -> Result<str, str> {
+    if rel.len() == 0u64 {
+        return .Err("empty path in bundle archive")
+    }
+    let bv: Vec<u8> = std.bytes.of_str(rel.clone())
+    let b: [u8] = bv.view_of()
+    if b[0u64] == 47u8 || b[0u64] == 92u8 {
+        return .Err("unsafe path `${rel}` in bundle archive")
+    }
+    if b.len() >= 2u64 && b[1u64] == 58u8 {
+        return .Err("unsafe path `${rel}` in bundle archive")
+    }
+    let norm: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 0u8 { return .Err("unsafe path `${rel}` in bundle archive") }
+        if ch == 92u8 { norm.push_byte(47u8) } else { norm.push_byte(ch) }
+        i = i + 1u64
+    }
+    let norm_s: str = norm.into_str_lossy()
+    let segs: Vec<str> = d_split_byte(norm_s, 47u8)
+    let clean: Vec<str> = []
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let seg: str = segs[si].clone()
+        if seg == ".." {
+            return .Err("unsafe path `${rel}` in bundle archive")
+        }
+        if seg.len() > 0u64 && seg != "." {
+            clean.push(seg)
+        }
+        si = si + 1u64
+    }
+    if clean.len() == 0u64 {
+        return .Err("unsafe path `${rel}` in bundle archive")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ci: u64 = 0u64
+    while ci < clean.len() {
+        if ci > 0u64 { out.push_byte(47u8) }
+        out.push_str(clean[ci].clone())
+        ci = ci + 1u64
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let bv: Vec<u8> = std.bytes.of_str(path)
+    let b: [u8] = bv.view_of()
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 47u8 || b[i] == 92u8 { last_slash = .Some(i) }
+        i = i + 1u64
+    }
+    match last_slash {
+        .Some(idx) => if idx == 0u64 { .None } else { .Some(std.text.from_utf8_lossy(b[0u64..idx])) },
+        .None => .None,
+    }
+}
+
+priv fn collect_files_rec(root: str, dir: str, mut files: Vec<BundleFileEntry>) -> Result<(), str> needs { std.sys.Fs } {
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let entries: Vec<std.sys.DirEntry> = match move entries_res {
+        .Ok(es) => move es,
+        .Err(_) => return .Err("failed to list directory `${dir}`"),
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        let full: str = "${dir}/${name}"
+        if entries[i].kind == std.sys.FileKind.Dir {
+            if name != ".git" && name != "node_modules" {
+                match collect_files_rec(root.clone(), full, mut files) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+        } else if entries[i].kind == std.sys.FileKind.File {
+            let bytes_res: Result<Vec<u8>, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.read(full.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            let bytes: Vec<u8> = match move bytes_res {
+                .Ok(bs) => move bs,
+                .Err(_) => return .Err("failed to read `${full}`"),
+            }
+            if bytes.len() > MAX_BUNDLE_FILE_BYTES {
+                return .Err("bundle file `${full}` size ${bytes.len()} exceeds ${MAX_BUNDLE_FILE_BYTES} bytes")
+            }
+            let root_len: u64 = std.bytes.of_str(root.clone()).len()
+            let full_len: u64 = std.bytes.of_str(full.clone()).len()
+            let rel: str = if full_len > root_len + 1u64 {
+                d_substr(full, root_len + 1u64, full_len)
+            } else {
+                name
+            }
+            let clean_rel: str = match validate_bundle_rel_path(rel) {
+                .Ok(c) => move c,
+                .Err(e) => return .Err(e),
+            }
+            files.push(BundleFileEntry {
+                path: clean_rel,
+                content_base64: lightitup.protocol.encode_b64(bytes.view_of()),
+            })
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Packages a validated widget directory into a portable JSON `.liup` archive.
+pub fn export_liup_bundle(widget_dir: str, out_file: str) -> Result<BundleReport, str> needs { std.sys.Fs } {
+    let manifest_opt: Option<str> = try std.sys.Fs.read_text("${widget_dir}/widget.toml")
+    let manifest_raw: str = match manifest_opt {
+        .Some(m) => m,
+        .None => return .Err("missing `widget.toml` in `${widget_dir}`"),
+    }
+    let manifest: lightitup.protocol.WidgetManifest = match lightitup.protocol.manifest_from_toml_str(manifest_raw) {
+        .Ok(m) => move m,
+        .Err(e) => return .Err("invalid widget manifest: ${lightitup.protocol.protocol_error_message(e)}"),
+    }
+    let files: Vec<BundleFileEntry> = []
+    match collect_files_rec(widget_dir.clone(), widget_dir, mut files) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let j_files: Vec<lightitup.protocol.JsonValue> = []
+    let i: u64 = 0u64
+    while i < files.len() {
+        j_files.push(lightitup.protocol.json_object([
+            ("path", lightitup.protocol.json_str(files[i].path.clone())),
+            ("contentBase64", lightitup.protocol.json_str(files[i].content_base64.clone())),
+        ]))
+        i = i + 1u64
+    }
+    let count: u64 = files.len()
+    let archive_j: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+        ("format", lightitup.protocol.json_str(BUNDLE_FORMAT)),
+        ("id", lightitup.protocol.json_str(manifest.id.clone())),
+        ("name", lightitup.protocol.json_str(manifest.name.clone())),
+        ("version", lightitup.protocol.json_str(manifest.version.clone())),
+        ("files", lightitup.protocol.json_array(move j_files)),
+    ])
+    if parent_dir_of(out_file.clone()) is .Some(p) {
+        let _ = try std.sys.Fs.make_dir_all(p)
+    }
+    let encoded: str = lightitup.protocol.json_encode(archive_j)
+    let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(out_file.clone(), std.bytes.of_str(encoded))
+    match w_res {
+        .Ok(_) => .Ok(BundleReport {
+            id: manifest.id,
+            name: manifest.name,
+            file_count: count,
+            path: out_file.clone(),
+        }),
+        .Err(_) => .Err("failed to write bundle `${out_file}`"),
+    }
+}
+
+/// Atomically validates ALL entries (path confinement + 4 MiB decoded cap) before writing ANY file.
+pub fn import_liup_bundle(archive_path: str, dest_dir: str) -> Result<BundleReport, str> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(archive_path.clone())
+    let raw: str = match raw_opt {
+        .Some(r) => r,
+        .None => return .Err("failed to read bundle `${archive_path}`"),
+    }
+    let val: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("invalid bundle JSON: ${e}"),
+    }
+    let fmt: str = match lightitup.protocol.json_obj_get(val.clone(), "format") {
+        .Some(v) => lightitup.protocol.json_as_str(v) ?? "",
+        .None => "",
+    }
+    if fmt != BUNDLE_FORMAT {
+        return .Err("unsupported bundle format `${fmt}` (expected `${BUNDLE_FORMAT}`)")
+    }
+    let id: str = lightitup.protocol.json_get_str(val, "id") ?? ""
+    let name: str = lightitup.protocol.json_get_str(val, "name") ?? id.clone()
+    let files_arr: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(val, "files") {
+        .Some(v) => lightitup.protocol.json_as_array(v) ?? [],
+        .None => [],
+    }
+    if files_arr.len() == 0u64 {
+        return .Err("bundle contains no files")
+    }
+
+    // Phase 1: Validate & decode every entry BEFORE creating dest_dir or writing anything.
+    let decoded: Vec<(str, Vec<u8>)> = []
+    let i: u64 = 0u64
+    while i < files_arr.len() {
+        let item: lightitup.protocol.JsonValue = files_arr[i].clone()
+        let rel_raw: str = lightitup.protocol.json_get_str(item, "path") ?? ""
+        let clean_rel: str = match validate_bundle_rel_path(rel_raw) {
+            .Ok(c) => move c,
+            .Err(e) => return .Err(e),
+        }
+        let b64: str = match lightitup.protocol.json_get_str(item, "contentBase64") {
+            .Some(s) => s,
+            .None => return .Err("bundle entry `${clean_rel}` missing contentBase64"),
+        }
+        let bytes: Vec<u8> = match lightitup.protocol.decode_b64(b64) {
+            .Ok(bs) => move bs,
+            .Err(e) => return .Err("invalid base64 for `${clean_rel}`: ${e}"),
+        }
+        if bytes.len() > MAX_BUNDLE_FILE_BYTES {
+            return .Err("bundle entry `${clean_rel}` size ${bytes.len()} exceeds ${MAX_BUNDLE_FILE_BYTES} bytes")
+        }
+        decoded.push((clean_rel, move bytes))
+        i = i + 1u64
+    }
+
+    // Phase 2: All entries verified — materialize destination directory atomically.
+    let _ = try std.sys.Fs.make_dir_all(dest_dir.clone())
+    let di: u64 = 0u64
+    while di < decoded.len() {
+        let target: str = "${dest_dir}/${decoded[di].0}"
+        if parent_dir_of(target.clone()) is .Some(p) {
+            let _ = try std.sys.Fs.make_dir_all(p)
+        }
+        let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(target.clone(), decoded[di].1.clone())
+        if w_res is .Err(_) {
+            return .Err("failed to write extracted file `${target}`")
+        }
+        di = di + 1u64
+    }
+    .Ok(BundleReport {
+        id,
+        name,
+        file_count: decoded.len(),
+        path: dest_dir.clone(),
+    })
+}

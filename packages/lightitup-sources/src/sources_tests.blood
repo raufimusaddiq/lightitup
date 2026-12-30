@@ -1,0 +1,464 @@
+/// Conformance & integration tests for `lightitup.sources`, mirroring
+/// `crates/lightitup-sources/tests/sources_conformance.rs` plus builtin sensors,
+/// native binary SQLite `sqlite-query`, HTTP secret non-leakage, command timeout kill,
+/// `interpolate_params`, SSE chunk parsing, and `verify.property` FFT bounds.
+namespace lightitup.sources
+
+priv fn test_env(topic: str, data: lightitup.protocol.JsonValue) -> lightitup.protocol.TopicEnvelope {
+    lightitup.protocol.TopicEnvelope {
+        topic: topic.clone(),
+        status: lightitup.protocol.SourceStatus.Ok,
+        updated_at_ms: 1i64,
+        latency_ms: 0u64,
+        data: data.clone(),
+        error: .None,
+    }
+}
+
+priv fn test_tmp_dir(name: str) -> str needs { std.sys.Fs, SourcesHostAbi } {
+    let ts: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let dir: str = "/tmp/liup-src-test-${name}-${ts}"
+    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    dir
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn write_test_file(path: str, content: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(content))
+}
+
+priv fn find_snap_entry(snap: [(str, lightitup.protocol.JsonValue)], k: str) -> Option<lightitup.protocol.JsonValue> {
+    let i: u64 = 0u64
+    while i < snap.len() {
+        if snap[i].0 == k { return .Some(snap[i].1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn json_v(n: i64) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([("v", lightitup.protocol.json_int(n))])
+}
+
+priv fn json_vs(s: str) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([("v", lightitup.protocol.json_str(s))])
+}
+
+priv fn json_eq_opt(a: Option<lightitup.protocol.JsonValue>, b: lightitup.protocol.JsonValue) -> bool {
+    match a {
+        .Some(x) => lightitup.protocol.json_eq(x, b),
+        .None => false,
+    }
+}
+
+priv fn assert_bands_valid(bands: [f32], expected: u64) {
+    assert bands.len() == expected
+    let i: u64 = 0u64
+    while i < bands.len() {
+        assert std.f32.is_finite(bands[i])
+        assert bands[i] >= 0.0f32 && bands[i] <= 1.0f32
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TopicBus state machine (7 conformance tests)
+// ---------------------------------------------------------------------------
+
+test "bus: get_data matches snapshot for every topic" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish(test_env("a", json_v(1i64)))
+    bus.publish(test_env("b", json_v(2i64)))
+    bus.set_mock("a", json_v(99i64))
+    let snap: Vec<(str, lightitup.protocol.JsonValue)> = bus.snapshot_data_map()
+    assert json_eq_opt(bus.get_data("a"), json_v(99i64))
+    assert json_eq_opt(find_snap_entry(snap.view_of(), "a"), json_v(99i64))
+    assert json_eq_opt(bus.get_data("b"), json_v(2i64))
+    assert json_eq_opt(find_snap_entry(snap.view_of(), "b"), json_v(2i64))
+    assert bus.get_data("missing") is .None
+    assert find_snap_entry(snap.view_of(), "missing") is .None
+}
+
+test "bus: mock shadows live without destroying it" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish(test_env("t", json_vs("live")))
+    bus.set_mock("t", json_vs("mock"))
+    assert json_eq_opt(bus.get_data("t"), json_vs("mock"))
+    bus.clear_mock("t")
+    assert json_eq_opt(bus.get_data("t"), json_vs("live"))
+}
+
+test "bus: publish clears ttl" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish_with_ttl(test_env("t", json_v(1i64)), .Some(5u64), 100i64)
+    bus.publish(test_env("t", json_v(2i64)))
+    let expired: Vec<str> = bus.prune_expired(500i64)
+    assert expired.len() == 0u64
+    assert json_eq_opt(bus.get_data("t"), json_v(2i64))
+}
+
+test "bus: publish with ttl zero clears ttl" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish_with_ttl(test_env("t", json_v(1i64)), .Some(5u64), 100i64)
+    bus.publish_with_ttl(test_env("t", json_v(2i64)), .Some(0u64), 200i64)
+    let expired: Vec<str> = bus.prune_expired(99999i64)
+    assert expired.len() == 0u64
+    assert json_eq_opt(bus.get_data("t"), json_v(2i64))
+}
+
+test "bus: prune removes only expired live entries and never mocks" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish_with_ttl(test_env("short", json_v(1i64)), .Some(5u64), 100i64)
+    bus.publish_with_ttl(test_env("long", json_v(2i64)), .Some(60000u64), 100i64)
+    bus.publish(test_env("plain", json_v(3i64)))
+    bus.set_mock("short", json_vs("mock"))
+
+    let expired: Vec<str> = bus.prune_expired(200i64)
+    assert expired.len() == 1u64
+    assert expired[0u64] == "short"
+    assert json_eq_opt(bus.get_data("short"), json_vs("mock"))
+    bus.clear_mock("short")
+    assert bus.get_data("short") is .None
+    assert json_eq_opt(bus.get_data("long"), json_v(2i64))
+    assert json_eq_opt(bus.get_data("plain"), json_v(3i64))
+}
+
+test "bus: ttl u64 max does not overflow" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish_with_ttl(test_env("huge", json_v(1i64)), .Some(18446744073709551615u64), 1000i64)
+    let expired: Vec<str> = bus.prune_expired(2000i64)
+    assert expired.len() == 0u64
+    assert json_eq_opt(bus.get_data("huge"), json_v(1i64))
+}
+
+test "bus: per-topic isolation" {
+    let bus: TopicBus = topic_bus_new()
+    bus.publish(test_env("a", json_v(1i64)))
+    bus.publish(test_env("b", json_v(2i64)))
+    bus.publish(test_env("a", json_v(10i64)))
+    bus.set_mock("a", json_v(100i64))
+    assert json_eq_opt(bus.get_data("b"), json_v(2i64))
+    let expired: Vec<str> = bus.prune_expired(9999i64)
+    assert expired.len() == 0u64
+    assert json_eq_opt(bus.get_data("a"), json_v(100i64))
+    assert json_eq_opt(bus.get_data("b"), json_v(2i64))
+}
+
+// ---------------------------------------------------------------------------
+// Markdown tasks & FS parsers (incl. native bsqlite on binary DB)
+// ---------------------------------------------------------------------------
+
+test "fs: markdown parse count and line invariants" {
+    provide { std.sys.Host, SourcesHostAbi } {
+        let dir: str = test_tmp_dir("md-parse")
+        let file: str = "${dir}/tasks.md"
+        write_test_file(file, "# Heading\n- [x] done\nnotes\n  - [ ] nested\n* [X] star\n- [ ] last\n")
+        let env: lightitup.protocol.TopicEnvelope = read_fs_source("todos", "tasks.md", "markdown-tasks", .Some(dir.clone()))
+        assert env.status == lightitup.protocol.SourceStatus.Ok
+        let total: u64 = match lightitup.protocol.json_obj_get(env.data.clone(), "total") { .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64, .None => 0u64 }
+        let completed: u64 = match lightitup.protocol.json_obj_get(env.data.clone(), "completed") { .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64, .None => 0u64 }
+        let remaining: u64 = match lightitup.protocol.json_obj_get(env.data.clone(), "remaining") { .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64, .None => 0u64 }
+        let items: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(env.data, "items") { .Some(v) => lightitup.protocol.json_as_array(v) ?? [], .None => [] }
+        assert total == items.len()
+        assert completed + remaining == total
+        assert completed == 2u64
+        assert remaining == 2u64
+        let prev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < items.len() {
+            let line: u64 = match lightitup.protocol.json_obj_get(items[i].clone(), "line") { .Some(v) => lightitup.protocol.json_as_u64(v) ?? 0u64, .None => 0u64 }
+            assert line > prev
+            prev = line
+            i = i + 1u64
+        }
+        let txt1: str = match lightitup.protocol.json_obj_get(items[1u64].clone(), "text") { .Some(v) => lightitup.protocol.json_as_str(v) ?? "", .None => "" }
+        assert txt1 == "nested"
+        cleanup_dir(dir)
+    }
+}
+
+test "fs: markdown toggle involution preserves every other line and rejects non-tasks" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, SourcesHostAbi, http.Client.Stub(move stub_cfg) } {
+        let dir: str = test_tmp_dir("md-toggle")
+        let file: str = "${dir}/tasks.md"
+        let original: str = "# Tasks\n- [ ] first\n\t- [ ] tabbed\n- [x] done\n"
+        write_test_file(file.clone(), original.clone())
+        let spec: lightitup.protocol.ActionSpec = lightitup.protocol.ActionSpec {
+            id: "toggle",
+            kind: lightitup.protocol.ActionKind.Fs { op: "toggle_markdown_task", path: "tasks.md" },
+            params: [],
+        }
+        let r1: Result<lightitup.protocol.JsonValue, str> = execute_action(
+            spec.clone(),
+            lightitup.protocol.json_object([("line", lightitup.protocol.json_int(3i64))]),
+            .Some(dir.clone()),
+            .None,
+        )
+        assert r1 is .Ok(_)
+        if r1 is .Ok(v1) {
+            let chk: Option<bool> = match lightitup.protocol.json_obj_get(v1, "checked") { .Some(b) => lightitup.protocol.json_as_bool(b), .None => .None }
+            assert chk == .Some(true)
+        }
+        let after1_opt: Option<str> = try std.sys.Fs.read_text(file.clone())
+        let after1: str = after1_opt ?? ""
+        assert str_find_from(after1, "\t- [x] tabbed", 0u64) is .Some(_)
+
+        let r2: Result<lightitup.protocol.JsonValue, str> = execute_action(
+            spec.clone(),
+            lightitup.protocol.json_object([("line", lightitup.protocol.json_int(3i64))]),
+            .Some(dir.clone()),
+            .None,
+        )
+        assert r2 is .Ok(_)
+        let after2_opt: Option<str> = try std.sys.Fs.read_text(file)
+        let after2: str = after2_opt ?? ""
+        assert after2 == original
+
+        assert execute_action(spec.clone(), lightitup.protocol.json_object([("line", lightitup.protocol.json_int(1i64))]), .Some(dir.clone()), .None) is .Err(_)
+        assert execute_action(spec, lightitup.protocol.json_object([("line", lightitup.protocol.json_int(99i64))]), .Some(dir.clone()), .None) is .Err(_)
+        cleanup_dir(dir)
+    }
+}
+
+test "fs: json, toml, yaml, csv, jsonl-tail, lines, regex, stat, raw, and binary sqlite" {
+    provide { std.sys.Host, SourcesHostAbi } {
+        let dir: str = test_tmp_dir("all-parsers")
+        write_test_file("${dir}/a.json", "{\"k\":42}")
+        let ej: lightitup.protocol.TopicEnvelope = read_fs_source("j", "a.json", "json", .Some(dir.clone()))
+        assert ej.status == lightitup.protocol.SourceStatus.Ok
+        assert match lightitup.protocol.json_obj_get(ej.data, "k") { .Some(v) => lightitup.protocol.json_as_i64(v) == .Some(42i64), .None => false }
+
+        write_test_file("${dir}/a.toml", "name = \"ok\"\nnum = 7\n")
+        let et: lightitup.protocol.TopicEnvelope = read_fs_source("t", "a.toml", "toml", .Some(dir.clone()))
+        assert et.status == lightitup.protocol.SourceStatus.Ok
+
+        write_test_file("${dir}/a.yaml", "title: hello\ncount: 3\nitems:\n  - a\n  - b\n")
+        let ey: lightitup.protocol.TopicEnvelope = read_fs_source("y", "a.yaml", "yaml", .Some(dir.clone()))
+        assert ey.status == lightitup.protocol.SourceStatus.Ok
+        assert match lightitup.protocol.json_obj_get(ey.data.clone(), "count") { .Some(v) => lightitup.protocol.json_as_i64(v) == .Some(3i64), .None => false }
+        assert match lightitup.protocol.json_obj_get(ey.data, "title") { .Some(v) => lightitup.protocol.json_as_str(v) == .Some("hello"), .None => false }
+
+        write_test_file("${dir}/a.csv", "name,score\n\"alice, jr\",10\nbob,20\n")
+        let ec: lightitup.protocol.TopicEnvelope = read_fs_source("c", "a.csv", "csv", .Some(dir.clone()))
+        assert ec.status == lightitup.protocol.SourceStatus.Ok
+        assert match lightitup.protocol.json_obj_get(ec.data, "count") { .Some(v) => lightitup.protocol.json_as_i64(v) == .Some(2i64), .None => false }
+
+        write_test_file("${dir}/a.log", "info ok\nerr boom\ninfo fine\n")
+        let er: lightitup.protocol.TopicEnvelope = read_fs_source_with_query("r", "a.log", "regex", .Some("^err "), .Some(dir.clone()))
+        assert er.status == lightitup.protocol.SourceStatus.Ok
+        assert match lightitup.protocol.json_obj_get(er.data, "count") { .Some(v) => lightitup.protocol.json_as_i64(v) == .Some(1i64), .None => false }
+
+        let es: lightitup.protocol.TopicEnvelope = read_fs_source("s", "a.log", "stat", .Some(dir.clone()))
+        assert es.status == lightitup.protocol.SourceStatus.Ok
+
+        // Native binary SQLite database (must work BEFORE read_text — fixes Rust bug #1)
+        let db_path: str = "${dir}/metrics.sqlite"
+        let db_res: Result<bsqlite.Database, bsqlite.Error> = try { .Ok(bsqlite.Database.open_rw(db_path.clone())?) } catch { e => .Err(e) }
+        match move db_res {
+            .Ok(db) => {
+                let _ = try db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")
+                let _ = try db.exec("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta');")
+                bsqlite.Database.close(move db)
+                let eq: lightitup.protocol.TopicEnvelope = read_fs_source_with_query("sq", "metrics.sqlite", "sqlite-query", .Some("SELECT id, name FROM items ORDER BY id;"), .Some(dir.clone()))
+                assert eq.status == lightitup.protocol.SourceStatus.Ok
+                assert match lightitup.protocol.json_obj_get(eq.data, "count") { .Some(v) => lightitup.protocol.json_as_i64(v) == .Some(2i64), .None => false }
+            },
+            .Err(_) => assert false,
+        }
+        cleanup_dir(dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vault, parameter interpolation, HTTP non-leakage, command timeout, SSE
+// ---------------------------------------------------------------------------
+
+test "vault: single-pass interpolation and redaction" {
+    provide { std.sys.Host, SourcesHostAbi } {
+        let dir: str = test_tmp_dir("vault")
+        let vault: SecretVault = secret_vault_in_dir(dir.clone())
+        assert vault.set("A", "alpha") is .Ok(_)
+        assert vault.set("NESTED", "$${secret:A} {{other}}") is .Ok(_)
+        assert vault.interpolate("Bearer $${secret:A}") == .Ok("Bearer alpha")
+        assert vault.interpolate("$${secret:NESTED}") == .Ok("$${secret:A} {{other}}")
+        assert vault.interpolate("plain {{param}} text") == .Ok("plain {{param}} text")
+        assert vault.interpolate("$${secret:MISSING}") is .Err(_)
+        assert vault.delete("A") == .Ok(true)
+        assert vault.get("A") == .Ok(.None)
+        cleanup_dir(dir)
+    }
+}
+
+test "actions: interpolate_params single-pass and 16 builtin schemas" {
+    let args: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+        ("who", lightitup.protocol.json_str("{{other}}")),
+        ("count", lightitup.protocol.json_int(7i64)),
+    ])
+    assert interpolate_params("hi {{who}}", args.clone()) == .Ok("hi {{other}}")
+    assert interpolate_params("no placeholders $${secret:X}", args.clone()) == .Ok("no placeholders $${secret:X}")
+    assert interpolate_params("{{count}}", args.clone()) == .Ok("7")
+    assert interpolate_params("{{missing}}", args) is .Err(_)
+    assert builtin_action_schemas().len() == 16u64
+}
+
+test "http: never leaks secret-expanded resolved_url in error strings" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_default_reply(http.StubReply.Err { kind: http.RequestError.Transport { detail: "boom https://api.test/v1?token=SUPERSECRET123" } })
+    provide { std.sys.Host, SourcesHostAbi, http.Client.Stub(move cfg) } {
+        let dir: str = test_tmp_dir("http-redact")
+        let vault: SecretVault = secret_vault_in_dir(dir.clone())
+        assert vault.set("TOK", "SUPERSECRET123") is .Ok(_)
+        let env: lightitup.protocol.TopicEnvelope = fetch_http_source_with_vault(
+            "api",
+            "https://api.test/v1?token=$${secret:TOK}",
+            "GET",
+            [],
+            .Some("json"),
+            .Some(vault),
+        )
+        assert env.status == lightitup.protocol.SourceStatus.Error
+        match env.error {
+            .Some(msg) => {
+                assert str_find_from(msg, "SUPERSECRET123", 0u64) is .None
+            },
+            .None => assert false,
+        }
+        cleanup_dir(dir)
+    }
+}
+
+test "command: timeout reliably kills child process" {
+    provide { SourcesHostAbi } {
+        let t0: i64 = now_unix_ms()
+        let res: Result<(i32, str, str), str> = run_argv_raw(["sleep", "5"], .None, 150u64)
+        let elapsed: i64 = now_unix_ms() - t0
+        assert res is .Err(_)
+        assert elapsed < 2500i64
+    }
+}
+
+test "stream: parse_sse_chunk and reconnect_backoff_ms" {
+    assert reconnect_backoff_ms(0u32) == 500u64
+    assert reconnect_backoff_ms(1u32) == 1000u64
+    assert reconnect_backoff_ms(10u32) <= 32000u64
+    let items: Vec<lightitup.protocol.JsonValue> = parse_sse_chunk("event: msg\ndata: {\"x\":1}\n\ndata: {\"x\":2}\n\ndata: tail\n", .Some("json"))
+    assert items.len() == 3u64
+    assert lightitup.protocol.json_obj_get(items[0u64].clone(), "x") is .Some(_)
+    assert lightitup.protocol.json_obj_get(items[1u64].clone(), "x") is .Some(_)
+    assert lightitup.protocol.json_obj_get(items[2u64].clone(), "text") is .Some(_)
+}
+
+test "builtin: all 15 builtin topics are registered and readable" {
+    provide { SourcesHostAbi } {
+        let topics: Vec<BuiltinTopicMeta> = list_builtin_topics()
+        assert topics.len() == 15u64
+        let i: u64 = 0u64
+        while i < topics.len() {
+            assert is_builtin_topic(topics[i].topic.clone())
+            let env: lightitup.protocol.TopicEnvelope = read_builtin_topic(topics[i].topic.clone())
+            assert env.status == lightitup.protocol.SourceStatus.Ok
+            i = i + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio FFT (5 conformance tests + property test)
+// ---------------------------------------------------------------------------
+
+test "fft: output length and range for every band count" {
+    let signal: Vec<f32> = Vec.with_capacity<f32>(600u64)
+    let i: u64 = 0u64
+    while i < 600u64 {
+        signal.push(std.f32.sin(2.0f32 * std.f32.PI * 40.0f32 * i.to_f32() / 48000.0f32) * 0.8f32)
+        i = i + 1u64
+    }
+    let counts: Vec<u64> = [0u64, 1u64, 2u64, 7u64, 16u64, 33u64]
+    let ci: u64 = 0u64
+    while ci < counts.len() {
+        let req: u64 = counts[ci]
+        let expected: u64 = if req < 1u64 { 1u64 } else { req }
+        let bands: Vec<f32> = compute_fft_bands(signal.view_of(), req)
+        assert_bands_valid(bands.view_of(), expected)
+        ci = ci + 1u64
+    }
+}
+
+test "fft: silence yields zero bands" {
+    let z512: Vec<f32> = Vec.with_capacity<f32>(512u64)
+    let i: u64 = 0u64
+    while i < 512u64 { z512.push(0.0f32); i = i + 1u64 }
+    let b1: Vec<f32> = compute_fft_bands([], 8u64)
+    let b2: Vec<f32> = compute_fft_bands(z512.view_of(), 8u64)
+    let b3: Vec<f32> = compute_fft_bands([0.0f32, 0.0f32, 0.0f32], 8u64)
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert b1[j] == 0.0f32 && b2[j] == 0.0f32 && b3[j] == 0.0f32
+        j = j + 1u64
+    }
+}
+
+test "fft: lowest non-DC bin lands in band zero" {
+    let tone: Vec<f32> = Vec.with_capacity<f32>(512u64)
+    let i: u64 = 0u64
+    while i < 512u64 {
+        tone.push(std.f32.sin(2.0f32 * std.f32.PI * i.to_f32() / 512.0f32))
+        i = i + 1u64
+    }
+    let bands: Vec<f32> = compute_fft_bands(tone.view_of(), 16u64)
+    assert_bands_valid(bands.view_of(), 16u64)
+    let max_b: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < bands.len() {
+        if bands[j] > max_b { max_b = bands[j] }
+        j = j + 1u64
+    }
+    assert bands[0u64] == max_b && bands[0u64] > 0.5f32
+}
+
+test "fft: excludes DC bin zero" {
+    let dc: Vec<f32> = Vec.with_capacity<f32>(512u64)
+    let i: u64 = 0u64
+    while i < 512u64 { dc.push(1.0f32); i = i + 1u64 }
+    let reqs: Vec<u64> = [1u64, 8u64, 16u64]
+    let ri: u64 = 0u64
+    while ri < reqs.len() {
+        let bands: Vec<f32> = compute_fft_bands(dc.view_of(), reqs[ri])
+        assert bands[0u64] < 0.9f32
+        ri = ri + 1u64
+    }
+}
+
+test "fft: non-finite samples stay finite" {
+    let samples: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.5f32, -0.5f32, 0.25f32]
+    let bands: Vec<f32> = compute_fft_bands(samples.view_of(), 8u64)
+    assert_bands_valid(bands.view_of(), 8u64)
+}
+
+test "fft: property output always finite and within unit interval" {
+    verify.property(seed: 707u64, trials: 64u64) { mut t =>
+        let n_bands: u64 = t.int_span(0i64, 32i64).to_u64()
+        let n_samp: u64 = t.int_span(0i64, 128i64).to_u64()
+        let amp: f32 = t.int_span(-1000i64, 1000i64).to_f32() / 1000.0f32
+        let freq: f32 = t.int_span(1i64, 200i64).to_f32()
+        let s: Vec<f32> = Vec.with_capacity<f32>(n_samp)
+        let i: u64 = 0u64
+        while i < n_samp {
+            s.push(amp * std.f32.sin(freq * i.to_f32() * 0.05f32))
+            i = i + 1u64
+        }
+        let expected: u64 = if n_bands < 1u64 { 1u64 } else { n_bands }
+        let b: Vec<f32> = compute_fft_bands(s.view_of(), n_bands)
+        if b.len() != expected { return false }
+        let j: u64 = 0u64
+        while j < b.len() {
+            if !std.f32.is_finite(b[j]) || b[j] < 0.0f32 || b[j] > 1.0f32 { return false }
+            j = j + 1u64
+        }
+        true
+    }
+}

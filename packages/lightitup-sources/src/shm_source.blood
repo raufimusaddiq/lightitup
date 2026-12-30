@@ -1,0 +1,56 @@
+/// Shared-memory reader (`shm_open` / `OpenFileMappingW` via C11 FFI) mirroring
+/// `crates/lightitup-sources/src/shm_source.rs`.
+namespace lightitup.sources
+
+pub const HARD_SHM_CAP_BYTES: u64 = 1_048_576u64
+
+priv fn hex_preview(bytes: [u8], max_bytes: u64) -> str {
+    let lim: u64 = if bytes.len() < max_bytes { bytes.len() } else { max_bytes }
+    let digits: str = "0123456789abcdef"
+    let dv: Vec<u8> = std.bytes.of_str(digits)
+    let out: Vec<u8> = Vec.with_capacity<u8>(lim * 2u64)
+    let i: u64 = 0u64
+    while i < lim {
+        let b: u8 = bytes[i]
+        out.push(dv[(b >> 4u8).to_u64()])
+        out.push(dv[(b & 0x0Fu8).to_u64()])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn read_shm_source(topic: str, name: str, max_bytes_opt: Option<u64>) -> lightitup.protocol.TopicEnvelope needs { SourcesHostAbi } {
+    let t0: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let raw_cap: u64 = max_bytes_opt ?? 4096u64
+    let cap: u64 = if raw_cap == 0u64 { 1u64 } else if raw_cap > HARD_SHM_CAP_BYTES { HARD_SHM_CAP_BYTES } else { raw_cap }
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    let buf: Vec<u8> = make_buf(cap)
+    let n: i64 = SourcesHostAbi.liup_src_read_shm(nb.view_of(), mut buf)
+    let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+    if n < 0i64 {
+        return lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Unavailable,
+            updated_at_ms: t1,
+            latency_ms: lat,
+            data: lightitup.protocol.json_null(),
+            error: .Some("failed to open shared memory `${name}`"),
+        }
+    }
+    let slice_len: u64 = n.to_u64()
+    let data: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("name", lightitup.protocol.json_str(name.clone())),
+        ("bytesLen", lightitup.protocol.json_int(slice_len.to_i64())),
+        ("base64", lightitup.protocol.json_str(lightitup.protocol.encode_b64(buf[0u64..slice_len]))),
+        ("hexPreview", lightitup.protocol.json_str(hex_preview(buf[0u64..slice_len], 64u64))),
+    ]
+    lightitup.protocol.TopicEnvelope {
+        topic: topic.clone(),
+        status: lightitup.protocol.SourceStatus.Ok,
+        updated_at_ms: t1,
+        latency_ms: lat,
+        data: lightitup.protocol.json_object(move data),
+        error: .None,
+    }
+}

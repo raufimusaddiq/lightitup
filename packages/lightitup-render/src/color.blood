@@ -1,0 +1,625 @@
+/// Color, linear gradient, box-shadow parsing, and WCAG luminance utilities
+/// mirroring `crates/lightitup-render/src/color.rs` and `specs/color_style`.
+namespace lightitup.render
+
+@derive(Copy)
+pub struct Rgba {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub fn rgba_new(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+pub fn rgba_transparent() -> Rgba {
+    Rgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+}
+
+pub fn rgba_white() -> Rgba {
+    Rgba { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+}
+
+pub fn rgba_black() -> Rgba {
+    Rgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+}
+
+pub fn Rgba.with_alpha(c: Rgba, alpha: f32) -> Rgba {
+    let prod: f32 = c.a * alpha
+    let a: f32 = if std.f32.is_finite(prod) {
+        if prod < 0.0f32 { 0.0f32 } else if prod > 1.0f32 { 1.0f32 } else { prod }
+    } else {
+        0.0f32
+    }
+    Rgba { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn rgba_approx(a: Rgba, b: Rgba, eps: f32) -> bool {
+    std.f32.abs(a.r - b.r) <= eps
+        && std.f32.abs(a.g - b.g) <= eps
+        && std.f32.abs(a.b - b.b) <= eps
+        && std.f32.abs(a.a - b.a) <= eps
+}
+
+pub fn rgba_to_u8(v: f32) -> u8 {
+    if !std.f32.is_finite(v) { return 0u8 }
+    let clamped: f32 = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    std.f32.round(clamped * 255.0f32).to_u8()
+}
+
+pub fn rgba_to_hex(c: Rgba) -> str {
+    let r: u8 = rgba_to_u8(c.r)
+    let g: u8 = rgba_to_u8(c.g)
+    let b: u8 = rgba_to_u8(c.b)
+    let a: u8 = rgba_to_u8(c.a)
+    if a == 255u8 {
+        "#${byte_hex(r)}${byte_hex(g)}${byte_hex(b)}"
+    } else {
+        "#${byte_hex(r)}${byte_hex(g)}${byte_hex(b)}${byte_hex(a)}"
+    }
+}
+
+priv fn byte_hex(b: u8) -> str {
+    std.enc.hex_str([b])
+}
+
+/// IEC 61966-2-1 sRGB channel to linear intensity.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let clamped: f32 = if !std.f32.is_finite(c) { 0.0f32 } else if c < 0.0f32 { 0.0f32 } else if c > 1.0f32 { 1.0f32 } else { c }
+    if clamped <= 0.04045f32 {
+        clamped / 12.92f32
+    } else {
+        std.f32.pow((clamped + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+/// Linear intensity to sRGB channel.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let clamped: f32 = if !std.f32.is_finite(c) { 0.0f32 } else if c < 0.0f32 { 0.0f32 } else if c > 1.0f32 { 1.0f32 } else { c }
+    if clamped <= 0.0031308f32 {
+        clamped * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(clamped, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+/// WCAG 2.1 relative luminance using the exact IEC 0.04045 breakpoint.
+pub fn wcag_luminance(c: Rgba) -> f32 {
+    0.2126f32 * srgb_to_linear(c.r) + 0.7152f32 * srgb_to_linear(c.g) + 0.0722f32 * srgb_to_linear(c.b)
+}
+
+/// WCAG 2.1 contrast ratio in [1, 21].
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let la: f32 = wcag_luminance(a)
+    let lb: f32 = wcag_luminance(b)
+    let hi: f32 = if la >= lb { la } else { lb }
+    let lo: f32 = if la >= lb { lb } else { la }
+    (hi + 0.05f32) / (lo + 0.05f32)
+}
+
+@derive(Copy)
+pub struct GradientStop {
+    pub offset: f32
+    pub color: Rgba
+}
+
+pub enum PaintFill {
+    Solid { color: Rgba },
+    LinearGradient { angle_deg: f32, stops: Vec<GradientStop> },
+}
+
+@derive(Copy)
+pub struct ShadowSpec {
+    pub offset_x: f32
+    pub offset_y: f32
+    pub blur: f32
+    pub color: Rgba
+}
+
+pub fn trim_ascii(s: str) -> str {
+    std.text.trim(s)
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+pub fn slice_ascii(bytes: [u8], lo: u64, hi: u64) -> str {
+    if hi <= lo { return "" }
+    std.text.from_utf8_lossy(bytes[lo..hi])
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    std.text.starts_with(s, prefix)
+}
+
+pub fn str_ends_with(s: str, suffix: str) -> bool {
+    std.text.ends_with(s, suffix)
+}
+
+pub fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !std.text.starts_with(s, prefix) { return .None }
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    .Some(slice_ascii(sb, pb.len(), sb.len()))
+}
+
+pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !std.text.ends_with(s, suffix) { return .None }
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    .Some(slice_ascii(sb, 0u64, sb.len() - xb.len()))
+}
+
+pub fn parse_finite_f32(s: str) -> Option<f32> {
+    let t: str = trim_ascii(s)
+    if t.len() == 0u64 { return .None }
+    let low: str = ascii_lower(t)
+    if low == "nan" || low == "+nan" || low == "-nan"
+        || low == "inf" || low == "+inf" || low == "-inf"
+        || low == "infinity" || low == "+infinity" || low == "-infinity"
+    {
+        return .None
+    }
+    let parsed: Option<f32> = try std.num.parse_f32(t)
+    match parsed {
+        .Some(v) => if std.f32.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn parse_paint(input: str) -> Option<PaintFill> {
+    let trimmed: str = trim_ascii(input)
+    let low: str = ascii_lower(trimmed)
+    if str_starts_with(low, "linear-gradient(") && str_ends_with(trimmed, ")") {
+        let b: [u8] = trimmed
+        let inner: str = slice_ascii(b, 16u64, b.len() - 1u64)
+        return parse_linear_gradient(inner)
+    }
+    match parse_color(trimmed) {
+        .Some(c) => .Some(PaintFill.Solid { color: c }),
+        .None => .None,
+    }
+}
+
+pub fn parse_gradient(input: str) -> Option<PaintFill> {
+    match parse_paint(input) {
+        .Some(PaintFill.LinearGradient { angle_deg, stops }) => .Some(PaintFill.LinearGradient { angle_deg, stops: move stops }),
+        _ => .None,
+    }
+}
+
+priv fn parse_linear_gradient(inner: str) -> Option<PaintFill> {
+    let parts: Vec<str> = split_top_level_commas(inner)
+    if parts.len() == 0u64 { return .None }
+    let idx: u64 = 0u64
+    let angle_deg: f32 = 180.0f32
+    match parse_gradient_angle(parts[0u64].clone()) {
+        .Some(ang) => {
+            angle_deg = ang
+            idx = 1u64
+        },
+        .None => {},
+    }
+    if idx >= parts.len() { return .None }
+    let count: u64 = parts.len() - idx
+    let colors: Vec<Rgba> = Vec.with_capacity<Rgba>(count)
+    let positions: Vec<Option<f32>> = Vec.with_capacity<Option<f32>>(count)
+    let i: u64 = idx
+    while i < parts.len() {
+        let p: str = trim_ascii(parts[i].clone())
+        let (color_str, pos_opt): (str, Option<str>) = split_stop_token(p)
+        let color: Rgba = match parse_color(color_str) {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        let pos: Option<f32> = match pos_opt {
+            .Some(ps) => match parse_stop_position(ps) {
+                .Some(pv) => .Some(pv),
+                .None => return .None,
+            },
+            .None => .None,
+        }
+        colors.push(color)
+        positions.push(pos)
+        i = i + 1u64
+    }
+    let stops: Vec<GradientStop> = Vec.with_capacity<GradientStop>(count)
+    let k: u64 = 0u64
+    while k < count {
+        let offset: f32 = match positions[k] {
+            .Some(pv) => pv,
+            .None => if count <= 1u64 { 0.0f32 } else { k.to_f32() / (count - 1u64).to_f32() },
+        }
+        stops.push(GradientStop { offset, color: colors[k] })
+        k = k + 1u64
+    }
+    .Some(PaintFill.LinearGradient { angle_deg, stops: move stops })
+}
+
+priv fn parse_stop_position(token: str) -> Option<f32> {
+    let t: str = trim_ascii(token)
+    match strip_suffix(t, "%") {
+        .Some(pct) => match parse_finite_f32(pct) {
+            .Some(v) => {
+                let n: f32 = v / 100.0f32
+                .Some(if n < 0.0f32 { 0.0f32 } else if n > 1.0f32 { 1.0f32 } else { n })
+            },
+            .None => .None,
+        },
+        .None => match parse_finite_f32(t) {
+            .Some(v) => .Some(if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }),
+            .None => .None,
+        },
+    }
+}
+
+priv fn parse_gradient_angle(token: str) -> Option<f32> {
+    let t: str = ascii_lower(trim_ascii(token))
+    match strip_suffix(t, "deg") {
+        .Some(d) => return parse_finite_f32(d),
+        .None => {},
+    }
+    match strip_suffix(t, "turn") {
+        .Some(tr) => return match parse_finite_f32(tr) {
+            .Some(v) => {
+                let deg: f32 = v * 360.0f32
+                if std.f32.is_finite(deg) { .Some(deg) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => {},
+    }
+    match strip_suffix(t, "rad") {
+        .Some(rd) => return match parse_finite_f32(rd) {
+            .Some(v) => {
+                let deg: f32 = v * (180.0f32 / std.f32.PI)
+                if std.f32.is_finite(deg) { .Some(deg) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => {},
+    }
+    if t == "to top" { .Some(0.0f32) }
+    else if t == "to top right" || t == "to right top" { .Some(45.0f32) }
+    else if t == "to right" { .Some(90.0f32) }
+    else if t == "to bottom right" || t == "to right bottom" { .Some(135.0f32) }
+    else if t == "to bottom" { .Some(180.0f32) }
+    else if t == "to bottom left" || t == "to left bottom" { .Some(225.0f32) }
+    else if t == "to left" { .Some(270.0f32) }
+    else if t == "to top left" || t == "to left top" { .Some(315.0f32) }
+    else { .None }
+}
+
+priv fn split_stop_token(token: str) -> (str, Option<str>) {
+    let bytes: [u8] = token
+    let depth: i32 = 0i32
+    let last_space: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 40u8 { depth = depth + 1i32 }
+        else if b == 41u8 { if depth > 0i32 { depth = depth - 1i32 } }
+        else if (b == 32u8 || b == 9u8) && depth == 0i32 { last_space = .Some(i) }
+        i = i + 1u64
+    }
+    match last_space {
+        .Some(idx) => {
+            let left: str = trim_ascii(slice_ascii(bytes, 0u64, idx))
+            let right: str = trim_ascii(slice_ascii(bytes, idx, bytes.len()))
+            let is_num: bool = parse_finite_f32(right) is .Some(_)
+            if str_ends_with(right, "%") || is_num {
+                (left, .Some(right))
+            } else {
+                (trim_ascii(token), .None)
+            }
+        },
+        .None => (trim_ascii(token), .None),
+    }
+}
+
+priv fn split_top_level_commas(input: str) -> Vec<str> {
+    let bytes: [u8] = input
+    let parts: Vec<str> = []
+    let depth: i32 = 0i32
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 40u8 { depth = depth + 1i32 }
+        else if b == 41u8 { if depth > 0i32 { depth = depth - 1i32 } }
+        else if b == 44u8 && depth == 0i32 {
+            parts.push(trim_ascii(slice_ascii(bytes, start, i)))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let tail: str = trim_ascii(slice_ascii(bytes, start, bytes.len()))
+    if tail.len() > 0u64 {
+        parts.push(tail)
+    }
+    move parts
+}
+
+priv fn split_commas_simple(input: str) -> Vec<str> {
+    let bytes: [u8] = input
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 44u8 {
+            parts.push(trim_ascii(slice_ascii(bytes, start, i)))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    parts.push(trim_ascii(slice_ascii(bytes, start, bytes.len())))
+    move parts
+}
+
+pub fn parse_color(input: str) -> Option<Rgba> {
+    let s: str = trim_ascii(input)
+    if s.len() == 0u64 { return .None }
+    match strip_prefix(s, "#") {
+        .Some(hex) => return parse_hex_color(hex),
+        .None => {},
+    }
+    let lower: str = ascii_lower(s)
+    if str_starts_with(lower, "rgba(") && str_ends_with(lower, ")") {
+        let b: [u8] = lower
+        let inner: str = slice_ascii(b, 5u64, b.len() - 1u64)
+        let parts: Vec<str> = split_commas_simple(inner)
+        if parts.len() == 4u64 {
+            let r: f32 = match parse_channel(parts[0u64].clone()) { .Some(v) => v, .None => return .None }
+            let g: f32 = match parse_channel(parts[1u64].clone()) { .Some(v) => v, .None => return .None }
+            let bl: f32 = match parse_channel(parts[2u64].clone()) { .Some(v) => v, .None => return .None }
+            let a: f32 = match parse_alpha(parts[3u64].clone()) { .Some(v) => v, .None => return .None }
+            return .Some(Rgba { r, g, b: bl, a })
+        }
+        return .None
+    }
+    if str_starts_with(lower, "rgb(") && str_ends_with(lower, ")") {
+        let b: [u8] = lower
+        let inner: str = slice_ascii(b, 4u64, b.len() - 1u64)
+        let parts: Vec<str> = split_commas_simple(inner)
+        if parts.len() == 3u64 {
+            let r: f32 = match parse_channel(parts[0u64].clone()) { .Some(v) => v, .None => return .None }
+            let g: f32 = match parse_channel(parts[1u64].clone()) { .Some(v) => v, .None => return .None }
+            let bl: f32 = match parse_channel(parts[2u64].clone()) { .Some(v) => v, .None => return .None }
+            return .Some(Rgba { r, g, b: bl, a: 1.0f32 })
+        }
+        return .None
+    }
+    if str_starts_with(lower, "hsla(") && str_ends_with(lower, ")") {
+        let b: [u8] = lower
+        let inner: str = slice_ascii(b, 5u64, b.len() - 1u64)
+        let parts: Vec<str> = split_commas_simple(inner)
+        if parts.len() == 4u64 {
+            let h: f32 = match parse_finite_f32(parts[0u64].clone()) { .Some(v) => v, .None => return .None }
+            let sat: f32 = match parse_pct_unit(parts[1u64].clone()) { .Some(v) => v, .None => return .None }
+            let lit: f32 = match parse_pct_unit(parts[2u64].clone()) { .Some(v) => v, .None => return .None }
+            let a: f32 = match parse_alpha(parts[3u64].clone()) { .Some(v) => v, .None => return .None }
+            return .Some(hsl_to_rgba(h, sat, lit, a))
+        }
+        return .None
+    }
+    if str_starts_with(lower, "hsl(") && str_ends_with(lower, ")") {
+        let b: [u8] = lower
+        let inner: str = slice_ascii(b, 4u64, b.len() - 1u64)
+        let parts: Vec<str> = split_commas_simple(inner)
+        if parts.len() == 3u64 {
+            let h: f32 = match parse_finite_f32(parts[0u64].clone()) { .Some(v) => v, .None => return .None }
+            let sat: f32 = match parse_pct_unit(parts[1u64].clone()) { .Some(v) => v, .None => return .None }
+            let lit: f32 = match parse_pct_unit(parts[2u64].clone()) { .Some(v) => v, .None => return .None }
+            return .Some(hsl_to_rgba(h, sat, lit, 1.0f32))
+        }
+        return .None
+    }
+
+    if lower == "transparent" { .Some(rgba_transparent()) }
+    else if lower == "black" { .Some(rgba_black()) }
+    else if lower == "white" { .Some(rgba_white()) }
+    else if lower == "red" { .Some(rgba_u8(239u8, 68u8, 68u8, 255u8)) }
+    else if lower == "green" { .Some(rgba_u8(34u8, 197u8, 94u8, 255u8)) }
+    else if lower == "emerald" { .Some(rgba_u8(16u8, 185u8, 129u8, 255u8)) }
+    else if lower == "blue" { .Some(rgba_u8(59u8, 130u8, 246u8, 255u8)) }
+    else if lower == "sky" { .Some(rgba_u8(56u8, 189u8, 248u8, 255u8)) }
+    else if lower == "cyan" { .Some(rgba_u8(6u8, 182u8, 212u8, 255u8)) }
+    else if lower == "indigo" { .Some(rgba_u8(99u8, 102u8, 241u8, 255u8)) }
+    else if lower == "violet" { .Some(rgba_u8(139u8, 92u8, 246u8, 255u8)) }
+    else if lower == "amber" { .Some(rgba_u8(245u8, 158u8, 11u8, 255u8)) }
+    else if lower == "yellow" { .Some(rgba_u8(234u8, 179u8, 8u8, 255u8)) }
+    else if lower == "rose" { .Some(rgba_u8(244u8, 63u8, 94u8, 255u8)) }
+    else if lower == "gray" || lower == "grey" { .Some(rgba_u8(107u8, 114u8, 128u8, 255u8)) }
+    else if lower == "slate" { .Some(rgba_u8(100u8, 116u8, 139u8, 255u8)) }
+    else if lower == "zinc" { .Some(rgba_u8(113u8, 113u8, 122u8, 255u8)) }
+    else if lower == "purple" { .Some(rgba_u8(168u8, 85u8, 247u8, 255u8)) }
+    else if lower == "orange" { .Some(rgba_u8(249u8, 115u8, 22u8, 255u8)) }
+    else if lower == "pink" { .Some(rgba_u8(236u8, 72u8, 153u8, 255u8)) }
+    else if lower == "teal" { .Some(rgba_u8(20u8, 184u8, 166u8, 255u8)) }
+    else { .None }
+}
+
+priv fn hsl_to_rgba(h_deg: f32, s: f32, l: f32, a: f32) -> Rgba {
+    let h: f32 = h_deg - std.f32.floor(h_deg / 360.0f32) * 360.0f32
+    if h < 0.0f32 { h = h + 360.0f32 }
+    let c: f32 = (1.0f32 - std.f32.abs(2.0f32 * l - 1.0f32)) * s
+    let h60: f32 = h / 60.0f32
+    let rem: f32 = h60 - std.f32.floor(h60 / 2.0f32) * 2.0f32
+    let x: f32 = c * (1.0f32 - std.f32.abs(rem - 1.0f32))
+    let m: f32 = l - c * 0.5f32
+    let (r1, g1, b1): (f32, f32, f32) = if h60 < 1.0f32 { (c, x, 0.0f32) }
+        else if h60 < 2.0f32 { (x, c, 0.0f32) }
+        else if h60 < 3.0f32 { (0.0f32, c, x) }
+        else if h60 < 4.0f32 { (0.0f32, x, c) }
+        else if h60 < 5.0f32 { (x, 0.0f32, c) }
+        else { (c, 0.0f32, x) }
+    Rgba { r: r1 + m, g: g1 + m, b: b1 + m, a }
+}
+
+pub fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba {
+        r: r.to_f32() / 255.0f32,
+        g: g.to_f32() / 255.0f32,
+        b: b.to_f32() / 255.0f32,
+        a: a.to_f32() / 255.0f32,
+    }
+}
+
+priv fn clamp_unit(v: f32) -> Option<f32> {
+    if std.f32.is_finite(v) {
+        .Some(if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v })
+    } else {
+        .None
+    }
+}
+
+priv fn parse_pct_unit(s: str) -> Option<f32> {
+    match strip_suffix(trim_ascii(s), "%") {
+        .Some(pct) => match parse_finite_f32(pct) {
+            .Some(v) => clamp_unit(v / 100.0f32),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_channel(s: str) -> Option<f32> {
+    match strip_suffix(trim_ascii(s), "%") {
+        .Some(pct) => match parse_finite_f32(pct) {
+            .Some(v) => clamp_unit(v / 100.0f32),
+            .None => .None,
+        },
+        .None => match parse_finite_f32(s) {
+            .Some(v) => clamp_unit(v / 255.0f32),
+            .None => .None,
+        },
+    }
+}
+
+priv fn parse_alpha(s: str) -> Option<f32> {
+    match strip_suffix(trim_ascii(s), "%") {
+        .Some(pct) => match parse_finite_f32(pct) {
+            .Some(v) => clamp_unit(v / 100.0f32),
+            .None => .None,
+        },
+        .None => match parse_finite_f32(s) {
+            .Some(v) => clamp_unit(v),
+            .None => .None,
+        },
+    }
+}
+
+priv fn parse_hex_color(hex: str) -> Option<Rgba> {
+    let bytes: [u8] = hex
+    let len: u64 = bytes.len()
+    if len == 3u64 {
+        let r: u8 = match hex_nibble(bytes[0u64]) { .Some(v) => v * 17u8, .None => return .None }
+        let g: u8 = match hex_nibble(bytes[1u64]) { .Some(v) => v * 17u8, .None => return .None }
+        let b: u8 = match hex_nibble(bytes[2u64]) { .Some(v) => v * 17u8, .None => return .None }
+        .Some(rgba_u8(r, g, b, 255u8))
+    } else if len == 4u64 {
+        let r: u8 = match hex_nibble(bytes[0u64]) { .Some(v) => v * 17u8, .None => return .None }
+        let g: u8 = match hex_nibble(bytes[1u64]) { .Some(v) => v * 17u8, .None => return .None }
+        let b: u8 = match hex_nibble(bytes[2u64]) { .Some(v) => v * 17u8, .None => return .None }
+        let a: u8 = match hex_nibble(bytes[3u64]) { .Some(v) => v * 17u8, .None => return .None }
+        .Some(rgba_u8(r, g, b, a))
+    } else if len == 6u64 {
+        let r: u8 = match hex_pair(bytes, 0u64) { .Some(v) => v, .None => return .None }
+        let g: u8 = match hex_pair(bytes, 2u64) { .Some(v) => v, .None => return .None }
+        let b: u8 = match hex_pair(bytes, 4u64) { .Some(v) => v, .None => return .None }
+        .Some(rgba_u8(r, g, b, 255u8))
+    } else if len == 8u64 {
+        let r: u8 = match hex_pair(bytes, 0u64) { .Some(v) => v, .None => return .None }
+        let g: u8 = match hex_pair(bytes, 2u64) { .Some(v) => v, .None => return .None }
+        let b: u8 = match hex_pair(bytes, 4u64) { .Some(v) => v, .None => return .None }
+        let a: u8 = match hex_pair(bytes, 6u64) { .Some(v) => v, .None => return .None }
+        .Some(rgba_u8(r, g, b, a))
+    } else {
+        .None
+    }
+}
+
+priv fn hex_pair(bytes: [u8], idx: u64) -> Option<u8> {
+    if idx + 1u64 >= bytes.len() { return .None }
+    let hi: u8 = match hex_nibble(bytes[idx]) { .Some(v) => v, .None => return .None }
+    let lo: u8 = match hex_nibble(bytes[idx + 1u64]) { .Some(v) => v, .None => return .None }
+    .Some(hi * 16u8 + lo)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
+    else if b >= 97u8 && b <= 102u8 { .Some(b - 97u8 + 10u8) }
+    else if b >= 65u8 && b <= 70u8 { .Some(b - 65u8 + 10u8) }
+    else { .None }
+}
+
+pub fn parse_box_shadow(input: str) -> Option<ShadowSpec> {
+    let tokens: Vec<str> = split_space_outside_parens(trim_ascii(input))
+    if tokens.len() == 0u64 { return .None }
+    let numbers: Vec<f32> = []
+    let color: Option<Rgba> = .None
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok: str = tokens[i].clone()
+        match parse_color(tok) {
+            .Some(c) => {
+                if color is .Some(_) { return .None }
+                color = .Some(c)
+            },
+            .None => {
+                let raw: str = strip_suffix(tok, "px") ?? tok
+                let px: f32 = match parse_finite_f32(raw) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                if numbers.len() == 4u64 { return .None }
+                numbers.push(px)
+            },
+        }
+        i = i + 1u64
+    }
+    if numbers.len() < 2u64 { return .None }
+    let blur: f32 = if numbers.len() >= 3u64 { numbers[2u64] } else { 8.0f32 }
+    let sc: Rgba = color ?? Rgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.4f32 }
+    .Some(ShadowSpec { offset_x: numbers[0u64], offset_y: numbers[1u64], blur, color: sc })
+}
+
+priv fn split_space_outside_parens(input: str) -> Vec<str> {
+    let bytes: [u8] = input
+    let out: Vec<str> = []
+    let depth: i32 = 0i32
+    let start: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 40u8 {
+            if start is .None { start = .Some(i) }
+            depth = depth + 1i32
+        } else if b == 41u8 {
+            if depth > 0i32 { depth = depth - 1i32 }
+        } else if is_ascii_ws(b) && depth == 0i32 {
+            match start {
+                .Some(s) => {
+                    out.push(slice_ascii(bytes, s, i))
+                    start = .None
+                },
+                .None => {},
+            }
+        } else {
+            if start is .None { start = .Some(i) }
+        }
+        i = i + 1u64
+    }
+    match start {
+        .Some(s) => out.push(slice_ascii(bytes, s, bytes.len())),
+        .None => {},
+    }
+    move out
+}

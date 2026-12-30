@@ -1,0 +1,142 @@
+/// Desktop context builder, render capabilities descriptor, and string helpers for `lightitup.agent`.
+namespace lightitup.agent
+
+pub fn a_trim(s: str) -> str {
+    std.text.trim(s)
+}
+
+pub fn a_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn a_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(start) }
+    try { .Some(std.text.find_from(hay, needle, start)?) } catch { _ => .None }
+}
+
+pub fn a_substr(s: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = s
+    let c_lo: u64 = if lo > b.len() { b.len() } else { lo }
+    let c_hi: u64 = if hi > b.len() { b.len() } else { hi }
+    if c_hi <= c_lo { return "" }
+    std.text.from_utf8_lossy(b[c_lo..c_hi])
+}
+
+pub fn a_starts_with(s: str, prefix: str) -> bool {
+    std.text.starts_with(s, prefix)
+}
+
+pub fn gpu_3d_capabilities_json() -> lightitup.protocol.JsonValue {
+    let prims: Vec<lightitup.protocol.JsonValue> = []
+    let names: Vec<str> = ["box", "sphere", "cylinder", "cone", "torus", "plane", "capsule", "ring", "icosahedron", "grid"]
+    let i: u64 = 0u64
+    while i < names.len() { prims.push(lightitup.protocol.json_str(names[i].clone())); i = i + 1u64 }
+    lightitup.protocol.json_object([
+        ("available", lightitup.protocol.json_bool(true)),
+        ("adapterName", lightitup.protocol.json_str("LightItUp Pure-Blood Software Rasterizer")),
+        ("backend", lightitup.protocol.json_str("blood-sw")),
+        ("features", lightitup.protocol.json_array([
+            lightitup.protocol.json_str("pbr"),
+            lightitup.protocol.json_str("wireframe"),
+            lightitup.protocol.json_str("gltf"),
+            lightitup.protocol.json_str("hdr"),
+            lightitup.protocol.json_str("picking"),
+        ])),
+        ("primitives", lightitup.protocol.json_array(move prims)),
+        ("error", lightitup.protocol.json_null()),
+    ])
+}
+
+pub fn render_capabilities_json() -> lightitup.protocol.JsonValue {
+    let action_names: Vec<lightitup.protocol.JsonValue> = []
+    let action_schemas: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let schemas: Vec<lightitup.sources.BuiltinActionSchema> = lightitup.sources.builtin_action_schemas()
+    let i: u64 = 0u64
+    while i < schemas.len() {
+        action_names.push(lightitup.protocol.json_str(schemas[i].op.clone()))
+        action_schemas.push((schemas[i].op.clone(), lightitup.protocol.json_object([
+            ("description", lightitup.protocol.json_str(schemas[i].description.clone())),
+            ("params", lightitup.protocol.json_str(schemas[i].params.clone())),
+        ])))
+        i = i + 1u64
+    }
+    let prim_names: Vec<lightitup.protocol.JsonValue> = []
+    let ps: Vec<str> = ["box", "sphere", "cylinder", "cone", "torus", "plane", "capsule", "ring", "icosahedron", "grid"]
+    let pi: u64 = 0u64
+    while pi < ps.len() { prim_names.push(lightitup.protocol.json_str(ps[pi].clone())); pi = pi + 1u64 }
+
+    lightitup.protocol.json_object([
+        ("canvas2d", lightitup.protocol.json_array([
+            lightitup.protocol.json_str("rect"),
+            lightitup.protocol.json_str("circle"),
+            lightitup.protocol.json_str("line"),
+            lightitup.protocol.json_str("arc"),
+            lightitup.protocol.json_str("polyline"),
+            lightitup.protocol.json_str("polygon"),
+            lightitup.protocol.json_str("text"),
+            lightitup.protocol.json_str("path"),
+            lightitup.protocol.json_str("gradient"),
+        ])),
+        ("text", lightitup.protocol.json_object([
+            ("textShadow", lightitup.protocol.json_bool(true)),
+            ("privateFonts", lightitup.protocol.json_bool(true)),
+        ])),
+        ("compositing", lightitup.protocol.json_str("pure-blood-sw-and-d2d-ffi")),
+        ("widgetHierarchy", lightitup.protocol.json_str("Box, Text, Svg, Image, Canvas, Canvas3d, Slider, TextInput")),
+        ("builtinActions", lightitup.protocol.json_array(move action_names)),
+        ("builtinActionSchemas", lightitup.protocol.json_object(move action_schemas)),
+        ("canvas3d", lightitup.protocol.json_object([
+            ("gpu", gpu_3d_capabilities_json()),
+            ("tags", lightitup.protocol.json_array([
+                lightitup.protocol.json_str("canvas3d"),
+                lightitup.protocol.json_str("scene3d"),
+                lightitup.protocol.json_str("shader"),
+                lightitup.protocol.json_str("camera"),
+                lightitup.protocol.json_str("light"),
+                lightitup.protocol.json_str("mesh"),
+            ])),
+            ("primitives", lightitup.protocol.json_array(move prim_names)),
+            ("guide", lightitup.protocol.json_str("See lightitup://sdk/guide.md")),
+        ])),
+    ])
+}
+
+pub fn build_desktop_context(pipe_name: str) -> lightitup.protocol.JsonValue needs { lightitup.win.WinHostAbi, lightitup.daemon.IpcHostAbi } {
+    let mons: Vec<lightitup.protocol.MonitorInfo> = lightitup.win.list_monitors()
+    let mon_arr: Vec<lightitup.protocol.JsonValue> = []
+    let i: u64 = 0u64
+    while i < mons.len() {
+        let m: lightitup.protocol.MonitorInfo = mons[i].clone()
+        mon_arr.push(lightitup.protocol.json_object([
+            ("index", lightitup.protocol.json_int(m.index.to_i64())),
+            ("id", lightitup.protocol.json_str(m.id)),
+            ("name", lightitup.protocol.json_str(m.name)),
+            ("isPrimary", lightitup.protocol.json_bool(m.is_primary)),
+            ("bounds", lightitup.protocol.rect_to_json(m.bounds)),
+            ("workArea", lightitup.protocol.rect_to_json(m.work_area)),
+            ("scaleFactor", lightitup.protocol.json_float(m.scale_factor.to_f64())),
+        ]))
+        i = i + 1u64
+    }
+    let active_widgets: lightitup.protocol.JsonValue = match lightitup.daemon.pipe_client_new(pipe_name).call("widget.list", lightitup.protocol.json_empty_object()) {
+        .Ok(v) => move v,
+        .Err(_) => lightitup.protocol.json_empty_array(),
+    }
+    let wv: lightitup.runtime.WebView2ProbeReport = lightitup.runtime.detect_webview2_runtime()
+    lightitup.protocol.json_object([
+        ("desktopHost", lightitup.protocol.json_object([
+            ("runtime", lightitup.protocol.json_str("blood-psychoscript")),
+            ("platform", lightitup.protocol.json_str("cross-platform")),
+        ])),
+        ("wallpaperPath", lightitup.protocol.json_null()),
+        ("wallpaperPalette", lightitup.protocol.json_null()),
+        ("gpu3d", gpu_3d_capabilities_json()),
+        ("webview2", lightitup.protocol.json_object([
+            ("available", lightitup.protocol.json_bool(wv.available)),
+            ("runtimeVersion", match wv.runtime_version { .Some(v) => lightitup.protocol.json_str(v), .None => lightitup.protocol.json_null() }),
+            ("loaderDllFound", lightitup.protocol.json_bool(wv.loader_dll_found)),
+        ])),
+        ("monitors", lightitup.protocol.json_array(move mon_arr)),
+        ("activeWidgets", move active_widgets),
+    ])
+}

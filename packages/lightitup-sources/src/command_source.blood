@@ -1,0 +1,173 @@
+/// Structured `argv` command runner (never invokes raw shell strings) with reliable
+/// timeout kill (fixes Rust bug #3) mirroring `crates/lightitup-sources/src/command_source.rs`.
+namespace lightitup.sources
+
+pub fn run_argv_raw(argv: [str], working_dir: Option<str>, timeout_ms: u64) -> Result<(i32, str, str), str> needs { SourcesHostAbi } {
+    if argv.len() == 0u64 {
+        return .Err("command `argv` cannot be empty")
+    }
+    let packed: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let ab: Vec<u8> = std.bytes.of_str(argv[i].clone())
+        let j: u64 = 0u64
+        while j < ab.len() {
+            if ab[j] == 0u8 { return .Err("command arguments cannot contain null bytes") }
+            packed.push(ab[j])
+            j = j + 1u64
+        }
+        packed.push(0u8)
+        i = i + 1u64
+    }
+    let cwd_bytes: Vec<u8> = match working_dir {
+        .Some(d) => std.bytes.of_str(d.clone()),
+        .None => [],
+    }
+    let out: Vec<u8> = make_buf(524288u64)
+    let n: i64 = SourcesHostAbi.liup_src_run_argv(packed.view_of(), cwd_bytes.view_of(), timeout_ms, mut out)
+    if n == -10i64 {
+        return .Err("command `${argv[0u64]}` timed out after ${timeout_ms} ms")
+    }
+    if n < 0i64 {
+        return .Err("failed to spawn `${argv[0u64]}` (code ${n})")
+    }
+    let js: str = std.text.from_utf8_lossy(out[0u64..n.to_u64()])
+    let val: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(js) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("invalid command runner output: ${e}"),
+    }
+    let code: i32 = (lightitup.protocol.json_get_i64(val, "exitCode") ?? -1i64).to_i32()
+    let stdout_s: str = lightitup.protocol.json_get_str(val, "stdout") ?? ""
+    let stderr_s: str = lightitup.protocol.json_get_str(val, "stderr") ?? ""
+    .Ok((code, stdout_s, stderr_s))
+}
+
+pub fn run_command_source(
+    topic: str,
+    argv: [str],
+    parser: str,
+    working_dir: Option<str>,
+    timeout_ms: u64,
+) -> lightitup.protocol.TopicEnvelope needs { SourcesHostAbi } {
+    let t0: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    if argv.len() == 0u64 {
+        return lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Error,
+            updated_at_ms: t0,
+            latency_ms: 0u64,
+            data: lightitup.protocol.json_null(),
+            error: .Some("command `argv` cannot be empty"),
+        }
+    }
+    match run_argv_raw(argv, working_dir, timeout_ms) {
+        .Ok((code, stdout_s, stderr_s)) => {
+            let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+            let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+            let pk: str = ascii_lower_src(src_trim(parser))
+            if pk == "json" {
+                match lightitup.protocol.json_parse(src_trim(stdout_s.clone())) {
+                    .Ok(v) => lightitup.protocol.TopicEnvelope {
+                        topic: topic.clone(),
+                        status: if code == 0i32 { lightitup.protocol.SourceStatus.Ok } else { lightitup.protocol.SourceStatus.Error },
+                        updated_at_ms: t1,
+                        latency_ms: lat,
+                        data: move v,
+                        error: if code == 0i32 { .None } else { .Some("command exited with code ${code}") },
+                    },
+                    .Err(e) => {
+                        let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                            ("exitCode", lightitup.protocol.json_int(code.to_i64())),
+                            ("stdout", lightitup.protocol.json_str(stdout_s)),
+                        ]
+                        lightitup.protocol.TopicEnvelope {
+                            topic: topic.clone(),
+                            status: lightitup.protocol.SourceStatus.Error,
+                            updated_at_ms: t1,
+                            latency_ms: lat,
+                            data: lightitup.protocol.json_object(move d),
+                            error: .Some("command stdout is not valid JSON: ${e}"),
+                        }
+                    },
+                }
+            } else if pk == "lines" {
+                let lines: Vec<lightitup.protocol.JsonValue> = []
+                let split: Vec<str> = split_lines_src(stdout_s)
+                let k: u64 = 0u64
+                while k < split.len() { lines.push(lightitup.protocol.json_str(split[k].clone())); k = k + 1u64 }
+                let cnt: i64 = lines.len().to_i64()
+                let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                    ("exitCode", lightitup.protocol.json_int(code.to_i64())),
+                    ("lines", lightitup.protocol.json_array(move lines)),
+                    ("count", lightitup.protocol.json_int(cnt)),
+                ]
+                lightitup.protocol.TopicEnvelope {
+                    topic: topic.clone(),
+                    status: if code == 0i32 { lightitup.protocol.SourceStatus.Ok } else { lightitup.protocol.SourceStatus.Error },
+                    updated_at_ms: t1,
+                    latency_ms: lat,
+                    data: lightitup.protocol.json_object(move d),
+                    error: if code == 0i32 { .None } else { .Some("command exited with code ${code}") },
+                }
+            } else {
+                let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                    ("exitCode", lightitup.protocol.json_int(code.to_i64())),
+                    ("text", lightitup.protocol.json_str(trim_end_ws_src(stdout_s))),
+                    ("stderr", lightitup.protocol.json_str(trim_end_ws_src(stderr_s.clone()))),
+                ]
+                lightitup.protocol.TopicEnvelope {
+                    topic: topic.clone(),
+                    status: if code == 0i32 { lightitup.protocol.SourceStatus.Ok } else { lightitup.protocol.SourceStatus.Error },
+                    updated_at_ms: t1,
+                    latency_ms: lat,
+                    data: lightitup.protocol.json_object(move d),
+                    error: if code == 0i32 { .None } else { .Some("command exited with code ${code}: ${src_trim(stderr_s)}") },
+                }
+            }
+        },
+        .Err(e) => {
+            let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+            lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Error,
+                updated_at_ms: t1,
+                latency_ms: if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 },
+                data: lightitup.protocol.json_null(),
+                error: .Some(e),
+            }
+        },
+    }
+}
+
+pub fn ascii_lower_src(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn trim_end_ws_src(s: str) -> str {
+    let b: [u8] = s
+    let hi: u64 = b.len()
+    while hi > 0u64 && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) {
+        hi = hi - 1u64
+    }
+    std.text.from_utf8_lossy(b[0u64..hi])
+}
+
+pub fn split_lines_src(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end: u64 = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(std.text.from_utf8_lossy(b[start..end]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < b.len() {
+        out.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    }
+    move out
+}

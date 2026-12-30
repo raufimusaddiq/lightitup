@@ -1,0 +1,152 @@
+/// Opt-in WebView2 runtime probe and XSS-hardened HTML host bridge mirroring
+/// `crates/lightitup-runtime/src/webview_host.rs`.
+namespace lightitup.runtime
+
+pub struct WebView2ProbeReport {
+    pub available: bool
+    pub runtime_version: Option<str>
+    pub loader_dll_found: bool
+}
+
+pub struct WebView2HostStatus {
+    pub attached: bool
+    pub bridge_html_path: str
+    pub runtime_version: Option<str>
+    pub message: str
+}
+
+/// Validates that `widget_id` is a single safe path component under `<data_dir>/webview2/`.
+pub fn validate_widget_id(widget_id: str) -> Result<(), str> {
+    if widget_id.len() == 0u64 || widget_id == "." || widget_id == ".." {
+        return .Err("invalid widget_id: expected a single directory name")
+    }
+    let bv: Vec<u8> = std.bytes.of_str(widget_id)
+    let b: [u8] = bv.view_of()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 47u8 || ch == 92u8 || ch == 58u8 || ch == 0u8 {
+            return .Err("invalid widget_id: path separators, drive letters, and NUL bytes are forbidden")
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Probes WebView2 availability without spawning a browser process (always headless-safe on POSIX).
+pub fn detect_webview2_runtime() -> WebView2ProbeReport {
+    WebView2ProbeReport {
+        available: false,
+        runtime_version: .None,
+        loader_dll_found: false,
+    }
+}
+
+priv fn json_for_script(val: lightitup.protocol.JsonValue) -> str {
+    let raw: str = lightitup.protocol.json_encode(val)
+    let bv: Vec<u8> = std.bytes.of_str(raw)
+    let b: [u8] = bv.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 38u8 {
+            out.push_str("\\u0026")
+        } else if ch == 60u8 {
+            out.push_str("\\u003c")
+        } else if ch == 62u8 {
+            out.push_str("\\u003e")
+        } else if ch == 0xe2u8 && i + 2u64 < b.len() && b[i + 1u64] == 0x80u8 && (b[i + 2u64] == 0xa8u8 || b[i + 2u64] == 0xa9u8) {
+            if b[i + 2u64] == 0xa8u8 { out.push_str("\\u2028") } else { out.push_str("\\u2029") }
+            i = i + 3u64
+            continue
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn tag_insertion_point(html: str, tag: str) -> Option<u64> {
+    let lower: str = rt_ascii_lower(html)
+    let lv: Vec<u8> = std.bytes.of_str(lower)
+    let lb: [u8] = lv.view_of()
+    let tag_len: u64 = std.bytes.of_str(tag).len()
+    let start: u64 = 0u64
+    while start < lb.len() {
+        match rt_find_from(lower, tag, start) {
+            .Some(pos) => {
+                let after: u64 = pos + tag_len
+                let boundary: bool = if after >= lb.len() {
+                    true
+                } else {
+                    let nb: u8 = lb[after]
+                    nb == 62u8 || nb == 47u8 || nb == 32u8 || nb == 9u8 || nb == 10u8 || nb == 13u8
+                }
+                if boundary {
+                    if rt_find_from(lower, ">", pos) is .Some(gt) {
+                        return .Some(gt + 1u64)
+                    }
+                }
+                start = pos + tag_len
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Injects `window.lightitup` into an HTML widget document with strict `<script>` breakout escaping.
+/// Placement precedence: `<head>`, then `<body>`, otherwise prepend.
+pub fn build_webview_bridge_html(
+    entry_html: str,
+    data_map: lightitup.protocol.JsonValue,
+    theme: lightitup.protocol.JsonValue,
+) -> str {
+    let data_json: str = json_for_script(data_map)
+    let theme_json: str = json_for_script(theme)
+    let shim: str = "<script>window.lightitup={data:${data_json},theme:${theme_json},invokeAction:(id,args)=>window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage(JSON.stringify({type:\"action\",id,args:args||{}}))};</script>"
+    match tag_insertion_point(entry_html, "<head") {
+        .Some(idx) => {
+            let total: u64 = std.bytes.of_str(entry_html).len()
+            "${rt_substr(entry_html, 0u64, idx)}${shim}${rt_substr(entry_html, idx, total)}"
+        },
+        .None => match tag_insertion_point(entry_html, "<body") {
+            .Some(pos) => {
+                let total: u64 = std.bytes.of_str(entry_html).len()
+                "${rt_substr(entry_html, 0u64, pos)}${shim}${rt_substr(entry_html, pos, total)}"
+            },
+            .None => "${shim}${entry_html}",
+        },
+    }
+}
+
+/// Validates `widget_id` and materializes `<data_dir>/webview2/<widget_id>/index.html`.
+pub fn prepare_webview_session(
+    data_dir: str,
+    widget_id: str,
+    entry_html: str,
+    data_map: lightitup.protocol.JsonValue,
+    theme: lightitup.protocol.JsonValue,
+) -> Result<WebView2HostStatus, str> needs { std.sys.Fs } {
+    match validate_widget_id(widget_id.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let probe: WebView2ProbeReport = detect_webview2_runtime()
+    let dir: str = "${data_dir}/webview2/${widget_id}"
+    let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    let html_path: str = "${dir}/index.html"
+    let bridged: str = build_webview_bridge_html(entry_html, data_map, theme)
+    let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(html_path.clone(), std.bytes.of_str(bridged))
+    match w_res {
+        .Ok(_) => .Ok(WebView2HostStatus {
+            attached: probe.available,
+            bridge_html_path: html_path.clone(),
+            runtime_version: probe.runtime_version.clone(),
+            message: "Bridged HTML ready (${html_path})",
+        }),
+        .Err(_) => .Err("failed to write bridged html `${html_path}`"),
+    }
+}

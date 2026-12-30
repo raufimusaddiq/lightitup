@@ -1,0 +1,545 @@
+/// Tailwind-style utility parser and lightitup.protocol.StyleProps merge monoid mirroring
+/// `crates/lightitup-render/src/style_parser.rs` and `specs/color_style`.
+namespace lightitup.render
+
+
+pub fn resolve_node_style(node: lightitup.protocol.WidgetNode, hovered: bool, active: bool) -> lightitup.protocol.StyleProps {
+    let style: lightitup.protocol.StyleProps = match node.class_name {
+        .Some(cls) => parse_class_list(cls.clone()),
+        .None => lightitup.protocol.style_props_default(),
+    }
+    style = merge_styles(style, node.style.clone())
+    if hovered {
+        let hov_opt: Option<lightitup.protocol.StyleProps> = match style.hover {
+            .Some(hb) => .Some(hb.get().clone()),
+            .None => .None,
+        }
+        match hov_opt {
+            .Some(h) => { style = merge_styles(style, h) },
+            .None => {},
+        }
+    }
+    if active {
+        let act_opt: Option<lightitup.protocol.StyleProps> = match style.active {
+            .Some(ab) => .Some(ab.get().clone()),
+            .None => .None,
+        }
+        match act_opt {
+            .Some(a) => { style = merge_styles(style, a) },
+            .None => {},
+        }
+    }
+    move style
+}
+
+priv fn or_opt_str(over: Option<str>, base: Option<str>) -> Option<str> {
+    match over {
+        .Some(v) => .Some(v.clone()),
+        .None => base.clone(),
+    }
+}
+
+priv fn or_opt_f32(over: Option<f32>, base: Option<f32>) -> Option<f32> {
+    match over {
+        .Some(v) => .Some(v),
+        .None => base,
+    }
+}
+
+priv fn or_opt_u32(over: Option<u32>, base: Option<u32>) -> Option<u32> {
+    match over {
+        .Some(v) => .Some(v),
+        .None => base,
+    }
+}
+
+priv fn or_opt_sop(over: Option<lightitup.protocol.ScalarOrPx>, base: Option<lightitup.protocol.ScalarOrPx>) -> Option<lightitup.protocol.ScalarOrPx> {
+    match over {
+        .Some(v) => .Some(v.clone()),
+        .None => base.clone(),
+    }
+}
+
+priv fn or_opt_sp(over: Option<lightitup.protocol.SpacingSpec>, base: Option<lightitup.protocol.SpacingSpec>) -> Option<lightitup.protocol.SpacingSpec> {
+    match over {
+        .Some(v) => .Some(v.clone()),
+        .None => base.clone(),
+    }
+}
+
+priv fn or_opt_fw(over: Option<lightitup.protocol.FontWeightSpec>, base: Option<lightitup.protocol.FontWeightSpec>) -> Option<lightitup.protocol.FontWeightSpec> {
+    match over {
+        .Some(v) => .Some(v.clone()),
+        .None => base.clone(),
+    }
+}
+
+priv fn merge_opt_box_style(base: Option<Box<lightitup.protocol.StyleProps>>, overlay: Option<Box<lightitup.protocol.StyleProps>>) -> Option<Box<lightitup.protocol.StyleProps>> {
+    match (base, overlay) {
+        (.Some(b), .Some(o)) => .Some(Box.new(merge_styles(b.get().clone(), o.get().clone()))),
+        (.None, .Some(o)) => .Some(Box.new(o.get().clone())),
+        (.Some(b), .None) => .Some(Box.new(b.get().clone())),
+        (.None, .None) => .None,
+    }
+}
+
+/// Right-biased merge monoid over all lightitup.protocol.StyleProps fields.
+pub fn merge_styles(base: lightitup.protocol.StyleProps, overlay: lightitup.protocol.StyleProps) -> lightitup.protocol.StyleProps {
+    lightitup.protocol.StyleProps {
+        display: or_opt_str(overlay.display, base.display),
+        flex_direction: or_opt_str(overlay.flex_direction, base.flex_direction),
+        flex_wrap: or_opt_str(overlay.flex_wrap, base.flex_wrap),
+        align_items: or_opt_str(overlay.align_items, base.align_items),
+        align_self: or_opt_str(overlay.align_self, base.align_self),
+        justify_content: or_opt_str(overlay.justify_content, base.justify_content),
+        gap: or_opt_sop(overlay.gap, base.gap),
+        row_gap: or_opt_sop(overlay.row_gap, base.row_gap),
+        column_gap: or_opt_sop(overlay.column_gap, base.column_gap),
+        padding: or_opt_sp(overlay.padding, base.padding),
+        padding_top: or_opt_sop(overlay.padding_top, base.padding_top),
+        padding_right: or_opt_sop(overlay.padding_right, base.padding_right),
+        padding_bottom: or_opt_sop(overlay.padding_bottom, base.padding_bottom),
+        padding_left: or_opt_sop(overlay.padding_left, base.padding_left),
+        margin: or_opt_sp(overlay.margin, base.margin),
+        margin_top: or_opt_sop(overlay.margin_top, base.margin_top),
+        margin_right: or_opt_sop(overlay.margin_right, base.margin_right),
+        margin_bottom: or_opt_sop(overlay.margin_bottom, base.margin_bottom),
+        margin_left: or_opt_sop(overlay.margin_left, base.margin_left),
+        width: or_opt_sop(overlay.width, base.width),
+        height: or_opt_sop(overlay.height, base.height),
+        min_width: or_opt_sop(overlay.min_width, base.min_width),
+        max_width: or_opt_sop(overlay.max_width, base.max_width),
+        min_height: or_opt_sop(overlay.min_height, base.min_height),
+        max_height: or_opt_sop(overlay.max_height, base.max_height),
+        flex_grow: or_opt_f32(overlay.flex_grow, base.flex_grow),
+        flex_shrink: or_opt_f32(overlay.flex_shrink, base.flex_shrink),
+        flex_basis: or_opt_sop(overlay.flex_basis, base.flex_basis),
+        grid_template_columns: or_opt_str(overlay.grid_template_columns, base.grid_template_columns),
+        position: or_opt_str(overlay.position, base.position),
+        top: or_opt_sop(overlay.top, base.top),
+        right: or_opt_sop(overlay.right, base.right),
+        bottom: or_opt_sop(overlay.bottom, base.bottom),
+        left: or_opt_sop(overlay.left, base.left),
+        background: or_opt_str(overlay.background, base.background),
+        color: or_opt_str(overlay.color, base.color),
+        font_family: or_opt_str(overlay.font_family, base.font_family),
+        font_size: or_opt_f32(overlay.font_size, base.font_size),
+        font_weight: or_opt_fw(overlay.font_weight, base.font_weight),
+        letter_spacing: or_opt_f32(overlay.letter_spacing, base.letter_spacing),
+        line_height: or_opt_f32(overlay.line_height, base.line_height),
+        text_align: or_opt_str(overlay.text_align, base.text_align),
+        max_lines: or_opt_u32(overlay.max_lines, base.max_lines),
+        font_variant: or_opt_str(overlay.font_variant, base.font_variant),
+        border_radius: or_opt_f32(overlay.border_radius, base.border_radius),
+        border_width: or_opt_f32(overlay.border_width, base.border_width),
+        border_color: or_opt_str(overlay.border_color, base.border_color),
+        box_shadow: or_opt_str(overlay.box_shadow, base.box_shadow),
+        text_shadow: or_opt_str(overlay.text_shadow, base.text_shadow),
+        opacity: or_opt_f32(overlay.opacity, base.opacity),
+        backdrop_blur: or_opt_str(overlay.backdrop_blur, base.backdrop_blur),
+        overflow: or_opt_str(overlay.overflow, base.overflow),
+        transform: match overlay.transform {
+            .Some(t) => .Some(t.clone()),
+            .None => base.transform.clone(),
+        },
+        hover: merge_opt_box_style(base.hover, overlay.hover),
+        active: merge_opt_box_style(base.active, overlay.active),
+        transition: match overlay.transition {
+            .Some(tr) => .Some(tr.clone()),
+            .None => base.transition.clone(),
+        },
+    }
+}
+
+pub fn split_whitespace_ascii(s: str) -> Vec<str> {
+    let bytes_v: Vec<u8> = std.bytes.of_str(s)
+    let bytes: [u8] = bytes_v.view_of()
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if is_ascii_ws(bytes[i]) {
+            match start {
+                .Some(st) => {
+                    out.push(slice_ascii(bytes, st, i))
+                    start = .None
+                },
+                .None => {},
+            }
+        } else {
+            if start is .None { start = .Some(i) }
+        }
+        i = i + 1u64
+    }
+    match start {
+        .Some(st) => out.push(slice_ascii(bytes, st, bytes.len())),
+        .None => {},
+    }
+    move out
+}
+
+pub fn parse_class_list(class_name: str) -> lightitup.protocol.StyleProps {
+    let style: lightitup.protocol.StyleProps = lightitup.protocol.style_props_default()
+    let toks: Vec<str> = split_whitespace_ascii(class_name)
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        match strip_prefix(tok, "hover:") {
+            .Some(rest) => {
+                let sub: lightitup.protocol.StyleProps = parse_class_list(rest)
+                let merged: lightitup.protocol.StyleProps = match style.hover {
+                    .Some(prev) => merge_styles(prev.get().clone(), sub),
+                    .None => move sub,
+                }
+                style.hover = .Some(Box.new(move merged))
+            },
+            .None => match strip_prefix(tok, "active:") {
+                .Some(rest) => {
+                    let sub: lightitup.protocol.StyleProps = parse_class_list(rest)
+                    let merged: lightitup.protocol.StyleProps = match style.active {
+                        .Some(prev) => merge_styles(prev.get().clone(), sub),
+                        .None => move sub,
+                    }
+                    style.active = .Some(Box.new(move merged))
+                },
+                .None => apply_utility(mut style, tok),
+            },
+        }
+        i = i + 1u64
+    }
+    move style
+}
+
+priv fn apply_utility(mut s: lightitup.protocol.StyleProps, tok: str) {
+    if tok == "flex" { s.display = .Some("flex") }
+    else if tok == "grid" { s.display = .Some("grid") }
+    else if tok == "hidden" { s.display = .Some("none") }
+    else if tok == "flex-row" { s.flex_direction = .Some("row") }
+    else if tok == "flex-col" { s.flex_direction = .Some("column") }
+    else if tok == "flex-wrap" { s.flex_wrap = .Some("wrap") }
+    else if tok == "flex-nowrap" { s.flex_wrap = .Some("nowrap") }
+    else if tok == "flex-1" {
+        s.flex_grow = .Some(1.0f32)
+        s.flex_shrink = .Some(1.0f32)
+        s.flex_basis = .Some(lightitup.protocol.ScalarOrPx.Px { value: 0.0f32 })
+    }
+    else if tok == "grow" { s.flex_grow = .Some(1.0f32) }
+    else if tok == "grow-0" { s.flex_grow = .Some(0.0f32) }
+    else if tok == "shrink" { s.flex_shrink = .Some(1.0f32) }
+    else if tok == "shrink-0" { s.flex_shrink = .Some(0.0f32) }
+    else if tok == "items-start" { s.align_items = .Some("flex-start") }
+    else if tok == "items-center" { s.align_items = .Some("center") }
+    else if tok == "items-end" { s.align_items = .Some("flex-end") }
+    else if tok == "items-stretch" { s.align_items = .Some("stretch") }
+    else if tok == "justify-start" { s.justify_content = .Some("flex-start") }
+    else if tok == "justify-center" { s.justify_content = .Some("center") }
+    else if tok == "justify-end" { s.justify_content = .Some("flex-end") }
+    else if tok == "justify-between" { s.justify_content = .Some("space-between") }
+    else if tok == "justify-around" { s.justify_content = .Some("space-around") }
+    else if tok == "justify-evenly" { s.justify_content = .Some("space-evenly") }
+    else if tok == "relative" { s.position = .Some("relative") }
+    else if tok == "absolute" { s.position = .Some("absolute") }
+    else if tok == "w-full" { s.width = .Some(lightitup.protocol.ScalarOrPx.Text { text: "100%" }) }
+    else if tok == "h-full" { s.height = .Some(lightitup.protocol.ScalarOrPx.Text { text: "100%" }) }
+    else if tok == "min-w-0" { s.min_width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 0.0f32 }) }
+    else if tok == "min-h-0" { s.min_height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 0.0f32 }) }
+    else if tok == "overflow-hidden" { s.overflow = .Some("hidden") }
+    else if tok == "overflow-visible" { s.overflow = .Some("visible") }
+    else if tok == "tabular-nums" { s.font_variant = .Some("tabular-nums") }
+    else if tok == "truncate" { s.max_lines = .Some(1u32) }
+    else if tok == "text-left" { s.text_align = .Some("left") }
+    else if tok == "text-center" { s.text_align = .Some("center") }
+    else if tok == "text-right" { s.text_align = .Some("right") }
+    else if tok == "font-thin" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 100u16 }) }
+    else if tok == "font-extralight" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 200u16 }) }
+    else if tok == "font-light" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 300u16 }) }
+    else if tok == "font-normal" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 400u16 }) }
+    else if tok == "font-medium" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 500u16 }) }
+    else if tok == "font-semibold" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 600u16 }) }
+    else if tok == "font-bold" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 700u16 }) }
+    else if tok == "font-extrabold" { s.font_weight = .Some(lightitup.protocol.FontWeightSpec.Numeric { value: 800u16 }) }
+    else if tok == "tracking-tight" { s.letter_spacing = .Some(-0.5f32) }
+    else if tok == "tracking-normal" { s.letter_spacing = .Some(0.0f32) }
+    else if tok == "tracking-wide" { s.letter_spacing = .Some(0.8f32) }
+    else if tok == "tracking-wider" { s.letter_spacing = .Some(1.6f32) }
+    else if tok == "tracking-widest" { s.letter_spacing = .Some(3.0f32) }
+    else if tok == "rounded-none" { s.border_radius = .Some(0.0f32) }
+    else if tok == "rounded-sm" { s.border_radius = .Some(4.0f32) }
+    else if tok == "rounded" || tok == "rounded-md" { s.border_radius = .Some(6.0f32) }
+    else if tok == "rounded-lg" { s.border_radius = .Some(8.0f32) }
+    else if tok == "rounded-xl" { s.border_radius = .Some(12.0f32) }
+    else if tok == "rounded-2xl" { s.border_radius = .Some(16.0f32) }
+    else if tok == "rounded-3xl" { s.border_radius = .Some(24.0f32) }
+    else if tok == "rounded-full" { s.border_radius = .Some(9999.0f32) }
+    else if tok == "border" { s.border_width = .Some(1.0f32) }
+    else if tok == "text-xs" { s.font_size = .Some(12.0f32) }
+    else if tok == "text-sm" { s.font_size = .Some(14.0f32) }
+    else if tok == "text-base" { s.font_size = .Some(16.0f32) }
+    else if tok == "text-lg" { s.font_size = .Some(18.0f32) }
+    else if tok == "text-xl" { s.font_size = .Some(20.0f32) }
+    else if tok == "text-2xl" { s.font_size = .Some(24.0f32) }
+    else if tok == "text-3xl" { s.font_size = .Some(30.0f32) }
+    else if tok == "text-4xl" { s.font_size = .Some(36.0f32) }
+    else { apply_parametric_utility(mut s, tok) }
+}
+
+priv fn apply_parametric_utility(mut s: lightitup.protocol.StyleProps, tok: str) {
+    match strip_prefix(tok, "gap-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => { s.gap = .Some(lightitup.protocol.ScalarOrPx.Px { value: v }); return },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "p-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => {
+                s.padding_top = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.padding_right = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.padding_bottom = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.padding_left = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "px-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => {
+                s.padding_left = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.padding_right = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "py-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => {
+                s.padding_top = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.padding_bottom = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "pt-") {
+        .Some(rest) => match parse_spacing_token(rest) { .Some(v) => { s.padding_top = .Some(lightitup.protocol.ScalarOrPx.Px { value: v }); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "pr-") {
+        .Some(rest) => match parse_spacing_token(rest) { .Some(v) => { s.padding_right = .Some(lightitup.protocol.ScalarOrPx.Px { value: v }); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "pb-") {
+        .Some(rest) => match parse_spacing_token(rest) { .Some(v) => { s.padding_bottom = .Some(lightitup.protocol.ScalarOrPx.Px { value: v }); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "pl-") {
+        .Some(rest) => match parse_spacing_token(rest) { .Some(v) => { s.padding_left = .Some(lightitup.protocol.ScalarOrPx.Px { value: v }); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "m-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => {
+                s.margin_top = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.margin_right = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.margin_bottom = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.margin_left = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "mx-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => {
+                s.margin_left = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.margin_right = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "my-") {
+        .Some(rest) => match parse_spacing_token(rest) {
+            .Some(v) => {
+                s.margin_top = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                s.margin_bottom = .Some(lightitup.protocol.ScalarOrPx.Px { value: v })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "w-") {
+        .Some(rest) => match parse_size_token(rest) { .Some(v) => { s.width = .Some(move v); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "h-") {
+        .Some(rest) => match parse_size_token(rest) { .Some(v) => { s.height = .Some(move v); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "grid-cols-") {
+        .Some(rest) => {
+            let cols_opt: Option<u32> = try std.num.parse_u32(rest)
+            match cols_opt {
+                .Some(cols) => {
+                    if cols <= 65535u32 {
+                        s.grid_template_columns = .Some("repeat(${cols}, minmax(0, 1fr))")
+                        return
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "rounded-") {
+        .Some(rest) => match parse_bracket_px(rest) { .Some(r) => { s.border_radius = .Some(r); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "tracking-") {
+        .Some(rest) => match parse_bracket_px(rest) { .Some(t) => { s.letter_spacing = .Some(t); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "opacity-") {
+        .Some(rest) => match parse_finite_f32(rest) {
+            .Some(op) => {
+                let n: f32 = op / 100.0f32
+                s.opacity = .Some(if n < 0.0f32 { 0.0f32 } else if n > 1.0f32 { 1.0f32 } else { n })
+                return
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "bg-") {
+        .Some(rest) => match parse_utility_color(rest) { .Some(c) => { s.background = .Some(c); return }, .None => {} },
+        .None => {},
+    }
+    match strip_prefix(tok, "text-") {
+        .Some(rest) => {
+            match parse_bracket_px(rest) {
+                .Some(px) => { s.font_size = .Some(px); return },
+                .None => match parse_utility_color(rest) {
+                    .Some(c) => { s.color = .Some(c); return },
+                    .None => {},
+                },
+            }
+        },
+        .None => {},
+    }
+    match strip_prefix(tok, "border-") {
+        .Some(rest) => {
+            match parse_bracket_px(rest) {
+                .Some(w) => { s.border_width = .Some(w); return },
+                .None => match parse_finite_f32(rest) {
+                    .Some(w) => { s.border_width = .Some(w); return },
+                    .None => match parse_utility_color(rest) {
+                        .Some(c) => { s.border_color = .Some(c); return },
+                        .None => {},
+                    },
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn parse_spacing_token(raw: str) -> Option<f32> {
+    match parse_bracket_px(raw) {
+        .Some(px) => return .Some(px),
+        .None => {},
+    }
+    match parse_finite_f32(raw) {
+        .Some(n) => {
+            let scaled: f32 = n * 4.0f32
+            if std.f32.is_finite(scaled) { .Some(scaled) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_size_token(raw: str) -> Option<lightitup.protocol.ScalarOrPx> {
+    if str_starts_with(raw, "[") && str_ends_with(raw, "]") {
+        let b_v: Vec<u8> = std.bytes.of_str(raw)
+        let b: [u8] = b_v.view_of()
+        let inner: str = slice_ascii(b, 1u64, b.len() - 1u64)
+        if str_ends_with(inner, "%") {
+            return .Some(lightitup.protocol.ScalarOrPx.Text { text: inner })
+        }
+        let num_s: str = strip_suffix(inner, "px") ?? inner
+        return match parse_finite_f32(num_s) {
+            .Some(v) => .Some(lightitup.protocol.ScalarOrPx.Px { value: v }),
+            .None => .None,
+        }
+    }
+    match parse_finite_f32(raw) {
+        .Some(n) => {
+            let scaled: f32 = n * 4.0f32
+            if std.f32.is_finite(scaled) { .Some(lightitup.protocol.ScalarOrPx.Px { value: scaled }) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_bracket_px(raw: str) -> Option<f32> {
+    if !str_starts_with(raw, "[") || !str_ends_with(raw, "]") { return .None }
+    let b_v: Vec<u8> = std.bytes.of_str(raw)
+    let b: [u8] = b_v.view_of()
+    let inner: str = slice_ascii(b, 1u64, b.len() - 1u64)
+    let num_s: str = strip_suffix(inner, "px") ?? inner
+    parse_finite_f32(num_s)
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let bytes_v: Vec<u8> = std.bytes.of_str(s)
+    let bytes: [u8] = bytes_v.view_of()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == sep {
+            return .Some((slice_ascii(bytes, 0u64, i), slice_ascii(bytes, i + 1u64, bytes.len())))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_utility_color(raw: str) -> Option<str> {
+    let (base, alpha): (str, Option<f32>) = match split_once_byte(raw, 47u8) {
+        .Some((b, a)) => match parse_finite_f32(a) {
+            .Some(v) => {
+                let n: f32 = v / 100.0f32
+                let cl: f32 = if n < 0.0f32 { 0.0f32 } else if n > 1.0f32 { 1.0f32 } else { n }
+                (b, .Some(cl))
+            },
+            .None => return .None,
+        },
+        .None => (raw.clone(), .None),
+    }
+    let color_str: str = if str_starts_with(base, "[") && str_ends_with(base, "]") {
+        let bb_v: Vec<u8> = std.bytes.of_str(base)
+        let bb: [u8] = bb_v.view_of()
+        slice_ascii(bb, 1u64, bb.len() - 1u64)
+    } else {
+        base
+    }
+    let rgba: Rgba = match parse_color(color_str) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    match alpha {
+        .Some(a) => { rgba = rgba.with_alpha(a) },
+        .None => {},
+    }
+    let r: u8 = rgba_to_u8(rgba.r)
+    let g: u8 = rgba_to_u8(rgba.g)
+    let bl: u8 = rgba_to_u8(rgba.b)
+    .Some("rgba(${r},${g},${bl},${rgba.a})")
+}

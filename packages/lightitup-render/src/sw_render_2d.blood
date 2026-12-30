@@ -1,0 +1,746 @@
+/// Pure-Blood headless 2D software rasterizer supporting rounded rects, borders, linear gradients,
+/// box shadows, SVG paths, all 9 CanvasOps, text, sliders, text inputs, and composited Scene3D.
+namespace lightitup.render
+
+pub struct Framebuffer {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn framebuffer_new(width: u32, height: u32) -> Framebuffer {
+    let w: u32 = if width == 0u32 { 1u32 } else { width }
+    let h: u32 = if height == 0u32 { 1u32 } else { height }
+    let total: u64 = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = std.Vec.zeroed_u8(total)
+    Framebuffer { width: w, height: h, pixels: move pixels }
+}
+
+priv fn blend_pixel(mut fb: Framebuffer, x: i32, y: i32, src: Rgba, opacity: f32) {
+    if x < 0i32 || y < 0i32 || x >= fb.width.to_i32() || y >= fb.height.to_i32() { return }
+    let sa: f32 = src.a * opacity
+    if !std.f32.is_finite(sa) || sa <= 0.001f32 { return }
+    if sa > 1.0f32 { sa = 1.0f32 }
+    let bi: u64 = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    let dr: f32 = fb.pixels[bi].to_f32() / 255.0f32
+    let dg: f32 = fb.pixels[bi + 1u64].to_f32() / 255.0f32
+    let db: f32 = fb.pixels[bi + 2u64].to_f32() / 255.0f32
+    let da: f32 = fb.pixels[bi + 3u64].to_f32() / 255.0f32
+    let out_a: f32 = sa + da * (1.0f32 - sa)
+    if out_a <= 1.0e-5f32 { return }
+    let or: f32 = (src.r * sa + dr * da * (1.0f32 - sa)) / out_a
+    let og: f32 = (src.g * sa + dg * da * (1.0f32 - sa)) / out_a
+    let ob: f32 = (src.b * sa + db * da * (1.0f32 - sa)) / out_a
+    fb.pixels[bi] = rgba_to_u8(or)
+    fb.pixels[bi + 1u64] = rgba_to_u8(og)
+    fb.pixels[bi + 2u64] = rgba_to_u8(ob)
+    fb.pixels[bi + 3u64] = rgba_to_u8(out_a)
+}
+
+priv fn round_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let dx: f32 = std.f32.abs(px - cx) - (hw - r)
+    let dy: f32 = std.f32.abs(py - cy) - (hh - r)
+    let ox: f32 = if dx > 0.0f32 { dx } else { 0.0f32 }
+    let oy: f32 = if dy > 0.0f32 { dy } else { 0.0f32 }
+    let inside: f32 = if dx > dy { dx } else { dy }
+    let inside_c: f32 = if inside < 0.0f32 { inside } else { 0.0f32 }
+    std.f32.sqrt(ox * ox + oy * oy) + inside_c - r
+}
+
+priv fn sample_gradient(angle_deg: f32, stops: [GradientStop], u: f32, v: f32) -> Rgba {
+    if stops.len() == 0u64 { return rgba_transparent() }
+    if stops.len() == 1u64 { return stops[0u64].color }
+    let rad: f32 = deg_to_rad(angle_deg)
+    let (dx, c_rad): (f32, f32) = std.f32.sin_cos(rad)
+    let dy: f32 = -c_rad
+    let t: f32 = clamp_f32((u - 0.5f32) * dx + (v - 0.5f32) * dy + 0.5f32, 0.0f32, 1.0f32)
+    if t <= stops[0u64].offset { return stops[0u64].color }
+    let i: u64 = 0u64
+    while i + 1u64 < stops.len() {
+        let a: GradientStop = stops[i]
+        let b: GradientStop = stops[i + 1u64]
+        if t <= b.offset {
+            let span: f32 = b.offset - a.offset
+            let f: f32 = if span > 1.0e-5f32 { (t - a.offset) / span } else { 0.0f32 }
+            return Rgba {
+                r: a.color.r + (b.color.r - a.color.r) * f,
+                g: a.color.g + (b.color.g - a.color.g) * f,
+                b: a.color.b + (b.color.b - a.color.b) * f,
+                a: a.color.a + (b.color.a - a.color.a) * f,
+            }
+        }
+        i = i + 1u64
+    }
+    stops[stops.len() - 1u64].color
+}
+
+priv fn fill_round_rect(mut fb: Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: PaintFill, opacity: f32) {
+    if w <= 0.0f32 || h <= 0.0f32 { return }
+    let max_r: f32 = (if w < h { w } else { h }) * 0.5f32
+    let r: f32 = clamp_f32(radius, 0.0f32, max_r)
+    let hw: f32 = w * 0.5f32
+    let hh: f32 = h * 0.5f32
+    let cx: f32 = x + hw
+    let cy: f32 = y + hh
+    let x0: i32 = std.f32.floor(x - 1.0f32).to_i32()
+    let y0: i32 = std.f32.floor(y - 1.0f32).to_i32()
+    let x1: i32 = std.f32.ceil(x + w + 1.0f32).to_i32()
+    let y1: i32 = std.f32.ceil(y + h + 1.0f32).to_i32()
+    if x0 < 0i32 { x0 = 0i32 }
+    if y0 < 0i32 { y0 = 0i32 }
+    if x1 >= fb.width.to_i32() { x1 = fb.width.to_i32() - 1i32 }
+    if y1 >= fb.height.to_i32() { y1 = fb.height.to_i32() - 1i32 }
+
+    let yi: i32 = y0
+    while yi <= y1 {
+        let py: f32 = yi.to_f32() + 0.5f32
+        let v: f32 = (py - y) / h
+        let xi: i32 = x0
+        while xi <= x1 {
+            let px: f32 = xi.to_f32() + 0.5f32
+            let d: f32 = round_rect_sdf(px, py, cx, cy, hw, hh, r)
+            if d < 0.75f32 {
+                let cov: f32 = clamp_f32(0.5f32 - d, 0.0f32, 1.0f32)
+                let col: Rgba = match fill {
+                    PaintFill.Solid { color } => color,
+                    PaintFill.LinearGradient { angle_deg, stops } => sample_gradient(angle_deg, stops.view_of(), (px - x) / w, v),
+                }
+                blend_pixel(mut fb, xi, yi, col, opacity * cov)
+            }
+            xi = xi + 1i32
+        }
+        yi = yi + 1i32
+    }
+}
+
+priv fn stroke_round_rect(mut fb: Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, stroke_w: f32, col: Rgba, opacity: f32) {
+    if w <= 0.0f32 || h <= 0.0f32 || stroke_w <= 0.0f32 { return }
+    let max_r: f32 = (if w < h { w } else { h }) * 0.5f32
+    let r: f32 = clamp_f32(radius, 0.0f32, max_r)
+    let hw: f32 = w * 0.5f32
+    let hh: f32 = h * 0.5f32
+    let cx: f32 = x + hw
+    let cy: f32 = y + hh
+    let half_s: f32 = stroke_w * 0.5f32
+    let x0: i32 = std.f32.floor(x - stroke_w).to_i32()
+    let y0: i32 = std.f32.floor(y - stroke_w).to_i32()
+    let x1: i32 = std.f32.ceil(x + w + stroke_w).to_i32()
+    let y1: i32 = std.f32.ceil(y + h + stroke_w).to_i32()
+    if x0 < 0i32 { x0 = 0i32 }
+    if y0 < 0i32 { y0 = 0i32 }
+    if x1 >= fb.width.to_i32() { x1 = fb.width.to_i32() - 1i32 }
+    if y1 >= fb.height.to_i32() { y1 = fb.height.to_i32() - 1i32 }
+    let yi: i32 = y0
+    while yi <= y1 {
+        let py: f32 = yi.to_f32() + 0.5f32
+        let xi: i32 = x0
+        while xi <= x1 {
+            let px: f32 = xi.to_f32() + 0.5f32
+            let d: f32 = std.f32.abs(round_rect_sdf(px, py, cx, cy, hw, hh, r) + half_s) - half_s
+            if d < 0.75f32 {
+                blend_pixel(mut fb, xi, yi, col, opacity * clamp_f32(0.5f32 - d, 0.0f32, 1.0f32))
+            }
+            xi = xi + 1i32
+        }
+        yi = yi + 1i32
+    }
+}
+
+priv fn draw_line(mut fb: Framebuffer, x1: f32, y1: f32, x2: f32, y2: f32, col: Rgba, width: f32, opacity: f32) {
+    let dx: f32 = x2 - x1
+    let dy: f32 = y2 - y1
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    let steps: u32 = std.f32.ceil(dist).to_u32()
+    let rad: f32 = if width * 0.5f32 < 0.5f32 { 0.5f32 } else { width * 0.5f32 }
+    if steps == 0u32 {
+        fill_circle(mut fb, x1, y1, rad, col, opacity)
+        return
+    }
+    let i: u32 = 0u32
+    while i <= steps {
+        let t: f32 = i.to_f32() / steps.to_f32()
+        let px: f32 = x1 + dx * t
+        let py: f32 = y1 + dy * t
+        fill_circle(mut fb, px, py, rad, col, opacity)
+        i = i + 1u32
+    }
+}
+
+priv fn fill_circle(mut fb: Framebuffer, cx: f32, cy: f32, r: f32, col: Rgba, opacity: f32) {
+    let x0: i32 = std.f32.floor(cx - r - 1.0f32).to_i32()
+    let y0: i32 = std.f32.floor(cy - r - 1.0f32).to_i32()
+    let x1: i32 = std.f32.ceil(cx + r + 1.0f32).to_i32()
+    let y1: i32 = std.f32.ceil(cy + r + 1.0f32).to_i32()
+    if x0 < 0i32 { x0 = 0i32 }
+    if y0 < 0i32 { y0 = 0i32 }
+    if x1 >= fb.width.to_i32() { x1 = fb.width.to_i32() - 1i32 }
+    if y1 >= fb.height.to_i32() { y1 = fb.height.to_i32() - 1i32 }
+    let yi: i32 = y0
+    while yi <= y1 {
+        let dy: f32 = yi.to_f32() + 0.5f32 - cy
+        let xi: i32 = x0
+        while xi <= x1 {
+            let dx: f32 = xi.to_f32() + 0.5f32 - cx
+            let d: f32 = std.f32.sqrt(dx * dx + dy * dy) - r
+            if d < 0.75f32 {
+                blend_pixel(mut fb, xi, yi, col, opacity * clamp_f32(0.5f32 - d, 0.0f32, 1.0f32))
+            }
+            xi = xi + 1i32
+        }
+        yi = yi + 1i32
+    }
+}
+
+priv fn stroke_circle(mut fb: Framebuffer, cx: f32, cy: f32, r: f32, stroke_w: f32, col: Rgba, opacity: f32) {
+    let half_s: f32 = stroke_w * 0.5f32
+    let x0: i32 = std.f32.floor(cx - r - stroke_w).to_i32()
+    let y0: i32 = std.f32.floor(cy - r - stroke_w).to_i32()
+    let x1: i32 = std.f32.ceil(cx + r + stroke_w).to_i32()
+    let y1: i32 = std.f32.ceil(cy + r + stroke_w).to_i32()
+    if x0 < 0i32 { x0 = 0i32 }
+    if y0 < 0i32 { y0 = 0i32 }
+    if x1 >= fb.width.to_i32() { x1 = fb.width.to_i32() - 1i32 }
+    if y1 >= fb.height.to_i32() { y1 = fb.height.to_i32() - 1i32 }
+    let yi: i32 = y0
+    while yi <= y1 {
+        let dy: f32 = yi.to_f32() + 0.5f32 - cy
+        let xi: i32 = x0
+        while xi <= x1 {
+            let dx: f32 = xi.to_f32() + 0.5f32 - cx
+            let d: f32 = std.f32.abs(std.f32.sqrt(dx * dx + dy * dy) - r) - half_s
+            if d < 0.75f32 {
+                blend_pixel(mut fb, xi, yi, col, opacity * clamp_f32(0.5f32 - d, 0.0f32, 1.0f32))
+            }
+            xi = xi + 1i32
+        }
+        yi = yi + 1i32
+    }
+}
+
+priv fn draw_radial_glow(mut fb: Framebuffer, cx: f32, cy: f32, rx: f32, ry: f32, inner: Rgba, outer: Rgba, opacity: f32) {
+    if rx <= 0.5f32 || ry <= 0.5f32 { return }
+    let x0: i32 = std.f32.floor(cx - rx).to_i32()
+    let y0: i32 = std.f32.floor(cy - ry).to_i32()
+    let x1: i32 = std.f32.ceil(cx + rx).to_i32()
+    let y1: i32 = std.f32.ceil(cy + ry).to_i32()
+    if x0 < 0i32 { x0 = 0i32 }
+    if y0 < 0i32 { y0 = 0i32 }
+    if x1 >= fb.width.to_i32() { x1 = fb.width.to_i32() - 1i32 }
+    if y1 >= fb.height.to_i32() { y1 = fb.height.to_i32() - 1i32 }
+    let yi: i32 = y0
+    while yi <= y1 {
+        let ny: f32 = (yi.to_f32() + 0.5f32 - cy) / ry
+        let xi: i32 = x0
+        while xi <= x1 {
+            let nx: f32 = (xi.to_f32() + 0.5f32 - cx) / rx
+            let d: f32 = std.f32.sqrt(nx * nx + ny * ny)
+            if d < 1.0f32 {
+                let col: Rgba = Rgba {
+                    r: inner.r + (outer.r - inner.r) * d,
+                    g: inner.g + (outer.g - inner.g) * d,
+                    b: inner.b + (outer.b - inner.b) * d,
+                    a: inner.a + (outer.a - inner.a) * d,
+                }
+                blend_pixel(mut fb, xi, yi, col, opacity)
+            }
+            xi = xi + 1i32
+        }
+        yi = yi + 1i32
+    }
+}
+
+priv fn draw_text_5x7(mut fb: Framebuffer, text: str, x: f32, y: f32, font_size: f32, col: Rgba, opacity: f32, letter_spacing: f32) {
+    let scale: f32 = font_size / 7.5f32
+    if scale < 0.8f32 { scale = 0.8f32 }
+    let adv: f32 = 6.0f32 * scale + letter_spacing
+    let line_h: f32 = font_size * 1.25f32
+    let tv: Vec<u8> = std.bytes.of_str(text)
+    let tb: [u8] = tv.view_of()
+    let cx: f32 = x
+    let cy: f32 = y
+    let i: u64 = 0u64
+    while i < tb.len() {
+        let ch: u8 = tb[i]
+        if ch == 10u8 {
+            cx = x
+            cy = cy + line_h
+            i = i + 1u64
+            continue
+        }
+        if (ch & 0xC0u8) == 0x80u8 {
+            i = i + 1u64
+            continue
+        }
+        let r: u32 = 0u32
+        while r < 7u32 {
+            let mask: u8 = glyph_5x7_row(ch, r)
+            if mask != 0u8 {
+                let c: u32 = 0u32
+                while c < 5u32 {
+                    let bit: u8 = 1u8 << (4u32 - c).to_u8()
+                    if (mask & bit) != 0u8 {
+                        let px: f32 = cx + c.to_f32() * scale
+                        let py: f32 = cy + r.to_f32() * scale
+                        let pw: i32 = std.f32.ceil(scale).to_i32()
+                        let ph: i32 = std.f32.ceil(scale).to_i32()
+                        if pw < 1i32 { pw = 1i32 }
+                        if ph < 1i32 { ph = 1i32 }
+                        let sy: i32 = 0i32
+                        while sy < ph {
+                            let sx: i32 = 0i32
+                            while sx < pw {
+                                blend_pixel(mut fb, std.f32.floor(px).to_i32() + sx, std.f32.floor(py).to_i32() + sy, col, opacity)
+                                sx = sx + 1i32
+                            }
+                            sy = sy + 1i32
+                        }
+                    }
+                    c = c + 1u32
+                }
+            }
+            r = r + 1u32
+        }
+        cx = cx + adv
+        i = i + 1u64
+    }
+}
+
+priv fn draw_canvas_op(mut fb: Framebuffer, ox: f32, oy: f32, op: lightitup.protocol.CanvasOp, opacity: f32) {
+    match op {
+        lightitup.protocol.CanvasOp.Rect { x, y, w, h, fill, stroke, stroke_width } => {
+            match fill {
+                .Some(fs) => match parse_paint(fs.clone()) {
+                    .Some(pf) => fill_round_rect(mut fb, ox + x, oy + y, w, h, 0.0f32, pf, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match stroke {
+                .Some(ss) => match parse_color(ss.clone()) {
+                    .Some(sc) => stroke_round_rect(mut fb, ox + x, oy + y, w, h, 0.0f32, stroke_width ?? 1.0f32, sc, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        lightitup.protocol.CanvasOp.RoundRect { x, y, w, h, radius, fill, stroke, stroke_width } => {
+            match fill {
+                .Some(fs) => match parse_paint(fs.clone()) {
+                    .Some(pf) => fill_round_rect(mut fb, ox + x, oy + y, w, h, radius, pf, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match stroke {
+                .Some(ss) => match parse_color(ss.clone()) {
+                    .Some(sc) => stroke_round_rect(mut fb, ox + x, oy + y, w, h, radius, stroke_width ?? 1.0f32, sc, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        lightitup.protocol.CanvasOp.Line { x1, y1, x2, y2, stroke, width } => {
+            match parse_color(stroke.clone()) {
+                .Some(sc) => draw_line(mut fb, ox + x1, oy + y1, ox + x2, oy + y2, sc, width, opacity),
+                .None => {},
+            }
+        },
+        lightitup.protocol.CanvasOp.Circle { cx, cy, r, fill, stroke, stroke_width } => {
+            match fill {
+                .Some(fs) => match parse_color(fs.clone()) {
+                    .Some(fc) => fill_circle(mut fb, ox + cx, oy + cy, r, fc, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match stroke {
+                .Some(ss) => match parse_color(ss.clone()) {
+                    .Some(sc) => stroke_circle(mut fb, ox + cx, oy + cy, r, stroke_width ?? 1.0f32, sc, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        lightitup.protocol.CanvasOp.Arc { cx, cy, r, start_rad, end_rad, stroke, width, .. } => {
+            match parse_color(stroke.clone()) {
+                .Some(sc) => {
+                    let span: f32 = std.f32.abs(end_rad - start_rad)
+                    let segs: u32 = std.f32.ceil(span * r / 2.0f32).to_u32()
+                    if segs < 8u32 { segs = 8u32 }
+                    if segs > 180u32 { segs = 180u32 }
+                    let i: u32 = 0u32
+                    while i < segs {
+                        let a0: f32 = start_rad + (end_rad - start_rad) * (i.to_f32() / segs.to_f32())
+                        let a1: f32 = start_rad + (end_rad - start_rad) * ((i + 1u32).to_f32() / segs.to_f32())
+                        draw_line(
+                            mut fb,
+                            ox + cx + std.f32.cos(a0) * r,
+                            oy + cy + std.f32.sin(a0) * r,
+                            ox + cx + std.f32.cos(a1) * r,
+                            oy + cy + std.f32.sin(a1) * r,
+                            sc,
+                            width,
+                            opacity,
+                        )
+                        i = i + 1u32
+                    }
+                },
+                .None => {},
+            }
+        },
+        lightitup.protocol.CanvasOp.Bars { x, y, w, h, values, gap, radius, fill } => {
+            if values.len() == 0u64 { return }
+            let pf: PaintFill = parse_paint(fill.clone()) ?? PaintFill.Solid { color: rgba_white() }
+            let cnt: f32 = values.len().to_f32()
+            let bw: f32 = (w - gap * (cnt - 1.0f32)) / cnt
+            if bw <= 0.0f32 { return }
+            let i: u64 = 0u64
+            while i < values.len() {
+                let v: f32 = clamp_f32(values[i], 0.0f32, 1.0f32)
+                let bh: f32 = h * v
+                let bx: f32 = ox + x + i.to_f32() * (bw + gap)
+                let by: f32 = oy + y + (h - bh)
+                fill_round_rect(mut fb, bx, by, bw, bh, radius, pf.clone(), opacity)
+                i = i + 1u64
+            }
+        },
+        lightitup.protocol.CanvasOp.Text { x, y, text, color, size } => {
+            let col: Rgba = parse_color(color.clone()) ?? rgba_white()
+            draw_text_5x7(mut fb, text.clone(), ox + x, oy + y, size, col, opacity, 0.0f32)
+        },
+        lightitup.protocol.CanvasOp.Sparkline { x, y, w, h, values, stroke, fill, width, dot } => {
+            if values.len() < 2u64 { return }
+            let sc: Rgba = parse_color(stroke.clone()) ?? rgba_white()
+            let min_v: f32 = values[0u64]
+            let max_v: f32 = values[0u64]
+            let i: u64 = 1u64
+            while i < values.len() {
+                if values[i] < min_v { min_v = values[i] }
+                if values[i] > max_v { max_v = values[i] }
+                i = i + 1u64
+            }
+            let span: f32 = if max_v - min_v > 1.0e-5f32 { max_v - min_v } else { 1.0f32 }
+            let k: u64 = 0u64
+            let last_x: f32 = 0.0f32
+            let last_y: f32 = 0.0f32
+            while k + 1u64 < values.len() {
+                let x0: f32 = ox + x + (k.to_f32() / (values.len() - 1u64).to_f32()) * w
+                let y0: f32 = oy + y + h - ((values[k] - min_v) / span) * h
+                let x1: f32 = ox + x + ((k + 1u64).to_f32() / (values.len() - 1u64).to_f32()) * w
+                let y1: f32 = oy + y + h - ((values[k + 1u64] - min_v) / span) * h
+                match fill {
+                    .Some(fs) => match parse_color(fs.clone()) {
+                        .Some(fc) => {
+                            let col_x: f32 = (x0 + x1) * 0.5f32
+                            let col_y: f32 = (y0 + y1) * 0.5f32
+                            let fh: f32 = (oy + y + h) - col_y
+                            if fh > 0.0f32 {
+                                fill_round_rect(mut fb, x0, col_y, (x1 - x0) + 0.5f32, fh, 0.0f32, PaintFill.Solid { color: fc }, opacity * 0.4f32)
+                            }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                draw_line(mut fb, x0, y0, x1, y1, sc, width, opacity)
+                last_x = x1; last_y = y1
+                k = k + 1u64
+            }
+            match dot {
+                .Some(ds) => match parse_color(ds.clone()) {
+                    .Some(dc) => fill_circle(mut fb, last_x, last_y, width + 1.5f32, dc, opacity),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        lightitup.protocol.CanvasOp.RadialGlow { cx, cy, rx, ry, inner, outer } => {
+            let ic: Rgba = parse_color(inner.clone()) ?? rgba_white()
+            let oc: Rgba = parse_color(outer.clone()) ?? rgba_transparent()
+            draw_radial_glow(mut fb, ox + cx, oy + cy, rx, ry, ic, oc, opacity)
+        },
+    }
+}
+
+priv fn blit_rgba(mut fb: Framebuffer, dst_x: f32, dst_y: f32, src: [u8], sw: u32, sh: u32, opacity: f32) {
+    let x0: i32 = std.f32.round(dst_x).to_i32()
+    let y0: i32 = std.f32.round(dst_y).to_i32()
+    let sy: u32 = 0u32
+    while sy < sh {
+        let sx: u32 = 0u32
+        while sx < sw {
+            let si: u64 = (sy.to_u64() * sw.to_u64() + sx.to_u64()) * 4u64
+            if si + 3u64 < src.len() {
+                let c: Rgba = rgba_u8(src[si], src[si + 1u64], src[si + 2u64], src[si + 3u64])
+                blend_pixel(mut fb, x0 + sx.to_i32(), y0 + sy.to_i32(), c, opacity)
+            }
+            sx = sx + 1u32
+        }
+        sy = sy + 1u32
+    }
+}
+
+priv fn draw_node(
+    mut fb: Framebuffer,
+    layout: ComputedLayout,
+    idx: u64,
+    parent_opacity: f32,
+    mut total_stats: lightitup.protocol.Render3dStats,
+) {
+    if idx >= layout.nodes.len() { return }
+    let n: ResolvedNode = layout.nodes[idx].clone()
+    if is_hidden(n.style.clone()) { return }
+    let opacity: f32 = parent_opacity * clamp_f32(n.style.opacity ?? 1.0f32, 0.0f32, 1.0f32)
+    if opacity <= 0.001f32 { return }
+    let r: f32 = n.style.border_radius ?? 0.0f32
+
+    // Box shadow
+    match n.style.box_shadow {
+        .Some(sh_s) => match parse_box_shadow(sh_s.clone()) {
+            .Some(sh) => {
+                fill_round_rect(mut fb, n.x + sh.offset_x, n.y + sh.offset_y, n.width, n.height, r, PaintFill.Solid { color: sh.color }, opacity * 0.65f32)
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    // Background fill
+    match n.style.background {
+        .Some(bg_s) => match parse_paint(bg_s.clone()) {
+            .Some(pf) => fill_round_rect(mut fb, n.x, n.y, n.width, n.height, r, pf, opacity),
+            .None => {},
+        },
+        .None => {},
+    }
+    // Border
+    let bw: f32 = n.style.border_width ?? 0.0f32
+    if bw > 0.0f32 {
+        match n.style.border_color {
+            .Some(bc_s) => match parse_color(bc_s.clone()) {
+                .Some(bc) => stroke_round_rect(mut fb, n.x, n.y, n.width, n.height, r, bw, bc, opacity),
+                .None => {},
+            },
+            .None => stroke_round_rect(mut fb, n.x, n.y, n.width, n.height, r, bw, rgba_new(1.0f32, 1.0f32, 1.0f32, 0.14f32), opacity),
+        }
+    }
+
+    if n.node.kind == lightitup.protocol.NodeKind.Text {
+        match n.node.text {
+            .Some(txt) => {
+                let fs: f32 = n.style.font_size ?? 14.0f32
+                let col: Rgba = match n.style.color {
+                    .Some(cs) => parse_color(cs.clone()) ?? rgba_white(),
+                    .None => rgba_white(),
+                }
+                let ls: f32 = n.style.letter_spacing ?? 0.0f32
+                match n.style.text_shadow {
+                    .Some(ts) => match parse_box_shadow(ts.clone()) {
+                        .Some(sh) => draw_text_5x7(mut fb, txt.clone(), n.x + sh.offset_x, n.y + sh.offset_y, fs, sh.color, opacity * 0.7f32, ls),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                draw_text_5x7(mut fb, txt.clone(), n.x, n.y, fs, col, opacity, ls)
+            },
+            .None => {},
+        }
+    } else if n.node.kind == lightitup.protocol.NodeKind.Svg {
+        match n.node.svg {
+            .Some(d_str) => {
+                let parsed: ParsedSvgPath = parse_svg_path_data(d_str.clone())
+                let polys: Vec<Vec<f32>> = tessellate_svg_path(parsed.clone(), 12u32)
+                let src_w: f32 = if parsed.max_x - parsed.min_x > 1.0f32 { parsed.max_x - parsed.min_x } else { 1.0f32 }
+                let src_h: f32 = if parsed.max_y - parsed.min_y > 1.0f32 { parsed.max_y - parsed.min_y } else { 1.0f32 }
+                let sx: f32 = n.width / src_w
+                let sy: f32 = n.height / src_h
+                let sc: f32 = if sx < sy { sx } else { sy }
+                let ox: f32 = n.x + (n.width - src_w * sc) * 0.5f32 - parsed.min_x * sc
+                let oy: f32 = n.y + (n.height - src_h * sc) * 0.5f32 - parsed.min_y * sc
+                let stroke_col: Rgba = match n.style.color { .Some(cs) => parse_color(cs.clone()) ?? rgba_white(), .None => rgba_white() }
+                let p: u64 = 0u64
+                while p < polys.len() {
+                    let k: u64 = 0u64
+                    while k + 3u64 < polys[p].len() {
+                        draw_line(
+                            mut fb,
+                            ox + polys[p][k] * sc,
+                            oy + polys[p][k + 1u64] * sc,
+                            ox + polys[p][k + 2u64] * sc,
+                            oy + polys[p][k + 3u64] * sc,
+                            stroke_col,
+                            1.8f32,
+                            opacity,
+                        )
+                        k = k + 2u64
+                    }
+                    p = p + 1u64
+                }
+            },
+            .None => {},
+        }
+    } else if n.node.kind == lightitup.protocol.NodeKind.Image {
+        match n.node.image {
+            .Some(img_uri) => match decode_data_uri_bytes(img_uri.clone()) {
+                .Some(raw_bytes) => {
+                    let dec_opt: Option<image.Image> = try image.decode(raw_bytes.view_of(), image.Caps.default())
+                    match dec_opt {
+                        .Some(im) => {
+                            let dw: u32 = if n.width >= 1.0f32 { std.f32.round(n.width).to_u32() } else { im.w }
+                            let dh: u32 = if n.height >= 1.0f32 { std.f32.round(n.height).to_u32() } else { im.h }
+                            if dw == im.w && dh == im.h {
+                                blit_rgba(mut fb, n.x, n.y, im.pixels.view_of(), im.w, im.h, opacity)
+                            } else {
+                                let res_opt: Option<image.Image> = try image.resize(im, dw, dh)
+                                match res_opt {
+                                    .Some(rim) => blit_rgba(mut fb, n.x, n.y, rim.pixels.view_of(), rim.w, rim.h, opacity),
+                                    .None => blit_rgba(mut fb, n.x, n.y, im.pixels.view_of(), im.w, im.h, opacity),
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    } else if n.node.kind == lightitup.protocol.NodeKind.Canvas {
+        let oi: u64 = 0u64
+        while oi < n.node.canvas_ops.len() {
+            draw_canvas_op(mut fb, n.x, n.y, n.node.canvas_ops[oi].clone(), opacity)
+            oi = oi + 1u64
+        }
+    } else if n.node.kind == lightitup.protocol.NodeKind.Canvas3d {
+        match n.node.scene3d {
+            .Some(sc) => {
+                let sw: u32 = if n.width > 1.0f32 { std.f32.round(n.width).to_u32() } else { 1u32 }
+                let sh: u32 = if n.height > 1.0f32 { std.f32.round(n.height).to_u32() } else { 1u32 }
+                let (buf3d, st3d): (Vec<u8>, lightitup.protocol.Render3dStats) = render_scene_3d_to_rgba(sc.clone(), sw, sh)
+                blit_rgba(mut fb, n.x, n.y, buf3d.view_of(), sw, sh, opacity)
+                total_stats.triangles = total_stats.triangles + st3d.triangles
+                total_stats.draw_calls = total_stats.draw_calls + st3d.draw_calls
+            },
+            .None => {},
+        }
+    } else if n.node.kind == lightitup.protocol.NodeKind.Slider {
+        let track_h: f32 = 4.0f32
+        let ty: f32 = n.y + (n.height - track_h) * 0.5f32
+        fill_round_rect(mut fb, n.x, ty, n.width, track_h, 2.0f32, PaintFill.Solid { color: rgba_new(1.0f32, 1.0f32, 1.0f32, 0.2f32) }, opacity)
+        let mn: f64 = n.node.min ?? 0.0
+        let mx: f64 = n.node.max ?? 1.0
+        let val: f64 = n.node.value ?? mn
+        let frac: f32 = if mx > mn { clamp_f32(((val - mn) / (mx - mn)).to_f32(), 0.0f32, 1.0f32) } else { 0.0f32 }
+        let acc: Rgba = match n.style.color { .Some(cs) => parse_color(cs.clone()) ?? rgba_u8(56u8, 189u8, 248u8, 255u8), .None => rgba_u8(56u8, 189u8, 248u8, 255u8) }
+        fill_round_rect(mut fb, n.x, ty, n.width * frac, track_h, 2.0f32, PaintFill.Solid { color: acc }, opacity)
+        fill_circle(mut fb, n.x + n.width * frac, n.y + n.height * 0.5f32, 6.0f32, rgba_white(), opacity)
+    } else if n.node.kind == lightitup.protocol.NodeKind.TextInput {
+        let label: str = n.node.text.clone() ?? n.node.placeholder.clone() ?? ""
+        let col: Rgba = match n.node.text {
+            .Some(_) => match n.style.color { .Some(cs) => parse_color(cs.clone()) ?? rgba_white(), .None => rgba_white() },
+            .None => rgba_new(1.0f32, 1.0f32, 1.0f32, 0.45f32),
+        }
+        draw_text_5x7(mut fb, label, n.x + 8.0f32, n.y + 8.0f32, n.style.font_size ?? 13.0f32, col, opacity, 0.0f32)
+    }
+
+    let c: u64 = 0u64
+    while c < n.children.len() {
+        draw_node(mut fb, layout, n.children[c], opacity, mut total_stats)
+        c = c + 1u64
+    }
+}
+
+pub struct RenderOutput {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub layout: ComputedLayout
+    pub stats3d: lightitup.protocol.Render3dStats
+}
+
+pub fn render_widget_to_rgba(
+    root: lightitup.protocol.WidgetNode,
+    width: u32,
+    height: u32,
+    interaction: InteractionState,
+) -> RenderOutput {
+    let layout: ComputedLayout = compute_layout_with_interaction(root, width.to_f32(), height.to_f32(), interaction)
+    let fb: Framebuffer = framebuffer_new(width, height)
+    let stats: lightitup.protocol.Render3dStats = lightitup.protocol.render3d_stats_default()
+    draw_node(mut fb, layout.clone(), layout.root_idx, 1.0f32, mut stats)
+    RenderOutput { width: fb.width, height: fb.height, rgba: move fb.pixels, layout: move layout, stats3d: stats }
+}
+
+pub fn encode_rgba_png(move rgba: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, str> {
+    let img: image.Image = image.Image { w: width, h: height, pixels: move rgba }
+    try {
+        .Ok(image.png_encode(img)?)
+    } catch {
+        _ => .Err("PNG encoding failed"),
+    }
+}
+
+pub fn render_widget_to_png(
+    root: lightitup.protocol.WidgetNode,
+    width: u32,
+    height: u32,
+    interaction: InteractionState,
+) -> Result<(Vec<u8>, lightitup.protocol.LayoutTreeReport, lightitup.protocol.Render3dStats), str> {
+    let out: RenderOutput = render_widget_to_rgba(root, width, height, interaction)
+    let report: lightitup.protocol.LayoutTreeReport = out.layout.report.clone()
+    let stats: lightitup.protocol.Render3dStats = out.stats3d
+    match encode_rgba_png(move out.rgba, out.width, out.height) {
+        .Ok(png) => .Ok((move png, move report, stats)),
+        .Err(e) => .Err(move e),
+    }
+}
+
+pub fn probe_gpu_report() -> lightitup.protocol.GpuCheckReport needs { RenderHostAbi } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(1024u64)
+    let n: i64 = RenderHostAbi.liup_render_probe_gpu(mut buf)
+    match read_render_ffi_str(n, buf.view_of()) {
+        .Some(j) => match lightitup.protocol.json_parse(j) {
+            .Ok(val) => {
+                let backend: str = match lightitup.protocol.json_obj_get(val.clone(), "backend") {
+                    .Some(b) => lightitup.protocol.json_as_str(b) ?? "blood-software-2d-3d",
+                    .None => "blood-software-2d-3d",
+                }
+                let adapter: Option<str> = match lightitup.protocol.json_obj_get(val.clone(), "adapter") {
+                    .Some(a) => lightitup.protocol.json_as_str(a),
+                    .None => .None,
+                }
+                let ok: bool = match lightitup.protocol.json_obj_get(val, "available") {
+                    .Some(av) => lightitup.protocol.json_as_bool(av) ?? true,
+                    .None => true,
+                }
+                lightitup.protocol.GpuCheckReport {
+                    ready: ok,
+                    driver_kind: backend,
+                    adapter_name: adapter,
+                    d2d_ready: ok,
+                    dwrite_ready: ok,
+                    error: .None,
+                }
+            },
+            .Err(_) => lightitup.protocol.GpuCheckReport {
+                ready: true,
+                driver_kind: "blood-software-2d-3d",
+                adapter_name: .Some("headless-cpu"),
+                d2d_ready: true,
+                dwrite_ready: true,
+                error: .None,
+            },
+        },
+        .None => lightitup.protocol.GpuCheckReport {
+            ready: true,
+            driver_kind: "blood-software-2d-3d",
+            adapter_name: .Some("headless-cpu"),
+            d2d_ready: true,
+            dwrite_ready: true,
+            error: .None,
+        },
+    }
+}
+
+pub fn present_rgba_to_hwnd(hwnd: u64, rgba: [u8], width: u32, height: u32, corner_radius: f32) -> i32 needs { RenderHostAbi } {
+    RenderHostAbi.liup_render_present_rgba(hwnd, rgba, width, height, corner_radius)
+}

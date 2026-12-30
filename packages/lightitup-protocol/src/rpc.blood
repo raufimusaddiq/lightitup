@@ -1,0 +1,360 @@
+/// RPC, process host/widget NDJSON, monitor/desktop info, and report wire types.
+namespace lightitup.protocol
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn rect_to_json(r: Rect) -> JsonValue {
+    json_object([
+        ("x", json_int(r.x.to_i64())),
+        ("y", json_int(r.y.to_i64())),
+        ("width", json_int(r.width.to_i64())),
+        ("height", json_int(r.height.to_i64())),
+    ])
+}
+
+pub fn rect_from_json(v: JsonValue) -> Result<Rect, str> {
+    let x: i32 = match json_obj_get(v, "x") { .Some(n) => (json_as_i64(n) ?? 0i64).to_i32(), .None => return .Err("rect missing x") }
+    let y: i32 = match json_obj_get(v, "y") { .Some(n) => (json_as_i64(n) ?? 0i64).to_i32(), .None => return .Err("rect missing y") }
+    let w: i32 = match json_obj_get(v, "width") { .Some(n) => (json_as_i64(n) ?? 0i64).to_i32(), .None => return .Err("rect missing width") }
+    let h: i32 = match json_obj_get(v, "height") { .Some(n) => (json_as_i64(n) ?? 0i64).to_i32(), .None => return .Err("rect missing height") }
+    .Ok(Rect { x: x, y: y, width: w, height: h })
+}
+
+pub struct MonitorInfo {
+    pub index: u64
+    pub id: str
+    pub name: str
+    pub is_primary: bool
+    pub bounds: Rect
+    pub work_area: Rect
+    pub dpi_x: u32
+    pub dpi_y: u32
+    pub scale_factor: f32
+}
+
+pub fn monitor_info_to_json(m: MonitorInfo) -> JsonValue {
+    json_object([
+        ("index", json_int(m.index.to_i64())),
+        ("id", json_str(m.id.clone())),
+        ("name", json_str(m.name.clone())),
+        ("isPrimary", json_bool(m.is_primary)),
+        ("bounds", rect_to_json(m.bounds)),
+        ("workArea", rect_to_json(m.work_area)),
+        ("dpiX", json_int(m.dpi_x.to_i64())),
+        ("dpiY", json_int(m.dpi_y.to_i64())),
+        ("scaleFactor", json_float(m.scale_factor.to_f64())),
+    ])
+}
+
+@derive(Copy, Eq)
+pub enum DesktopHostKind {
+    Progman,
+    WorkerW,
+    NotFound,
+}
+
+pub fn desktop_host_kind_to_str(k: DesktopHostKind) -> str {
+    match k {
+        DesktopHostKind.Progman => "progman",
+        DesktopHostKind.WorkerW => "worker_w",
+        DesktopHostKind.NotFound => "not_found",
+    }
+}
+
+pub struct DesktopHostInfo {
+    pub kind: DesktopHostKind
+    pub host_hwnd: str
+    pub def_view_hwnd: str
+    pub class_name: str
+}
+
+pub fn desktop_host_info_to_json(h: DesktopHostInfo) -> JsonValue {
+    json_object([
+        ("kind", json_str(desktop_host_kind_to_str(h.kind))),
+        ("hostHwnd", json_str(h.host_hwnd.clone())),
+        ("defViewHwnd", json_str(h.def_view_hwnd.clone())),
+        ("className", json_str(h.class_name.clone())),
+    ])
+}
+
+pub struct GpuCheckReport {
+    pub ready: bool
+    pub driver_kind: str
+    pub adapter_name: Option<str>
+    pub d2d_ready: bool
+    pub dwrite_ready: bool
+    pub error: Option<str>
+}
+
+pub fn gpu_check_report_to_json(g: GpuCheckReport) -> JsonValue {
+    let adp: JsonValue = match g.adapter_name { .Some(s) => json_str(s.clone()), .None => json_null() }
+    let err: JsonValue = match g.error { .Some(s) => json_str(s.clone()), .None => json_null() }
+    json_object([
+        ("ready", json_bool(g.ready)),
+        ("driverKind", json_str(g.driver_kind.clone())),
+        ("adapterName", move adp),
+        ("d2dReady", json_bool(g.d2d_ready)),
+        ("dwriteReady", json_bool(g.dwrite_ready)),
+        ("error", move err),
+    ])
+}
+
+pub struct DoctorReport {
+    pub platform: str
+    pub desktop_host: DesktopHostInfo
+    pub monitors: Vec<MonitorInfo>
+    pub gpu: GpuCheckReport
+}
+
+pub fn doctor_report_to_json(d: DoctorReport) -> JsonValue {
+    let mons: Vec<JsonValue> = []
+    for i in 0u64..d.monitors.len() { mons.push(monitor_info_to_json(d.monitors[i].clone())) }
+    json_object([
+        ("platform", json_str(d.platform.clone())),
+        ("desktopHost", desktop_host_info_to_json(d.desktop_host)),
+        ("monitors", json_array(move mons)),
+        ("gpu", gpu_check_report_to_json(d.gpu)),
+    ])
+}
+
+pub struct RpcRequest {
+    pub id: u64
+    pub method: str
+    pub params: JsonValue
+}
+
+pub fn rpc_request_to_json(r: RpcRequest) -> JsonValue {
+    json_object([
+        ("id", json_int(r.id.to_i64())),
+        ("method", json_str(r.method.clone())),
+        ("params", r.params.clone()),
+    ])
+}
+
+pub fn rpc_request_from_json(v: JsonValue) -> Result<RpcRequest, str> {
+    let id: u64 = match json_obj_get(v, "id") {
+        .Some(x) => match json_as_u64(x) { .Some(n) => n, .None => return .Err("rpc id must be non-negative integer") },
+        .None => return .Err("missing rpc id"),
+    }
+    let method: str = match json_obj_get(v, "method") {
+        .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("rpc method must be string") },
+        .None => return .Err("missing rpc method"),
+    }
+    let params: JsonValue = json_obj_get(v, "params") ?? json_null()
+    .Ok(RpcRequest { id: id, method: move method, params: move params })
+}
+
+pub struct RpcResponse {
+    pub id: u64
+    pub ok: bool
+    pub result: Option<JsonValue>
+    pub error: Option<str>
+}
+
+pub fn rpc_response_ok(id: u64, move result: JsonValue) -> RpcResponse {
+    RpcResponse { id: id, ok: true, result: .Some(move result), error: .None }
+}
+
+pub fn rpc_response_err(id: u64, error: str) -> RpcResponse {
+    RpcResponse { id: id, ok: false, result: .None, error: .Some(error.clone()) }
+}
+
+pub fn rpc_response_to_json(r: RpcResponse) -> JsonValue {
+    let res: JsonValue = match r.result { .Some(v) => v.clone(), .None => json_null() }
+    let err: JsonValue = match r.error { .Some(s) => json_str(s.clone()), .None => json_null() }
+    json_object([
+        ("id", json_int(r.id.to_i64())),
+        ("ok", json_bool(r.ok)),
+        ("result", move res),
+        ("error", move err),
+    ])
+}
+
+pub fn rpc_response_from_json(v: JsonValue) -> Result<RpcResponse, str> {
+    let id: u64 = match json_obj_get(v, "id") { .Some(x) => json_as_u64(x) ?? 0u64, .None => 0u64 }
+    let ok: bool = match json_obj_get(v, "ok") { .Some(x) => json_as_bool(x) ?? false, .None => return .Err("missing ok") }
+    let result: Option<JsonValue> = match json_obj_get(v, "result") {
+        .Some(x) => if json_is_null(x) { .None } else { .Some(move x) },
+        .None => .None,
+    }
+    let error: Option<str> = match json_obj_get(v, "error") { .Some(x) => json_as_str(x), .None => .None }
+    .Ok(RpcResponse { id: id, ok: ok, result: move result, error: move error })
+}
+
+pub enum ProcessHostMsg {
+    Init { widget_id: str, config: JsonValue, bounds: Rect },
+    Source { topic: str, data: JsonValue },
+    Event { name: str, target: Option<str>, payload: JsonValue },
+}
+
+pub fn process_host_msg_to_json(m: ProcessHostMsg) -> JsonValue {
+    match m {
+        ProcessHostMsg.Init { widget_id, config, bounds } => json_object([
+            ("type", json_str("init")),
+            ("widget_id", json_str(widget_id.clone())),
+            ("config", config.clone()),
+            ("bounds", rect_to_json(bounds)),
+        ]),
+        ProcessHostMsg.Source { topic, data } => json_object([
+            ("type", json_str("source")),
+            ("topic", json_str(topic.clone())),
+            ("data", data.clone()),
+        ]),
+        ProcessHostMsg.Event { name, target, payload } => {
+            let tgt: JsonValue = match target { .Some(t) => json_str(t.clone()), .None => json_null() }
+            json_object([
+                ("type", json_str("event")),
+                ("name", json_str(name.clone())),
+                ("target", move tgt),
+                ("payload", payload.clone()),
+            ])
+        }
+    }
+}
+
+pub enum ProcessWidgetMsg {
+    Render { tree: WidgetNode },
+    StatePatch { patch: JsonValue },
+    ActionCall { action: str, args: JsonValue },
+}
+
+pub fn process_widget_msg_from_json(v: JsonValue) -> Result<ProcessWidgetMsg, str> {
+    let t: str = match json_obj_get(v, "type") {
+        .Some(x) => json_as_str(x) ?? "",
+        .None => return .Err("missing message type"),
+    }
+    if t == "render" {
+        match json_obj_get(v, "tree") {
+            .Some(tv) => .Ok(ProcessWidgetMsg.Render { tree: widget_node_from_json(tv) }),
+            .None => .Err("render message missing tree"),
+        }
+    } else if t == "state.patch" {
+        let patch: JsonValue = json_obj_get(v, "patch") ?? json_empty_object()
+        .Ok(ProcessWidgetMsg.StatePatch { patch: move patch })
+    } else if t == "action.call" {
+        let action: str = match json_obj_get(v, "action") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("action.call missing action") },
+            .None => return .Err("action.call missing action"),
+        }
+        let args: JsonValue = json_obj_get(v, "args") ?? json_empty_object()
+        .Ok(ProcessWidgetMsg.ActionCall { action: move action, args: move args })
+    } else {
+        .Err("unknown process widget message type `${t}`")
+    }
+}
+
+pub struct DaemonStatusReport {
+    pub running: bool
+    pub pid: u32
+    pub pipe_name: str
+    pub uptime_ms: u64
+    pub active_widgets: u64
+    pub edit_mode: bool
+    pub fullscreen_paused: bool
+    pub memory_working_set_bytes: u64
+    pub data_dir: str
+    pub showcase_url: Option<str>
+}
+
+pub fn daemon_status_to_json(s: DaemonStatusReport) -> JsonValue {
+    let sc: JsonValue = match s.showcase_url { .Some(u) => json_str(u.clone()), .None => json_null() }
+    json_object([
+        ("running", json_bool(s.running)),
+        ("pid", json_int(s.pid.to_i64())),
+        ("pipeName", json_str(s.pipe_name.clone())),
+        ("uptimeMs", json_int(s.uptime_ms.to_i64())),
+        ("activeWidgets", json_int(s.active_widgets.to_i64())),
+        ("editMode", json_bool(s.edit_mode)),
+        ("fullscreenPaused", json_bool(s.fullscreen_paused)),
+        ("memoryWorkingSetBytes", json_int(s.memory_working_set_bytes.to_i64())),
+        ("dataDir", json_str(s.data_dir.clone())),
+        ("showcaseUrl", move sc),
+    ])
+}
+
+pub struct WidgetSummary {
+    pub id: str
+    pub name: str
+    pub dir: str
+    pub bounds: Rect
+    pub layer: WindowLayer
+    pub click_through: ClickThroughMode
+    pub backdrop: BackdropMode
+    pub revision: u64
+    pub revisions_count: u64
+    pub status: str
+    pub last_error: Option<str>
+    pub js_eval_ms: f64
+    pub render_ms: f64
+    pub js_memory_bytes: u64
+}
+
+pub fn widget_summary_to_json(w: WidgetSummary) -> JsonValue {
+    let le: JsonValue = match w.last_error { .Some(e) => json_str(e.clone()), .None => json_null() }
+    json_object([
+        ("id", json_str(w.id.clone())),
+        ("name", json_str(w.name.clone())),
+        ("dir", json_str(w.dir.clone())),
+        ("bounds", rect_to_json(w.bounds)),
+        ("layer", json_str(window_layer_to_str(w.layer))),
+        ("clickThrough", json_str(click_through_to_str(w.click_through))),
+        ("backdrop", json_str(backdrop_to_str(w.backdrop))),
+        ("revision", json_int(w.revision.to_i64())),
+        ("revisionsCount", json_int(w.revisions_count.to_i64())),
+        ("status", json_str(w.status.clone())),
+        ("lastError", move le),
+        ("jsEvalMs", json_float(w.js_eval_ms)),
+        ("renderMs", json_float(w.render_ms)),
+        ("jsMemoryBytes", json_int(w.js_memory_bytes.to_i64())),
+    ])
+}
+
+pub struct WidgetInspectReport {
+    pub summary: WidgetSummary
+    pub tree: Option<LayoutTreeReport>
+    pub console_logs: Vec<str>
+    pub warnings: Vec<str>
+    pub screenshot_path: Option<str>
+}
+
+pub fn widget_inspect_to_json(r: WidgetInspectReport) -> JsonValue {
+    let tree_j: JsonValue = match r.tree { .Some(t) => layout_tree_report_to_json(t), .None => json_null() }
+    let logs_j: Vec<JsonValue> = []
+    for i in 0u64..r.console_logs.len() { logs_j.push(json_str(r.console_logs[i].clone())) }
+    let warn_j: Vec<JsonValue> = []
+    for i in 0u64..r.warnings.len() { warn_j.push(json_str(r.warnings[i].clone())) }
+    let sp: JsonValue = match r.screenshot_path { .Some(p) => json_str(p.clone()), .None => json_null() }
+    json_object([
+        ("summary", widget_summary_to_json(r.summary)),
+        ("tree", move tree_j),
+        ("consoleLogs", json_array(move logs_j)),
+        ("warnings", json_array(move warn_j)),
+        ("screenshotPath", move sp),
+    ])
+}
+
+pub struct WallpaperPalette {
+    pub dominant_hex: str
+    pub accent_hex: str
+    pub average_luminance: f32
+    pub is_dark: bool
+    pub recommended_text_hex: str
+    pub contrast_ratio: f32
+}
+
+pub fn wallpaper_palette_to_json(p: WallpaperPalette) -> JsonValue {
+    json_object([
+        ("dominantHex", json_str(p.dominant_hex.clone())),
+        ("accentHex", json_str(p.accent_hex.clone())),
+        ("averageLuminance", json_float(p.average_luminance.to_f64())),
+        ("isDark", json_bool(p.is_dark)),
+        ("recommendedTextHex", json_str(p.recommended_text_hex.clone())),
+        ("contrastRatio", json_float(p.contrast_ratio.to_f64())),
+    ])
+}

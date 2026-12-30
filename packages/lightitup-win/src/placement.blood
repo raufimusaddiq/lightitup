@@ -1,0 +1,256 @@
+/// Pure cross-platform anchor positioning, monitor selection, edge snapping, and bounds clamping
+/// matching `specs/window_placement/LAWS.bend`.
+namespace lightitup.win
+
+priv fn finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        let la: u8 = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb: u8 = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn round_f32_to_i32(x: f32) -> i32 {
+    if !std.f32.is_finite(x) { return 0i32 }
+    if x >= 2147483520.0f32 { return 2147483647i32 }
+    if x <= -2147483648.0f32 { return -2147483648i32 }
+    if x >= 0.0f32 { (x + 0.5f32).to_i32() } else { (x - 0.5f32).to_i32() }
+}
+
+priv fn sat_i64_to_i32(v: i64) -> i32 {
+    if v > 2147483647i64 { 2147483647i32 }
+    else if v < -2147483648i64 { -2147483648i32 }
+    else { v.to_i32() }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+/// Resolves a coordinate spec (`px` or `%`) against `span`; always finite.
+pub fn resolve_coord(spec: lightitup.protocol.CoordSpec, span: f32) -> f32 {
+    match spec {
+        lightitup.protocol.CoordSpec.Px { value } => finite_or_zero(value),
+        lightitup.protocol.CoordSpec.Expr { text } => {
+            let trimmed: str = text.trim()
+            if trimmed.ends_with("%") {
+                let inner: str = (try trimmed.strip_suffix("%")).ok() ?? ""
+                let num_s: str = inner.trim()
+                if (try std.num.parse_f32(num_s)).ok() is .Some(val) {
+                    return finite_or_zero(span * (val / 100.0f32))
+                }
+            }
+            if trimmed.ends_with("px") {
+                let inner: str = (try trimmed.strip_suffix("px")).ok() ?? ""
+                let num_s: str = inner.trim()
+                if (try std.num.parse_f32(num_s)).ok() is .Some(val) {
+                    return finite_or_zero(val)
+                }
+            }
+            match try std.num.parse_f32(trimmed) {
+                .Ok(val) => finite_or_zero(val),
+                .Err(_) => 0.0f32,
+            }
+        }
+    }
+}
+
+priv fn primary_monitor(monitors: [lightitup.protocol.MonitorInfo]) -> Option<lightitup.protocol.MonitorInfo> {
+    if monitors.len() == 0u64 { return .None }
+    for i in 0u64..monitors.len() {
+        if monitors[i].is_primary {
+            return .Some(monitors[i].clone())
+        }
+    }
+    .Some(monitors[0u64].clone())
+}
+
+/// Selects the target monitor, falling back to primary (or first). `None` iff `monitors` is empty.
+pub fn select_monitor(
+    target: lightitup.protocol.MonitorTarget,
+    monitors: [lightitup.protocol.MonitorInfo],
+) -> Option<lightitup.protocol.MonitorInfo> {
+    if monitors.len() == 0u64 { return .None }
+    match target {
+        lightitup.protocol.MonitorTarget.Index { index } => {
+            if index < monitors.len() { .Some(monitors[index].clone()) } else { primary_monitor(monitors) }
+        }
+        lightitup.protocol.MonitorTarget.Name { name } => {
+            if eq_ignore_ascii_case(name, "primary") || eq_ignore_ascii_case(name, "all") {
+                primary_monitor(monitors)
+            } else {
+                for i in 0u64..monitors.len() {
+                    if eq_ignore_ascii_case(monitors[i].id, name) || eq_ignore_ascii_case(monitors[i].name, name) {
+                        return .Some(monitors[i].clone())
+                    }
+                }
+                primary_monitor(monitors)
+            }
+        }
+    }
+}
+
+/// Strict membership check for hotplug parking (never falls back to primary).
+pub fn is_target_monitor_connected(
+    target: lightitup.protocol.MonitorTarget,
+    monitors: [lightitup.protocol.MonitorInfo],
+) -> bool {
+    if monitors.len() == 0u64 { return false }
+    match target {
+        lightitup.protocol.MonitorTarget.Index { index } => index < monitors.len(),
+        lightitup.protocol.MonitorTarget.Name { name } => {
+            if eq_ignore_ascii_case(name, "primary") || eq_ignore_ascii_case(name, "all") {
+                true
+            } else {
+                for i in 0u64..monitors.len() {
+                    if eq_ignore_ascii_case(monitors[i].id, name) || eq_ignore_ascii_case(monitors[i].name, name) {
+                        return true
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Clamps `rect` into `bounds` using `i64` arithmetic so extreme `i32` bounds never overflow.
+pub fn clamp_to_rect(rect: lightitup.protocol.Rect, bounds: lightitup.protocol.Rect) -> lightitup.protocol.Rect {
+    let bx: i64 = bounds.x.to_i64()
+    let by: i64 = bounds.y.to_i64()
+    let bw: i64 = bounds.width.to_i64()
+    let bh: i64 = bounds.height.to_i64()
+    let rw: i64 = rect.width.to_i64()
+    let rh: i64 = rect.height.to_i64()
+    let dx: i64 = if bw - rw > 0i64 { bw - rw } else { 0i64 }
+    let dy: i64 = if bh - rh > 0i64 { bh - rh } else { 0i64 }
+    let max_x: i64 = bx + dx
+    let max_y: i64 = by + dy
+    let rx: i64 = rect.x.to_i64()
+    let ry: i64 = rect.y.to_i64()
+    let cx: i64 = if rx < bx { bx } else if rx > max_x { max_x } else { rx }
+    let cy: i64 = if ry < by { by } else if ry > max_y { max_y } else { ry }
+    lightitup.protocol.Rect { x: sat_i64_to_i32(cx), y: sat_i64_to_i32(cy), width: rect.width, height: rect.height }
+}
+
+/// Computes the initial screen-space `Rect` for a widget from its `WindowConfig`.
+pub fn resolve_widget_rect(
+    config: lightitup.protocol.WindowConfig,
+    width: i32,
+    height: i32,
+    monitors: [lightitup.protocol.MonitorInfo],
+) -> lightitup.protocol.Rect {
+    let w: i32 = if width > 1i32 { width } else { 1i32 }
+    let h: i32 = if height > 1i32 { height } else { 1i32 }
+    let fallback: lightitup.protocol.Rect = lightitup.protocol.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 }
+    let area: lightitup.protocol.Rect = match select_monitor(config.monitor, monitors) {
+        .Some(m) => m.work_area,
+        .None => fallback,
+    }
+    let ax_base: f32 = area.x.to_f32()
+    let ay_base: f32 = area.y.to_f32()
+    let aw: f32 = area.width.to_f32()
+    let ah: f32 = area.height.to_f32()
+    let anchor_x: f32 = match config.anchor {
+        lightitup.protocol.Anchor.TopLeft => ax_base,
+        lightitup.protocol.Anchor.Left => ax_base,
+        lightitup.protocol.Anchor.BottomLeft => ax_base,
+        lightitup.protocol.Anchor.Top => ax_base + aw * 0.5f32,
+        lightitup.protocol.Anchor.Center => ax_base + aw * 0.5f32,
+        lightitup.protocol.Anchor.Bottom => ax_base + aw * 0.5f32,
+        lightitup.protocol.Anchor.TopRight => ax_base + aw,
+        lightitup.protocol.Anchor.Right => ax_base + aw,
+        lightitup.protocol.Anchor.BottomRight => ax_base + aw,
+    }
+    let anchor_y: f32 = match config.anchor {
+        lightitup.protocol.Anchor.TopLeft => ay_base,
+        lightitup.protocol.Anchor.Top => ay_base,
+        lightitup.protocol.Anchor.TopRight => ay_base,
+        lightitup.protocol.Anchor.Left => ay_base + ah * 0.5f32,
+        lightitup.protocol.Anchor.Center => ay_base + ah * 0.5f32,
+        lightitup.protocol.Anchor.Right => ay_base + ah * 0.5f32,
+        lightitup.protocol.Anchor.BottomLeft => ay_base + ah,
+        lightitup.protocol.Anchor.Bottom => ay_base + ah,
+        lightitup.protocol.Anchor.BottomRight => ay_base + ah,
+    }
+    let self_dx: f32 = resolve_coord(config.self_anchor_x, w.to_f32())
+    let self_dy: f32 = resolve_coord(config.self_anchor_y, h.to_f32())
+    let off_x: f32 = resolve_coord(config.offset_x, aw)
+    let off_y: f32 = resolve_coord(config.offset_y, ah)
+    let rect: lightitup.protocol.Rect = lightitup.protocol.Rect {
+        x: round_f32_to_i32(anchor_x - self_dx + off_x),
+        y: round_f32_to_i32(anchor_y - self_dy + off_y),
+        width: w,
+        height: h,
+    }
+    if config.keep_on_screen {
+        clamp_to_rect(rect, area)
+    } else {
+        rect
+    }
+}
+
+/// Magnetically snaps `rect` to monitor work-area and sibling widget edges within `threshold` px.
+pub fn snap_rect_to_edges(
+    rect: lightitup.protocol.Rect,
+    work_area: lightitup.protocol.Rect,
+    siblings: [lightitup.protocol.Rect],
+    threshold: i32,
+) -> lightitup.protocol.Rect {
+    let w: i64 = rect.width.to_i64()
+    let h: i64 = rect.height.to_i64()
+    let xc: Vec<i32> = [
+        work_area.x,
+        sat_i64_to_i32(work_area.x.to_i64() + work_area.width.to_i64() - w),
+    ]
+    let yc: Vec<i32> = [
+        work_area.y,
+        sat_i64_to_i32(work_area.y.to_i64() + work_area.height.to_i64() - h),
+    ]
+    for i in 0u64..siblings.len() {
+        let sib: lightitup.protocol.Rect = siblings[i]
+        let sx: i64 = sib.x.to_i64()
+        let sw: i64 = sib.width.to_i64()
+        let sy: i64 = sib.y.to_i64()
+        let sh: i64 = sib.height.to_i64()
+        xc.push(sib.x)
+        xc.push(sat_i64_to_i32(sx + sw))
+        xc.push(sat_i64_to_i32(sx - w))
+        xc.push(sat_i64_to_i32(sx + sw - w))
+        yc.push(sib.y)
+        yc.push(sat_i64_to_i32(sy + sh))
+        yc.push(sat_i64_to_i32(sy - h))
+        yc.push(sat_i64_to_i32(sy + sh - h))
+    }
+    let thresh: i64 = threshold.to_i64()
+    let out_x: i32 = rect.x
+    let best_dx: i64 = 9223372036854775807i64
+    let best_x: i32 = rect.x
+    for i in 0u64..xc.len() {
+        let d: i64 = abs_i64(rect.x.to_i64() - xc[i].to_i64())
+        if d < best_dx {
+            best_dx = d
+            best_x = xc[i]
+        }
+    }
+    if best_dx <= thresh { out_x = best_x }
+    let out_y: i32 = rect.y
+    let best_dy: i64 = 9223372036854775807i64
+    let best_y: i32 = rect.y
+    for i in 0u64..yc.len() {
+        let d: i64 = abs_i64(rect.y.to_i64() - yc[i].to_i64())
+        if d < best_dy {
+            best_dy = d
+            best_y = yc[i]
+        }
+    }
+    if best_dy <= thresh { out_y = best_y }
+    lightitup.protocol.Rect { x: out_x, y: out_y, width: rect.width, height: rect.height }
+}

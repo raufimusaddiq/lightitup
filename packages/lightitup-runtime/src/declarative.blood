@@ -1,0 +1,232 @@
+/// Tier 3 zero-VM `declarative` widget runtime: parses JSON or TOML `WidgetNode` templates
+/// and performs single-pass `{{topic.path | fallback}}` substitution with longest dotted-prefix lookup.
+namespace lightitup.runtime
+
+priv fn rt_trim(s: str) -> str {
+    std.text.trim(s)
+}
+
+priv fn rt_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn rt_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(start) }
+    try { .Some(std.text.find_from(hay, needle, start)?) } catch { _ => .None }
+}
+
+priv fn rt_substr(s: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = s
+    let c_lo: u64 = if lo > b.len() { b.len() } else { lo }
+    let c_hi: u64 = if hi > b.len() { b.len() } else { hi }
+    if c_hi <= c_lo { return "" }
+    std.text.from_utf8_lossy(b[c_lo..c_hi])
+}
+
+priv fn rt_ends_with(s: str, suf: str) -> bool {
+    std.text.ends_with(s, suf)
+}
+
+priv fn rt_split_byte(s: str, delim: u8) -> Vec<str> {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == delim {
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    move out
+}
+
+priv fn rt_join_dot(parts: [str], count: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count && i < parts.len() {
+        if i > 0u64 { out.push_byte(46u8) }
+        out.push_str(parts[i].clone())
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_decimal_index(s: str) -> Option<u64> {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    if b.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+        i = i + 1u64
+    }
+    try std.num.parse_u64(s)
+}
+
+priv fn lookup_path(ctx: lightitup.protocol.JsonValue, path: str) -> Option<lightitup.protocol.JsonValue> {
+    match lightitup.protocol.json_obj_get(ctx.clone(), path.clone()) {
+        .Some(exact) => return .Some(move exact),
+        .None => {},
+    }
+    let parts: Vec<str> = rt_split_byte(path, 46u8)
+    let split: u64 = if parts.len() > 1u64 { parts.len() - 1u64 } else { 0u64 }
+    while split >= 1u64 {
+        let prefix: str = rt_join_dot(parts.view_of(), split)
+        match lightitup.protocol.json_obj_get(ctx.clone(), prefix) {
+            .Some(cur_init) => {
+                let cur: lightitup.protocol.JsonValue = move cur_init
+                let matched: bool = true
+                let si: u64 = split
+                while si < parts.len() {
+                    let seg: str = parts[si].clone()
+                    match lightitup.protocol.json_as_object(cur.clone()) {
+                        .Some(_) => match lightitup.protocol.json_obj_get(cur.clone(), seg) {
+                            .Some(next) => { cur = move next },
+                            .None => { matched = false; break },
+                        },
+                        .None => match lightitup.protocol.json_as_array(cur.clone()) {
+                            .Some(arr) => match parse_decimal_index(seg) {
+                                .Some(idx) => if idx < arr.len() {
+                                    cur = arr[idx].clone()
+                                } else {
+                                    matched = false; break
+                                },
+                                .None => { matched = false; break },
+                            },
+                            .None => { matched = false; break },
+                        },
+                    }
+                    si = si + 1u64
+                }
+                if matched { return .Some(move cur) }
+            },
+            .None => {},
+        }
+        split = split - 1u64
+    }
+    .None
+}
+
+priv fn value_to_display(v: lightitup.protocol.JsonValue) -> str {
+    match v {
+        lightitup.protocol.JsonValue.Null => "",
+        lightitup.protocol.JsonValue.Bool { v: b } => if b { "true" } else { "false" },
+        lightitup.protocol.JsonValue.Int { v: n } => "${n}",
+        lightitup.protocol.JsonValue.Float { v: f } => "${f}",
+        lightitup.protocol.JsonValue.Str { v: s } => s.clone(),
+        other => lightitup.protocol.json_encode(other),
+    }
+}
+
+priv fn interpolate_str(input: str, ctx: lightitup.protocol.JsonValue) -> str {
+    if rt_find_from(input, "{{", 0u64) is .None { return input.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = std.bytes.of_str(input).len()
+    let pos: u64 = 0u64
+    while pos < total {
+        match rt_find_from(input, "{{", pos) {
+            .Some(start) => {
+                out.push_str(rt_substr(input, pos, start))
+                let after: u64 = start + 2u64
+                match rt_find_from(input, "}}", after) {
+                    .Some(end_idx) => {
+                        let expr: str = rt_trim(rt_substr(input, after, end_idx))
+                        let (path, fb_opt): (str, Option<str>) = match rt_find_from(expr, "|", 0u64) {
+                            .Some(pipe) => {
+                                let elen: u64 = std.bytes.of_str(expr).len()
+                                (rt_trim(rt_substr(expr, 0u64, pipe)), .Some(rt_trim(rt_substr(expr, pipe + 1u64, elen))))
+                            },
+                            .None => (expr, .None),
+                        }
+                        match lookup_path(ctx.clone(), path) {
+                            .Some(resolved) => out.push_str(value_to_display(resolved)),
+                            .None => match fb_opt {
+                                .Some(fb) => out.push_str(fb),
+                                .None => {},
+                            },
+                        }
+                        pos = end_idx + 2u64
+                    },
+                    .None => {
+                        out.push_str(rt_substr(input, start, total))
+                        return std.text.from_utf8_lossy(out.view_of())
+                    },
+                }
+            },
+            .None => {
+                out.push_str(rt_substr(input, pos, total))
+                break
+            },
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn substitute_placeholders(v: lightitup.protocol.JsonValue, ctx: lightitup.protocol.JsonValue) -> lightitup.protocol.JsonValue {
+    match v {
+        lightitup.protocol.JsonValue.Str { v: s } => lightitup.protocol.json_str(interpolate_str(s, ctx)),
+        lightitup.protocol.JsonValue.Array { items } => {
+            let out: Vec<lightitup.protocol.JsonValue> = Vec.with_capacity<lightitup.protocol.JsonValue>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(substitute_placeholders(items[i].clone(), ctx.clone()))
+                i = i + 1u64
+            }
+            lightitup.protocol.json_array(move out)
+        },
+        lightitup.protocol.JsonValue.Object { entries } => {
+            let out: Vec<(str, lightitup.protocol.JsonValue)> = Vec.with_capacity<(str, lightitup.protocol.JsonValue)>(entries.len())
+            let i: u64 = 0u64
+            while i < entries.len() {
+                out.push((entries[i].0.clone(), substitute_placeholders(entries[i].1.clone(), ctx.clone())))
+                i = i + 1u64
+            }
+            lightitup.protocol.json_object(move out)
+        },
+        other => other.clone(),
+    }
+}
+
+/// Evaluates a JSON or TOML declarative `WidgetNode` template with zero JS/child-process VM.
+pub fn render_declarative_widget(
+    template_src: str,
+    entry_name: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    config: lightitup.protocol.JsonValue,
+) -> Result<lightitup.protocol.WidgetNode, str> {
+    let raw: lightitup.protocol.JsonValue = if rt_ends_with(rt_ascii_lower(entry_name), ".toml") {
+        let tv_res: Result<toml.Value, toml.Error> = try { .Ok(toml.parse(template_src)?) } catch { e => .Err(e) }
+        match move tv_res {
+            .Ok(tv) => match lightitup.protocol.json_from_toml_value(move tv) {
+                .Ok(jv) => move jv,
+                .Err(e) => return .Err("invalid declarative TOML: ${e}"),
+            },
+            .Err(_) => return .Err("invalid declarative TOML"),
+        }
+    } else {
+        match lightitup.protocol.json_parse(template_src) {
+            .Ok(jv) => move jv,
+            .Err(e) => return .Err("invalid declarative JSON: ${e}"),
+        }
+    }
+
+    let ctx_entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let src_entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < sources.len() {
+        ctx_entries.push((sources[i].0.clone(), sources[i].1.clone()))
+        src_entries.push((sources[i].0.clone(), sources[i].1.clone()))
+        i = i + 1u64
+    }
+    ctx_entries.push(("sources", lightitup.protocol.json_object(move src_entries)))
+    ctx_entries.push(("theme", theme.clone()))
+    ctx_entries.push(("config", config.clone()))
+    let ctx: lightitup.protocol.JsonValue = lightitup.protocol.json_object(move ctx_entries)
+    let substituted: lightitup.protocol.JsonValue = substitute_placeholders(raw, ctx)
+    .Ok(lightitup.protocol.widget_node_from_json(substituted))
+}

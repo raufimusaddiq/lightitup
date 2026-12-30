@@ -1,0 +1,895 @@
+/// Core LightItUp daemon engine managing active widgets, 20-deep revision rollback history,
+/// staged deployments, widget groups, hotkeys, shared theme tokens, security policy lattice,
+/// TopicBus datasources, HMR mtime polling, headless PNG rendering, and all 28 RPC methods.
+namespace lightitup.daemon
+
+pub struct DaemonConfig {
+    pub pipe_name: str
+    pub data_dir: str
+    pub enable_tray: bool
+    pub webhook_port: Option<u16>
+    pub webhook_token: str
+    pub showcase_port: Option<u16>
+}
+
+pub fn daemon_config_default() -> DaemonConfig needs { std.sys.Env, IpcHostAbi } {
+    DaemonConfig {
+        pipe_name: default_pipe_name(),
+        data_dir: default_data_dir(),
+        enable_tray: true,
+        webhook_port: .None,
+        webhook_token: "",
+        showcase_port: .None,
+    }
+}
+
+pub struct HotkeyBinding {
+    pub chord: str
+    pub command: str
+}
+
+pub struct ActiveWidget {
+    pub id: str
+    pub dir: str
+    pub manifest: lightitup.protocol.WidgetManifest
+    pub entry_source: str
+    pub manifest_toml: str
+    pub rect: lightitup.protocol.Rect
+    pub layer: lightitup.protocol.WindowLayer
+    pub click_through: lightitup.protocol.ClickThroughMode
+    pub backdrop: lightitup.protocol.BackdropMode
+    pub scale: f32
+    pub locked: bool
+    pub visible: bool
+    pub js_state: lightitup.runtime.JsWidgetState
+    pub last_tree: Option<lightitup.protocol.WidgetNode>
+    pub last_mtime_ns: u64
+    pub revisions: Vec<WidgetRevision>
+    pub next_rev: u64
+}
+
+pub struct StagedWidget {
+    pub id: str
+    pub dir: str
+}
+
+pub struct DaemonEngine {
+    pub config: DaemonConfig
+    pub bus: lightitup.sources.TopicBus
+    pub policy: PolicyEngine
+    pub js_pool: lightitup.runtime.JsWidgetPool
+    pub persisted: DaemonPersistedState
+    pub widgets: Vec<ActiveWidget>
+    pub staged: Vec<StagedWidget>
+    pub hotkeys: Vec<HotkeyBinding>
+    pub edit_mode: bool
+    pub running: bool
+}
+
+pub fn daemon_engine_new(config: DaemonConfig) -> DaemonEngine needs { std.sys.Fs } {
+    let persisted: DaemonPersistedState = daemon_state_load(config.data_dir.clone())
+    let policy: PolicyEngine = policy_engine_new(persisted.policy_mode, persisted.approved_grants.view_of())
+    DaemonEngine {
+        config: config.clone(),
+        bus: lightitup.sources.topic_bus_new(),
+        policy,
+        js_pool: lightitup.runtime.js_widget_pool_new(),
+        persisted,
+        widgets: [],
+        staged: [],
+        hotkeys: [],
+        edit_mode: false,
+        running: true,
+    }
+}
+
+priv fn find_widget_idx(items: [ActiveWidget], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn json_err(msg: str) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("error", lightitup.protocol.json_str(msg)),
+    ])
+}
+
+priv fn json_get_str_or(obj: lightitup.protocol.JsonValue, key: str, fallback: str) -> str {
+    lightitup.protocol.json_get_str(obj, key) ?? fallback
+}
+
+priv fn json_get_i64_opt(obj: lightitup.protocol.JsonValue, key: str) -> Option<i64> {
+    lightitup.protocol.json_get_i64(obj, key)
+}
+
+priv fn json_get_bool_opt(obj: lightitup.protocol.JsonValue, key: str) -> Option<bool> {
+    lightitup.protocol.json_get_bool(obj, key)
+}
+
+priv fn read_entry_mtime(path: str) -> u64 needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(path)?) } catch { e => .Err(e) }
+    match st_res {
+        .Ok(st) => st.modified.ns.to_u64(),
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn merge_theme_object(base: lightitup.protocol.JsonValue, patch: lightitup.protocol.JsonValue) -> lightitup.protocol.JsonValue {
+    let out: lightitup.protocol.JsonValue = base.clone()
+    if lightitup.protocol.json_as_object(patch) is .Some(entries) {
+        let i: u64 = 0u64
+        while i < entries.len() {
+            lightitup.protocol.json_obj_set(mut out, entries[i].0.clone(), entries[i].1.clone())
+            i = i + 1u64
+        }
+    }
+    move out
+}
+
+priv fn collect_sources_for_manifest(
+    mut engine: DaemonEngine,
+    m: lightitup.protocol.WidgetManifest,
+    dir: str,
+) -> Vec<(str, lightitup.protocol.JsonValue)> needs { std.sys.Fs, http.Client, lightitup.sources.SourcesHostAbi } {
+    let out: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < m.sources.len() {
+        let spec: lightitup.protocol.SourceSpec = m.sources[i].clone()
+        let topic: str = lightitup.protocol.source_topic_name(spec.clone())
+        if engine.bus.get_data(topic.clone()) is .Some(cached) {
+            out.push((topic, move cached))
+            i = i + 1u64
+            continue
+        }
+        if engine.policy.check_source(m.id.clone(), dir.clone(), m.clone(), spec.clone()) is .Ok(_) {
+            let env: lightitup.protocol.TopicEnvelope = match spec {
+                lightitup.protocol.SourceSpec.Builtin { topic: bt, .. } => lightitup.sources.read_builtin_topic(bt),
+                lightitup.protocol.SourceSpec.Fs { path, parser, query, .. } => lightitup.sources.read_fs_source_with_query(topic.clone(), path, parser, query, .Some(dir.clone())),
+                lightitup.protocol.SourceSpec.Shm { name, max_bytes, .. } => lightitup.sources.read_shm_source(topic.clone(), name, max_bytes),
+                lightitup.protocol.SourceSpec.Command { cmd, parser, .. } => lightitup.sources.run_command_source(topic.clone(), cmd.view_of(), parser, .Some(dir.clone()), 5000u64),
+                lightitup.protocol.SourceSpec.Http { url, method, headers, parser, .. } => lightitup.sources.fetch_http_source_with_vault(topic.clone(), url, method, headers.view_of(), parser, .None),
+                _ => lightitup.protocol.TopicEnvelope {
+                    topic: topic.clone(),
+                    status: lightitup.protocol.SourceStatus.Pending,
+                    updated_at_ms: 0i64,
+                    latency_ms: 0u64,
+                    data: lightitup.protocol.json_null(),
+                    error: .None,
+                },
+            }
+            if env.status == lightitup.protocol.SourceStatus.Ok {
+                out.push((topic.clone(), env.data.clone()))
+                engine.bus.publish(env)
+            }
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn render_manifest_tree(
+    manifest: lightitup.protocol.WidgetManifest,
+    dir: str,
+    entry_src: str,
+    sources: [(str, lightitup.protocol.JsonValue)],
+    theme: lightitup.protocol.JsonValue,
+    state: lightitup.runtime.JsWidgetState,
+) -> Result<(lightitup.protocol.WidgetNode, lightitup.runtime.JsWidgetState, Vec<str>), str> needs { std.sys.Clock, lightitup.runtime.ProcHostAbi } {
+    match manifest.runtime {
+        lightitup.protocol.RuntimeKind.Js => {
+            let cfg: lightitup.runtime.JsRenderConfig = lightitup.runtime.JsRenderConfig {
+                entry_name: manifest.entry.clone(),
+                timeout_ms: 1500u64,
+                memory_limit_bytes: 33_554_432u64,
+            }
+            let tx: str = match lightitup.runtime.transpile_tsx(entry_src, manifest.entry.clone()) {
+                .Ok(s) => move s,
+                .Err(e) => return .Err(e),
+            }
+            match lightitup.runtime.render_pretranspiled_js_widget_stateful(tx, sources, theme, lightitup.protocol.json_empty_object(), state, cfg) {
+                .Ok(out) => .Ok((move out.tree, move out.state, move out.console_logs)),
+                .Err(e) => .Err(e),
+            }
+        },
+        lightitup.protocol.RuntimeKind.Declarative => {
+            match lightitup.runtime.render_declarative_widget(entry_src, manifest.entry.clone(), sources, theme, lightitup.protocol.json_empty_object()) {
+                .Ok(tree) => .Ok((move tree, state.clone(), [])),
+                .Err(e) => .Err(e),
+            }
+        },
+        lightitup.protocol.RuntimeKind.Process => {
+            let rect: lightitup.protocol.Rect = lightitup.protocol.Rect { x: 0i32, y: 0i32, width: manifest.window.width.to_i32(), height: manifest.window.height.to_i32() }
+            match lightitup.runtime.render_process_widget(manifest.id.clone(), manifest.entry.clone(), .Some(dir.clone()), sources, lightitup.protocol.json_empty_object(), rect, 3000u64) {
+                .Ok(tree) => .Ok((move tree, state.clone(), [])),
+                .Err(e) => .Err(e),
+            }
+        },
+        lightitup.protocol.RuntimeKind.Webview => {
+            let box_n: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+            box_n.kind = lightitup.protocol.NodeKind.Text
+            box_n.text = .Some("WebView widget: ${manifest.name}")
+            .Ok((move box_n, state.clone(), []))
+        },
+    }
+}
+
+priv fn widget_summary_json(w: ActiveWidget) -> lightitup.protocol.JsonValue {
+    let groups_j: Vec<lightitup.protocol.JsonValue> = []
+    let gi: u64 = 0u64
+    while gi < w.manifest.groups.len() {
+        groups_j.push(lightitup.protocol.json_str(w.manifest.groups[gi].clone()))
+        gi = gi + 1u64
+    }
+    lightitup.protocol.json_object([
+        ("id", lightitup.protocol.json_str(w.id.clone())),
+        ("name", lightitup.protocol.json_str(w.manifest.name.clone())),
+        ("version", lightitup.protocol.json_str(w.manifest.version.clone())),
+        ("runtime", lightitup.protocol.json_str(lightitup.protocol.runtime_kind_to_str(w.manifest.runtime))),
+        ("dir", lightitup.protocol.json_str(w.dir.clone())),
+        ("rect", lightitup.protocol.rect_to_json(w.rect)),
+        ("layer", lightitup.protocol.json_str(lightitup.protocol.window_layer_to_str(w.layer))),
+        ("clickThrough", lightitup.protocol.json_str(lightitup.protocol.click_through_to_str(w.click_through))),
+        ("backdrop", lightitup.protocol.json_str(lightitup.protocol.backdrop_to_str(w.backdrop))),
+        ("scale", lightitup.protocol.json_float(w.scale.to_f64())),
+        ("locked", lightitup.protocol.json_bool(w.locked)),
+        ("visible", lightitup.protocol.json_bool(w.visible)),
+        ("groups", lightitup.protocol.json_array(move groups_j)),
+        ("revision", lightitup.protocol.json_int(w.next_rev.to_i64())),
+    ])
+}
+
+priv fn sync_persisted(mut engine: DaemonEngine) needs { std.sys.Fs } {
+    engine.persisted.policy_mode = engine.policy.mode
+    engine.persisted.approved_grants = engine.policy.export_grants()
+    let pw: Vec<PersistedWidget> = []
+    let i: u64 = 0u64
+    while i < engine.widgets.len() {
+        let w: ActiveWidget = engine.widgets[i].clone()
+        pw.push(PersistedWidget {
+            id: w.id,
+            dir: w.dir,
+            x: w.rect.x,
+            y: w.rect.y,
+            layer: w.layer,
+            click_through: w.click_through,
+            backdrop: w.backdrop,
+            scale: w.scale,
+            locked: w.locked,
+            persisted_state: w.js_state.persisted,
+        })
+        i = i + 1u64
+    }
+    engine.persisted.widgets = move pw
+    let _ = daemon_state_save(engine.persisted.clone(), engine.config.data_dir.clone())
+}
+
+pub fn DaemonEngine.upsert_widget(
+    mut engine: DaemonEngine,
+    dir: str,
+) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    let man_opt: Option<str> = try std.sys.Fs.read_text("${dir}/widget.toml")
+    let man_raw: str = match man_opt {
+        .Some(s) => s,
+        .None => return .Err("missing `widget.toml` in `${dir}`"),
+    }
+    let manifest: lightitup.protocol.WidgetManifest = match lightitup.protocol.manifest_from_toml_str(man_raw.clone()) {
+        .Ok(m) => move m,
+        .Err(e) => return .Err("invalid manifest: ${lightitup.protocol.protocol_error_message(e)}"),
+    }
+    let entry_path: str = "${dir}/${manifest.entry}"
+    let src_opt: Option<str> = try std.sys.Fs.read_text(entry_path.clone())
+    let entry_src: str = match src_opt {
+        .Some(s) => s,
+        .None => return .Err("missing entry file `${entry_path}`"),
+    }
+    let monitors: Vec<lightitup.protocol.MonitorInfo> = lightitup.win.list_monitors()
+    let rect: lightitup.protocol.Rect = if monitors.len() > 0u64 {
+        lightitup.win.resolve_widget_rect(manifest.window.clone(), manifest.window.width.to_i32(), manifest.window.height.to_i32(), monitors.view_of())
+    } else {
+        lightitup.protocol.Rect { x: 24i32, y: 24i32, width: manifest.window.width.to_i32(), height: manifest.window.height.to_i32() }
+    }
+    let sources: Vec<(str, lightitup.protocol.JsonValue)> = collect_sources_for_manifest(mut engine, manifest.clone(), dir.clone())
+    let mtime: u64 = read_entry_mtime(entry_path)
+    let now_ms: i64 = lightitup.sources.now_unix_ms()
+
+    let existing_opt: Option<u64> = find_widget_idx(engine.widgets.view_of(), manifest.id.clone())
+    let prev_state: lightitup.runtime.JsWidgetState = match existing_opt {
+        .Some(idx) => engine.widgets[idx].js_state.clone(),
+        .None => lightitup.runtime.js_widget_state_default(),
+    }
+    let render_res: Result<(lightitup.protocol.WidgetNode, lightitup.runtime.JsWidgetState, Vec<str>), str> = render_manifest_tree(
+        manifest.clone(),
+        dir.clone(),
+        entry_src.clone(),
+        sources.view_of(),
+        engine.persisted.theme.clone(),
+        prev_state,
+    )
+    let (tree, next_state, _logs): (lightitup.protocol.WidgetNode, lightitup.runtime.JsWidgetState, Vec<str>) = match move render_res {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e),
+    }
+
+    let summary: lightitup.protocol.JsonValue = match existing_opt {
+        .Some(idx) => {
+            let w: ActiveWidget = engine.widgets[idx].clone()
+            let rev: u64 = w.next_rev + 1u64
+            let snap: WidgetRevision = WidgetRevision {
+                revision: w.next_rev,
+                saved_at_ms: now_ms,
+                manifest_toml: w.manifest_toml.clone(),
+                entry_source: w.entry_source.clone(),
+                x: w.rect.x,
+                y: w.rect.y,
+                layer: w.layer,
+                click_through: w.click_through,
+                backdrop: w.backdrop,
+            }
+            engine.widgets[idx].revisions.push(move snap)
+            if engine.widgets[idx].revisions.len() > MAX_REVISIONS_PER_WIDGET {
+                let _ = (try engine.widgets[idx].revisions.remove(0u64)).ok()
+            }
+            engine.widgets[idx].dir = dir.clone()
+            engine.widgets[idx].manifest = manifest
+            engine.widgets[idx].entry_source = entry_src
+            engine.widgets[idx].manifest_toml = man_raw
+            engine.widgets[idx].rect = rect
+            engine.widgets[idx].js_state = next_state
+            engine.widgets[idx].last_tree = .Some(move tree)
+            engine.widgets[idx].last_mtime_ns = mtime
+            engine.widgets[idx].next_rev = rev
+            widget_summary_json(engine.widgets[idx].clone())
+        },
+        .None => {
+            let nw: ActiveWidget = ActiveWidget {
+                id: manifest.id.clone(),
+                dir: dir.clone(),
+                layer: manifest.window.layer,
+                click_through: manifest.window.click_through,
+                backdrop: manifest.window.backdrop,
+                manifest,
+                entry_source: entry_src,
+                manifest_toml: man_raw,
+                rect,
+                scale: 1.0f32,
+                locked: false,
+                visible: true,
+                js_state: next_state,
+                last_tree: .Some(move tree),
+                last_mtime_ns: mtime,
+                revisions: [],
+                next_rev: 1u64,
+            }
+            let s: lightitup.protocol.JsonValue = widget_summary_json(nw.clone())
+            engine.widgets.push(move nw)
+            move s
+        },
+    }
+    sync_persisted(mut engine)
+    .Ok(move summary)
+}
+
+pub fn DaemonEngine.render_dir_png(
+    mut engine: DaemonEngine,
+    dir: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    let man_opt: Option<str> = try std.sys.Fs.read_text("${dir}/widget.toml")
+    let man_raw: str = match man_opt {
+        .Some(s) => s,
+        .None => return .Err("missing `widget.toml` in `${dir}`"),
+    }
+    let manifest: lightitup.protocol.WidgetManifest = match lightitup.protocol.manifest_from_toml_str(man_raw) {
+        .Ok(m) => move m,
+        .Err(e) => return .Err("invalid manifest: ${lightitup.protocol.protocol_error_message(e)}"),
+    }
+    let src_opt: Option<str> = try std.sys.Fs.read_text("${dir}/${manifest.entry}")
+    let entry_src: str = match src_opt {
+        .Some(s) => s,
+        .None => return .Err("missing entry file `${dir}/${manifest.entry}`"),
+    }
+    let sources: Vec<(str, lightitup.protocol.JsonValue)> = collect_sources_for_manifest(mut engine, manifest.clone(), dir.clone())
+    let (tree, _, _): (lightitup.protocol.WidgetNode, lightitup.runtime.JsWidgetState, Vec<str>) = match render_manifest_tree(
+        manifest.clone(), dir, entry_src, sources.view_of(), engine.persisted.theme.clone(), lightitup.runtime.js_widget_state_default(),
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e),
+    }
+    let w: u32 = if manifest.window.width > 0.0f32 { manifest.window.width.to_u32() } else { 280u32 }
+    let h: u32 = if manifest.window.height > 0.0f32 { manifest.window.height.to_u32() } else { 120u32 }
+    match lightitup.render.render_widget_to_png(tree, w, h, lightitup.render.interaction_state_default()) {
+        .Ok((png, _, _)) => .Ok(move png),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn DaemonEngine.render_example_png(
+    mut engine: DaemonEngine,
+    ex_id: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    engine.render_dir_png("examples/${ex_id}")
+}
+
+pub fn DaemonEngine.render_widget_live_png(
+    mut engine: DaemonEngine,
+    wid: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    match find_widget_idx(engine.widgets.view_of(), wid.clone()) {
+        .Some(idx) => {
+            let w: ActiveWidget = engine.widgets[idx].clone()
+            match w.last_tree {
+                .Some(tree) => {
+                    let pw: u32 = if w.rect.width > 0i32 { w.rect.width.to_u32() } else { 280u32 }
+                    let ph: u32 = if w.rect.height > 0i32 { w.rect.height.to_u32() } else { 120u32 }
+                    match lightitup.render.render_widget_to_png(tree, pw, ph, lightitup.render.interaction_state_default()) {
+                        .Ok((png, _, _)) => .Ok(move png),
+                        .Err(e) => .Err(e),
+                    }
+                },
+                .None => engine.render_dir_png(w.dir),
+            }
+        },
+        .None => .Err("widget `${wid}` not found"),
+    }
+}
+
+/// Checks active widget entry files for mtime changes (portable HMR polling).
+pub fn DaemonEngine.poll_hmr(mut engine: DaemonEngine) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    let reloaded: Vec<str> = []
+    let dirs: Vec<(str, str, u64)> = []
+    let i: u64 = 0u64
+    while i < engine.widgets.len() {
+        dirs.push((engine.widgets[i].id.clone(), engine.widgets[i].dir.clone(), engine.widgets[i].last_mtime_ns))
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < dirs.len() {
+        if find_widget_idx(engine.widgets.view_of(), dirs[j].0.clone()) is .Some(idx) {
+            let ep: str = "${dirs[j].1}/${engine.widgets[idx].manifest.entry}"
+            let cur_mt: u64 = read_entry_mtime(ep)
+            if cur_mt > 0u64 && cur_mt != dirs[j].2 {
+                if engine.upsert_widget(dirs[j].1.clone()) is .Ok(_) {
+                    reloaded.push(dirs[j].0.clone())
+                }
+            }
+        }
+        j = j + 1u64
+    }
+    move reloaded
+}
+
+/// Dispatches all 28 LightItUp daemon JSON-RPC methods.
+pub fn DaemonEngine.rpc_dispatch(
+    mut engine: DaemonEngine,
+    method: str,
+    params: lightitup.protocol.JsonValue,
+) -> lightitup.protocol.JsonValue needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    if method == "daemon.status" {
+        return lightitup.protocol.json_object([
+            ("running", lightitup.protocol.json_bool(engine.running)),
+            ("pipe", lightitup.protocol.json_str(engine.config.pipe_name.clone())),
+            ("dataDir", lightitup.protocol.json_str(engine.config.data_dir.clone())),
+            ("widgetCount", lightitup.protocol.json_int(engine.widgets.len().to_i64())),
+            ("stagedCount", lightitup.protocol.json_int(engine.staged.len().to_i64())),
+            ("policyMode", lightitup.protocol.json_str(policy_mode_to_str(engine.policy.mode))),
+            ("editMode", lightitup.protocol.json_bool(engine.edit_mode)),
+            ("backend", lightitup.protocol.json_str("blood-psychoscript")),
+        ])
+    }
+    if method == "daemon.stop" {
+        engine.running = false
+        sync_persisted(mut engine)
+        return lightitup.protocol.json_object([("stopping", lightitup.protocol.json_bool(true))])
+    }
+    if method == "daemon.edit_mode" {
+        let next: bool = json_get_bool_opt(params, "enabled") ?? !engine.edit_mode
+        engine.edit_mode = next
+        return lightitup.protocol.json_object([("editMode", lightitup.protocol.json_bool(engine.edit_mode))])
+    }
+    if method == "widget.list" {
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let i: u64 = 0u64
+        while i < engine.widgets.len() {
+            arr.push(widget_summary_json(engine.widgets[i].clone()))
+            i = i + 1u64
+        }
+        return lightitup.protocol.json_array(move arr)
+    }
+    if method == "widget.upsert" {
+        let dir: str = json_get_str_or(params, "dir", "")
+        if dir.len() == 0u64 { return json_err("widget.upsert requires `dir`") }
+        return match engine.upsert_widget(dir) { .Ok(v) => move v, .Err(e) => json_err(e) }
+    }
+    if method == "widget.stage" {
+        let dir: str = json_get_str_or(params, "dir", "")
+        let man_opt: Option<str> = try std.sys.Fs.read_text("${dir}/widget.toml")
+        let man_raw: str = match man_opt { .Some(s) => s, .None => return json_err("missing `widget.toml` in `${dir}`") }
+        let man: lightitup.protocol.WidgetManifest = match lightitup.protocol.manifest_from_toml_str(man_raw) {
+            .Ok(m) => move m,
+            .Err(e) => return json_err("invalid manifest: ${lightitup.protocol.protocol_error_message(e)}"),
+        }
+        engine.staged.push(StagedWidget { id: man.id.clone(), dir: dir.clone() })
+        return lightitup.protocol.json_object([
+            ("staged", lightitup.protocol.json_bool(true)),
+            ("id", lightitup.protocol.json_str(man.id)),
+            ("dir", lightitup.protocol.json_str(dir)),
+        ])
+    }
+    if method == "widget.promote" {
+        let id: str = json_get_str_or(params, "id", "")
+        let dir_opt: Option<str> = .None
+        let kept: Vec<StagedWidget> = []
+        let i: u64 = 0u64
+        while i < engine.staged.len() {
+            if engine.staged[i].id == id { dir_opt = .Some(engine.staged[i].dir.clone()) }
+            else { kept.push(engine.staged[i].clone()) }
+            i = i + 1u64
+        }
+        engine.staged = move kept
+        return match dir_opt {
+            .Some(d) => match engine.upsert_widget(d) { .Ok(v) => move v, .Err(e) => json_err(e) },
+            .None => json_err("no staged widget `${id}`"),
+        }
+    }
+    if method == "widget.move" {
+        let id: str = json_get_str_or(params, "id", "")
+        return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
+            .Some(idx) => {
+                if json_get_i64_opt(params, "x") is .Some(xv) { engine.widgets[idx].rect.x = xv.to_i32() }
+                if json_get_i64_opt(params, "y") is .Some(yv) { engine.widgets[idx].rect.y = yv.to_i32() }
+                if json_get_i64_opt(params, "width") is .Some(wv) { engine.widgets[idx].rect.width = wv.to_i32() }
+                if json_get_i64_opt(params, "height") is .Some(hv) { engine.widgets[idx].rect.height = hv.to_i32() }
+                if lightitup.protocol.json_get_str(params, "layer") is .Some(ls) {
+                    if lightitup.protocol.window_layer_from_str(ls) is .Ok(l) { engine.widgets[idx].layer = l }
+                }
+                if lightitup.protocol.json_get_str(params, "clickThrough") is .Some(cs) {
+                    if lightitup.protocol.click_through_from_str(cs) is .Ok(c) { engine.widgets[idx].click_through = c }
+                }
+                sync_persisted(mut engine)
+                widget_summary_json(engine.widgets[idx].clone())
+            },
+            .None => json_err("widget `${id}` not found"),
+        }
+    }
+    if method == "widget.reload" {
+        let id: str = json_get_str_or(params, "id", "")
+        return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
+            .Some(idx) => {
+                let d: str = engine.widgets[idx].dir.clone()
+                match engine.upsert_widget(d) { .Ok(v) => move v, .Err(e) => json_err(e) }
+            },
+            .None => json_err("widget `${id}` not found"),
+        }
+    }
+    if method == "widget.rollback" {
+        let id: str = json_get_str_or(params, "id", "")
+        return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
+            .Some(idx) => {
+                if engine.widgets[idx].revisions.len() == 0u64 {
+                    return json_err("no previous revision available for `${id}`")
+                }
+                let last_i: u64 = engine.widgets[idx].revisions.len() - 1u64
+                let rev: WidgetRevision = engine.widgets[idx].revisions[last_i].clone()
+                let _ = (try engine.widgets[idx].revisions.remove(last_i)).ok()
+                engine.widgets[idx].manifest_toml = rev.manifest_toml
+                engine.widgets[idx].entry_source = rev.entry_source
+                engine.widgets[idx].rect.x = rev.x
+                engine.widgets[idx].rect.y = rev.y
+                engine.widgets[idx].layer = rev.layer
+                engine.widgets[idx].click_through = rev.click_through
+                engine.widgets[idx].backdrop = rev.backdrop
+                sync_persisted(mut engine)
+                widget_summary_json(engine.widgets[idx].clone())
+            },
+            .None => json_err("widget `${id}` not found"),
+        }
+    }
+    if method == "widget.remove" {
+        let id: str = json_get_str_or(params, "id", "")
+        return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
+            .Some(idx) => {
+                let _ = (try engine.widgets.remove(idx)).ok()
+                engine.js_pool.evict(id.clone())
+                sync_persisted(mut engine)
+                lightitup.protocol.json_object([
+                    ("removed", lightitup.protocol.json_bool(true)),
+                    ("id", lightitup.protocol.json_str(id)),
+                ])
+            },
+            .None => json_err("widget `${id}` not found"),
+        }
+    }
+    if method == "widget.inspect" {
+        let id: str = json_get_str_or(params, "id", "")
+        return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
+            .Some(idx) => {
+                let w: ActiveWidget = engine.widgets[idx].clone()
+                let png_b64: lightitup.protocol.JsonValue = match engine.render_widget_live_png(id) {
+                    .Ok(png) => lightitup.protocol.json_str(lightitup.protocol.encode_b64(png.view_of())),
+                    .Err(_) => lightitup.protocol.json_null(),
+                }
+                lightitup.protocol.json_object([
+                    ("widget", widget_summary_json(w)),
+                    ("screenshotBase64", move png_b64),
+                ])
+            },
+            .None => json_err("widget `${id}` not found"),
+        }
+    }
+    if method == "widget.action" {
+        let id: str = json_get_str_or(params.clone(), "id", "")
+        let action_id: str = json_get_str_or(params.clone(), "action", "")
+        let args: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params, "args") ?? lightitup.protocol.json_empty_object()
+        return match find_widget_idx(engine.widgets.view_of(), id.clone()) {
+            .Some(idx) => {
+                let w: ActiveWidget = engine.widgets[idx].clone()
+                let ai: u64 = 0u64
+                while ai < w.manifest.actions.len() {
+                    if w.manifest.actions[ai].id == action_id {
+                        let spec: lightitup.protocol.ActionSpec = w.manifest.actions[ai].clone()
+                        if engine.policy.check_action(w.id.clone(), w.dir.clone(), w.manifest.clone(), spec.clone()) is .Err(pe) {
+                            return json_err(pe)
+                        }
+                        return match lightitup.sources.execute_action(spec, args, .Some(w.dir), .None) {
+                            .Ok(v) => move v,
+                            .Err(e) => json_err(e),
+                        }
+                    }
+                    ai = ai + 1u64
+                }
+                json_err("action `${action_id}` not declared on widget `${id}`")
+            },
+            .None => json_err("widget `${id}` not found"),
+        }
+    }
+    if method == "theme.get" {
+        return engine.persisted.theme.clone()
+    }
+    if method == "theme.set" {
+        engine.persisted.theme = merge_theme_object(engine.persisted.theme.clone(), params)
+        sync_persisted(mut engine)
+        return engine.persisted.theme.clone()
+    }
+    if method == "sensor.mock" {
+        let topic: str = json_get_str_or(params.clone(), "topic", "")
+        if topic.len() == 0u64 { return json_err("sensor.mock requires `topic`") }
+        let clear: bool = json_get_bool_opt(params.clone(), "clear") ?? false
+        if clear {
+            engine.bus.clear_mock(topic.clone())
+        } else {
+            let data: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params, "data") ?? lightitup.protocol.json_null()
+            engine.bus.set_mock(topic.clone(), data)
+        }
+        return lightitup.protocol.json_object([
+            ("topic", lightitup.protocol.json_str(topic)),
+            ("cleared", lightitup.protocol.json_bool(clear)),
+        ])
+    }
+    if method == "data.push" {
+        let topic: str = json_get_str_or(params, "topic", "")
+        if topic.len() == 0u64 { return json_err("data.push requires `topic`") }
+        let data: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params, "data") ?? lightitup.protocol.json_null()
+        let ttl_ms: Option<u64> = lightitup.protocol.json_get_u64(params, "ttlMs")
+        let now_ms: i64 = lightitup.sources.now_unix_ms()
+        let env: lightitup.protocol.TopicEnvelope = lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Ok,
+            updated_at_ms: now_ms,
+            latency_ms: 0u64,
+            data,
+            error: .None,
+        }
+        engine.bus.publish_with_ttl(env, ttl_ms, now_ms)
+        return lightitup.protocol.json_object([
+            ("pushed", lightitup.protocol.json_bool(true)),
+            ("topic", lightitup.protocol.json_str(topic)),
+        ])
+    }
+    if method == "group.list" {
+        let groups: Vec<(str, Vec<str>)> = []
+        let wi: u64 = 0u64
+        while wi < engine.widgets.len() {
+            let gi: u64 = 0u64
+            while gi < engine.widgets[wi].manifest.groups.len() {
+                let g: str = engine.widgets[wi].manifest.groups[gi].clone()
+                let found: bool = false
+                let k: u64 = 0u64
+                while k < groups.len() {
+                    if groups[k].0 == g { groups[k].1.push(engine.widgets[wi].id.clone()); found = true; break }
+                    k = k + 1u64
+                }
+                if !found { groups.push((g, [engine.widgets[wi].id.clone()])) }
+                gi = gi + 1u64
+            }
+            wi = wi + 1u64
+        }
+        let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+        let k: u64 = 0u64
+        while k < groups.len() {
+            let arr: Vec<lightitup.protocol.JsonValue> = []
+            let j: u64 = 0u64
+            while j < groups[k].1.len() { arr.push(lightitup.protocol.json_str(groups[k].1[j].clone())); j = j + 1u64 }
+            entries.push((groups[k].0.clone(), lightitup.protocol.json_array(move arr)))
+            k = k + 1u64
+        }
+        return lightitup.protocol.json_object(move entries)
+    }
+    if method == "group.show" || method == "group.hide" || method == "group.toggle" {
+        let group: str = json_get_str_or(params, "group", "")
+        let affected: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < engine.widgets.len() {
+            let in_g: bool = false
+            let gi: u64 = 0u64
+            while gi < engine.widgets[wi].manifest.groups.len() {
+                if engine.widgets[wi].manifest.groups[gi] == group { in_g = true; break }
+                gi = gi + 1u64
+            }
+            if in_g {
+                engine.widgets[wi].visible = if method == "group.show" { true }
+                    else if method == "group.hide" { false }
+                    else { !engine.widgets[wi].visible }
+                affected = affected + 1u64
+            }
+            wi = wi + 1u64
+        }
+        return lightitup.protocol.json_object([
+            ("group", lightitup.protocol.json_str(group)),
+            ("affected", lightitup.protocol.json_int(affected.to_i64())),
+        ])
+    }
+    if method == "group.reload" {
+        let group: str = json_get_str_or(params, "group", "")
+        let dirs: Vec<str> = []
+        let wi: u64 = 0u64
+        while wi < engine.widgets.len() {
+            let gi: u64 = 0u64
+            while gi < engine.widgets[wi].manifest.groups.len() {
+                if engine.widgets[wi].manifest.groups[gi] == group {
+                    dirs.push(engine.widgets[wi].dir.clone())
+                    break
+                }
+                gi = gi + 1u64
+            }
+            wi = wi + 1u64
+        }
+        let reloaded: u64 = 0u64
+        let di: u64 = 0u64
+        while di < dirs.len() {
+            if engine.upsert_widget(dirs[di].clone()) is .Ok(_) { reloaded = reloaded + 1u64 }
+            di = di + 1u64
+        }
+        return lightitup.protocol.json_object([
+            ("group", lightitup.protocol.json_str(group)),
+            ("reloaded", lightitup.protocol.json_int(reloaded.to_i64())),
+        ])
+    }
+    if method == "policy.get" {
+        return lightitup.protocol.json_object([
+            ("mode", lightitup.protocol.json_str(policy_mode_to_str(engine.policy.mode))),
+            ("grants", engine.policy.grants_to_json()),
+        ])
+    }
+    if method == "policy.set" {
+        let mode_s: str = json_get_str_or(params, "mode", "")
+        return match policy_mode_from_str(mode_s) {
+            .Ok(m) => {
+                engine.policy.mode = m
+                sync_persisted(mut engine)
+                lightitup.protocol.json_object([("mode", lightitup.protocol.json_str(policy_mode_to_str(m)))])
+            },
+            .Err(e) => json_err(e),
+        }
+    }
+    if method == "policy.approve" {
+        let id: str = json_get_str_or(params.clone(), "id", "")
+        let cap: str = json_get_str_or(params, "capability", "")
+        if id.len() == 0u64 || cap.len() == 0u64 { return json_err("policy.approve requires `id` and `capability`") }
+        engine.policy.approve(id.clone(), cap.clone())
+        sync_persisted(mut engine)
+        return lightitup.protocol.json_object([
+            ("approved", lightitup.protocol.json_bool(true)),
+            ("id", lightitup.protocol.json_str(id)),
+            ("capability", lightitup.protocol.json_str(cap)),
+        ])
+    }
+    if method == "hotkey.register" {
+        let chord: str = json_get_str_or(params.clone(), "chord", "")
+        let command: str = json_get_str_or(params, "command", "")
+        if chord.len() == 0u64 || command.len() == 0u64 { return json_err("hotkey.register requires `chord` and `command`") }
+        let updated: bool = false
+        let i: u64 = 0u64
+        while i < engine.hotkeys.len() {
+            if engine.hotkeys[i].chord == chord { engine.hotkeys[i].command = command.clone(); updated = true; break }
+            i = i + 1u64
+        }
+        if !updated { engine.hotkeys.push(HotkeyBinding { chord: chord.clone(), command: command.clone() }) }
+        return lightitup.protocol.json_object([
+            ("registered", lightitup.protocol.json_bool(true)),
+            ("chord", lightitup.protocol.json_str(chord)),
+            ("command", lightitup.protocol.json_str(command)),
+        ])
+    }
+    if method == "hotkey.unregister" {
+        let chord: str = json_get_str_or(params, "chord", "")
+        let kept: Vec<HotkeyBinding> = []
+        let removed: bool = false
+        let i: u64 = 0u64
+        while i < engine.hotkeys.len() {
+            if engine.hotkeys[i].chord == chord { removed = true }
+            else { kept.push(engine.hotkeys[i].clone()) }
+            i = i + 1u64
+        }
+        engine.hotkeys = move kept
+        return lightitup.protocol.json_object([
+            ("unregistered", lightitup.protocol.json_bool(removed)),
+            ("chord", lightitup.protocol.json_str(chord)),
+        ])
+    }
+    if method == "hotkey.list" {
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let i: u64 = 0u64
+        while i < engine.hotkeys.len() {
+            arr.push(lightitup.protocol.json_object([
+                ("chord", lightitup.protocol.json_str(engine.hotkeys[i].chord.clone())),
+                ("command", lightitup.protocol.json_str(engine.hotkeys[i].command.clone())),
+            ]))
+            i = i + 1u64
+        }
+        return lightitup.protocol.json_array(move arr)
+    }
+    json_err("unknown daemon RPC method `${method}`")
+}
+
+pub fn DaemonEngine.rpc_handle_request(
+    mut engine: DaemonEngine,
+    req: lightitup.protocol.RpcRequest,
+) -> lightitup.protocol.RpcResponse needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi } {
+    let res: lightitup.protocol.JsonValue = engine.rpc_dispatch(req.method, req.params)
+    match lightitup.protocol.json_obj_get(res.clone(), "error") {
+        .Some(ev) => match lightitup.protocol.json_as_str(ev) {
+            .Some(msg) => lightitup.protocol.rpc_response_err(req.id, msg),
+            .None => lightitup.protocol.rpc_response_ok(req.id, move res),
+        },
+        .None => lightitup.protocol.rpc_response_ok(req.id, move res),
+    }
+}
+
+/// Runs the blocking IPC server loop until `daemon.stop` sets `engine.running = false`.
+pub fn run_daemon_ipc_loop(
+    mut engine: DaemonEngine,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.render.RenderHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, IpcHostAbi } {
+    let path_b: Vec<u8> = std.bytes.of_str(engine.config.pipe_name.clone())
+    let server: i64 = IpcHostAbi.liup_ipc_listen(path_b.view_of())
+    if server < 0i64 {
+        return .Err("failed to bind daemon IPC at `${engine.config.pipe_name}` (code ${server})")
+    }
+    let req_buf: Vec<u8> = std.Vec.zeroed_u8(1_048_576u64)
+    while engine.running {
+        let conn: i64 = IpcHostAbi.liup_ipc_accept(server, 250u64)
+        if conn > 0i64 {
+            let n: i64 = IpcHostAbi.liup_ipc_read_line(conn, mut req_buf, 5000u64)
+            if n > 0i64 {
+                let raw_line: str = std.text.from_utf8_lossy(req_buf[0u64..n.to_u64()])
+                let resp: lightitup.protocol.RpcResponse = match lightitup.protocol.json_parse(raw_line) {
+                    .Ok(jv) => match lightitup.protocol.rpc_request_from_json(jv) {
+                        .Ok(req) => engine.rpc_handle_request(req),
+                        .Err(e) => lightitup.protocol.rpc_response_err(0u64, e),
+                    },
+                    .Err(e) => lightitup.protocol.rpc_response_err(0u64, "invalid JSON-RPC: ${e}"),
+                }
+                let out_line: str = "${lightitup.protocol.json_encode(lightitup.protocol.rpc_response_to_json(resp))}\n"
+                let out_b: Vec<u8> = std.bytes.of_str(out_line)
+                let _ = IpcHostAbi.liup_ipc_write_all(conn, out_b.view_of())
+            }
+            IpcHostAbi.liup_ipc_close(conn, [])
+        } else {
+            let _ = engine.poll_hmr()
+        }
+    }
+    IpcHostAbi.liup_ipc_close(server, path_b.view_of())
+    .Ok(())
+}

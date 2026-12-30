@@ -1,0 +1,313 @@
+/// Bidirectional custom action execution (`builtin`, `fs`, `http`, `command`, `emit`, `process`)
+/// mirroring `crates/lightitup-sources/src/actions.rs` with single-pass `{{param}}` substitution.
+namespace lightitup.sources
+
+pub struct BuiltinActionSchema {
+    pub op: str
+    pub description: str
+    pub params: str
+}
+
+/// All 16 built-in desktop action schemas.
+pub fn builtin_action_schemas() -> Vec<BuiltinActionSchema> {
+    [
+        BuiltinActionSchema { op: "audio.set_volume", description: "Set master output volume", params: "{ volume: number (0..100) }" },
+        BuiltinActionSchema { op: "audio.adjust_volume", description: "Adjust master output volume by delta", params: "{ delta?: number }" },
+        BuiltinActionSchema { op: "audio.toggle_mute", description: "Toggle master output mute state", params: "{}" },
+        BuiltinActionSchema { op: "display.set_brightness", description: "Set primary monitor brightness percentage", params: "{ percent: integer (0..100) }" },
+        BuiltinActionSchema { op: "display.adjust_brightness", description: "Adjust monitor brightness by delta", params: "{ delta?: integer }" },
+        BuiltinActionSchema { op: "os.wifi_toggle", description: "Toggle Wi-Fi radio power state", params: "{}" },
+        BuiltinActionSchema { op: "os.wifi_set", description: "Set Wi-Fi radio power state", params: "{ enabled: boolean }" },
+        BuiltinActionSchema { op: "os.bluetooth_toggle", description: "Toggle Bluetooth radio power state", params: "{}" },
+        BuiltinActionSchema { op: "os.bluetooth_set", description: "Set Bluetooth radio power state", params: "{ enabled: boolean }" },
+        BuiltinActionSchema { op: "media.play_pause", description: "Toggle media session play/pause", params: "{}" },
+        BuiltinActionSchema { op: "media.next", description: "Skip to next media track", params: "{}" },
+        BuiltinActionSchema { op: "media.prev", description: "Skip to previous media track", params: "{}" },
+        BuiltinActionSchema { op: "os.clipboard_set", description: "Write UTF-8 text to system clipboard", params: "{ text: string }" },
+        BuiltinActionSchema { op: "os.launch", description: "Launch an application path or URL", params: "{ target: string }" },
+        BuiltinActionSchema { op: "os.empty_recycle_bin", description: "Empty the system Recycle Bin", params: "{}" },
+        BuiltinActionSchema { op: "os.lock", description: "Lock the desktop workstation", params: "{}" },
+    ]
+}
+
+/// Single-pass `{{param}}` interpolation — substituted values are NEVER rescanned.
+pub fn interpolate_params(input: str, args: lightitup.protocol.JsonValue) -> Result<str, str> {
+    if str_find_from(input, "{{", 0u64) is .None {
+        return .Ok(input.clone())
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = std.bytes.of_str(input).len()
+    let pos: u64 = 0u64
+    while pos < total {
+        match str_find_from(input, "{{", pos) {
+            .Some(start) => {
+                out.push_str(src_substr(input, pos, start))
+                let after: u64 = start + 2u64
+                match str_find_from(input, "}}", after) {
+                    .Some(end_idx) => {
+                        let key: str = src_trim(src_substr(input, after, end_idx))
+                        match lightitup.protocol.json_obj_get(args.clone(), key.clone()) {
+                            .Some(val) => {
+                                match lightitup.protocol.json_as_str(val.clone()) {
+                                    .Some(s) => out.push_str(s),
+                                    .None => out.push_str(lightitup.protocol.json_encode(val)),
+                                }
+                            },
+                            .None => return .Err("missing action parameter `{{${key}}}`"),
+                        }
+                        pos = end_idx + 2u64
+                    },
+                    .None => {
+                        out.push_str(src_substr(input, start, total))
+                        return .Ok(out.into_str_lossy())
+                    },
+                }
+            },
+            .None => {
+                out.push_str(src_substr(input, pos, total))
+                break
+            },
+        }
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn has_illegal_ctl(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 || b[i] == 13u8 || b[i] == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn clean_append_text(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 10u8 || ch == 13u8 || ch == 0u8 { out.push_byte(32u8) } else { out.push_byte(ch) }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn execute_builtin_op(op: str, args: lightitup.protocol.JsonValue) -> Result<lightitup.protocol.JsonValue, str> needs { SourcesHostAbi } {
+    let op_b: Vec<u8> = std.bytes.of_str(op)
+    let args_s: str = lightitup.protocol.json_encode(args)
+    let args_b: Vec<u8> = std.bytes.of_str(args_s)
+    let out: Vec<u8> = make_buf(8192u64)
+    let n: i64 = SourcesHostAbi.liup_src_exec_builtin_action(op_b.view_of(), args_b.view_of(), mut out)
+    if n < 0i64 {
+        return .Err("builtin action `${op}` failed or unsupported (code ${n})")
+    }
+    let js: str = std.text.from_utf8_lossy(out[0u64..n.to_u64()])
+    match lightitup.protocol.json_parse(js) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err("invalid builtin action response: ${e}"),
+    }
+}
+
+priv fn str_ends_with_byte(s: str, target: u8) -> bool {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    b.len() > 0u64 && b[b.len() - 1u64] == target
+}
+
+priv fn execute_fs_op(
+    op: str,
+    raw_path: str,
+    args: lightitup.protocol.JsonValue,
+    base_dir: Option<str>,
+) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Fs } {
+    let path: str = resolve_source_path(raw_path, base_dir)
+    if op == "toggle_markdown_task" {
+        let line_num_opt: Option<u64> = match lightitup.protocol.json_obj_get(args, "line") {
+            .Some(v) => match lightitup.protocol.json_as_u64(v.clone()) {
+                .Some(n) => .Some(n),
+                .None => match lightitup.protocol.json_as_str(v) {
+                    .Some(s) => try std.num.parse_u64(s),
+                    .None => .None,
+                },
+            },
+            .None => .None,
+        }
+        let line_num: u64 = match line_num_opt {
+            .Some(n) => n,
+            .None => return .Err("toggle_markdown_task requires 1-based integer `line`"),
+        }
+        if line_num == 0u64 { return .Err("line number must be >= 1") }
+        let content_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let content: str = match content_opt {
+            .Some(c) => c,
+            .None => return .Err("failed to read `${path}`"),
+        }
+        let nl: str = if str_find_from(content, "\r\n", 0u64) is .Some(_) { "\r\n" } else { "\n" }
+        let trailing_nl: bool = str_ends_with_byte(content, 10u8)
+        let lines: Vec<str> = split_lines_src(content)
+        let idx: u64 = line_num - 1u64
+        if idx >= lines.len() {
+            return .Err("line ${line_num} out of bounds in `${path}`")
+        }
+        let (indent, rest): (str, str) = trim_start_bytes(lines[idx].clone())
+        let toggled_opt: Option<(str, bool)> = match strip_prefix_str(rest.clone(), "- [ ] ") {
+            .Some(after) => .Some(("${indent}- [x] ${after}", true)),
+            .None => match strip_prefix_str(rest.clone(), "- [x] ") {
+                .Some(after) => .Some(("${indent}- [ ] ${after}", false)),
+                .None => match strip_prefix_str(rest.clone(), "- [X] ") {
+                    .Some(after) => .Some(("${indent}- [ ] ${after}", false)),
+                    .None => match strip_prefix_str(rest.clone(), "* [ ] ") {
+                        .Some(after) => .Some(("${indent}* [x] ${after}", true)),
+                        .None => match strip_prefix_str(rest.clone(), "* [x] ") {
+                            .Some(after) => .Some(("${indent}* [ ] ${after}", false)),
+                            .None => match strip_prefix_str(rest, "* [X] ") {
+                                .Some(after) => .Some(("${indent}* [ ] ${after}", false)),
+                                .None => .None,
+                            },
+                        },
+                    },
+                },
+            },
+        }
+        let (toggled, now_checked): (str, bool) = match toggled_opt {
+            .Some(pair) => pair,
+            .None => return .Err("line ${line_num} is not a markdown task"),
+        }
+        lines[idx] = toggled
+        let rebuilt: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < lines.len() {
+            if i > 0u64 { rebuilt.push_str(nl) }
+            rebuilt.push_str(lines[i].clone())
+            i = i + 1u64
+        }
+        if trailing_nl && lines.len() > 0u64 { rebuilt.push_str(nl) }
+        let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), rebuilt.into_vec())
+        match w_res {
+            .Ok(_) => {
+                let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                    ("path", lightitup.protocol.json_str(path)),
+                    ("line", lightitup.protocol.json_int(line_num.to_i64())),
+                    ("checked", lightitup.protocol.json_bool(now_checked)),
+                ]
+                .Ok(lightitup.protocol.json_object(move d))
+            },
+            .Err(_) => .Err("failed to write `${path}`"),
+        }
+    } else if op == "append_line" {
+        let text: str = match lightitup.protocol.json_obj_get(args, "text") {
+            .Some(v) => match lightitup.protocol.json_as_str(v) {
+                .Some(s) => s,
+                .None => return .Err("append_line requires string `text`"),
+            },
+            .None => return .Err("append_line requires string `text`"),
+        }
+        let clean: str = clean_append_text(text)
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let prev: str = prev_opt ?? ""
+        let next: str = if prev.len() > 0u64 && !str_ends_with_byte(prev, 10u8) {
+            "${prev}\n${clean}\n"
+        } else {
+            "${prev}${clean}\n"
+        }
+        let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), std.bytes.of_str(next))
+        match w_res {
+            .Ok(_) => {
+                let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                    ("path", lightitup.protocol.json_str(path)),
+                    ("appended", lightitup.protocol.json_str(clean)),
+                ]
+                .Ok(lightitup.protocol.json_object(move d))
+            },
+            .Err(_) => .Err("failed to write `${path}`"),
+        }
+    } else {
+        .Err("unsupported fs action `${op}`")
+    }
+}
+
+pub fn execute_action(
+    spec: lightitup.protocol.ActionSpec,
+    args: lightitup.protocol.JsonValue,
+    base_dir: Option<str>,
+    vault: Option<SecretVault>,
+) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Fs, SourcesHostAbi, http.Client } {
+    match spec.kind.clone() {
+        lightitup.protocol.ActionKind.Builtin { op } => execute_builtin_op(op, args),
+        lightitup.protocol.ActionKind.Fs { op, path } => execute_fs_op(op, path, args, base_dir),
+        lightitup.protocol.ActionKind.Http { url, method, headers, body: _ } => {
+            let final_url: str = match interpolate_params(url, args.clone()) {
+                .Ok(u) => move u,
+                .Err(e) => return .Err(e),
+            }
+            let final_headers: Vec<(str, str)> = []
+            let i: u64 = 0u64
+            while i < headers.len() {
+                match interpolate_params(headers[i].1.clone(), args.clone()) {
+                    .Ok(hv) => final_headers.push((headers[i].0.clone(), move hv)),
+                    .Err(e) => return .Err(e),
+                }
+                i = i + 1u64
+            }
+            let env: lightitup.protocol.TopicEnvelope = fetch_http_source_with_vault(
+                spec.id.clone(),
+                final_url,
+                method,
+                final_headers.view_of(),
+                .Some("auto"),
+                vault,
+            )
+            if env.status == lightitup.protocol.SourceStatus.Ok {
+                .Ok(env.data)
+            } else {
+                .Err(env.error ?? "HTTP action failed")
+            }
+        },
+        lightitup.protocol.ActionKind.Command { argv } => {
+            if argv.len() == 0u64 { return .Err("command action `argv` cannot be empty") }
+            let resolved: Vec<str> = []
+            let i: u64 = 0u64
+            while i < argv.len() {
+                let s: str = match interpolate_params(argv[i].clone(), args.clone()) {
+                    .Ok(v) => move v,
+                    .Err(e) => return .Err(e),
+                }
+                if has_illegal_ctl(s) {
+                    return .Err("command argument contains illegal control character")
+                }
+                resolved.push(move s)
+                i = i + 1u64
+            }
+            match run_argv_raw(resolved.view_of(), base_dir, 5000u64) {
+                .Ok((code, stdout_s, stderr_s)) => {
+                    if code == 0i32 {
+                        let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                            ("exitCode", lightitup.protocol.json_int(code.to_i64())),
+                            ("stdout", lightitup.protocol.json_str(trim_end_ws_src(stdout_s))),
+                        ]
+                        .Ok(lightitup.protocol.json_object(move d))
+                    } else {
+                        .Err("command exited with code ${code}: ${src_trim(stderr_s)}")
+                    }
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        lightitup.protocol.ActionKind.Emit { event } => {
+            let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                ("emitted", lightitup.protocol.json_str(event)),
+                ("args", args.clone()),
+            ]
+            .Ok(lightitup.protocol.json_object(move d))
+        },
+        lightitup.protocol.ActionKind.Process => {
+            let d: Vec<(str, lightitup.protocol.JsonValue)> = [
+                ("forwarded", lightitup.protocol.json_str(spec.id.clone())),
+                ("args", args.clone()),
+            ]
+            .Ok(lightitup.protocol.json_object(move d))
+        },
+    }
+}

@@ -1,0 +1,23 @@
+/// `lightitup.cli`: unified cross-platform CLI entrypoint covering all 17 commands,
+/// daemon orchestration, headless PNG filmstrip preview, Code Mode exec, and MCP stdio/HTTP.
+Package {
+    name: "lightitup.cli"
+    src: "src"
+    entry: "lightitup.cli.main"
+    deps: [
+        Dep { name: "lightitup.protocol" }
+        Dep { name: "lightitup.win", caps: [.Fs, .Env, .Process], allow_ffi: true }
+        Dep { name: "lightitup.render", caps: [.Fs], allow_ffi: true }
+        Dep { name: "lightitup.sources", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "lightitup.runtime", caps: [.Clock, .Fs, .Process], allow_ffi: true }
+        Dep { name: "lightitup.daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "lightitup.agent", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "psychoscript" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

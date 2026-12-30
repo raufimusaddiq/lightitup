@@ -1,0 +1,175 @@
+/// Conformance tests for SVG path parsing and spring animation dynamics
+/// mirroring `crates/lightitup-render/tests/svg_spring_conformance.rs` and `specs/svg_spring`.
+namespace lightitup.render
+
+priv fn approx_s(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 1.0e-4f32
+}
+
+test "svg: adjacent decimals and sign-separated numbers split properly" {
+    let p1: ParsedSvgPath = parse_svg_path_data("M1.5.5L3.5.5")
+    assert p1.segments.len() == 2u64
+    assert approx_s(p1.min_x, 1.5f32) && approx_s(p1.max_x, 3.5f32)
+    assert approx_s(p1.min_y, 0.5f32) && approx_s(p1.max_y, 0.5f32)
+
+    let p2: ParsedSvgPath = parse_svg_path_data("M1+2L3+4")
+    match p2.segments[1u64] {
+        PathSegment.LineTo { x, y } => assert approx_s(x, 3.0f32) && approx_s(y, 4.0f32),
+        _ => assert false,
+    }
+    let p3: ParsedSvgPath = parse_svg_path_data("M1-2L3-4")
+    match p3.segments[1u64] {
+        PathSegment.LineTo { x, y } => assert approx_s(x, 3.0f32) && approx_s(y, -4.0f32),
+        _ => assert false,
+    }
+}
+
+test "svg: relative/absolute equivalence, implicit LineTo, close reset" {
+    let rel: ParsedSvgPath = parse_svg_path_data("M 5 5 l 10 20")
+    match rel.segments[1u64] {
+        PathSegment.LineTo { x, y } => assert approx_s(x, 15.0f32) && approx_s(y, 25.0f32),
+        _ => assert false,
+    }
+    let imp: ParsedSvgPath = parse_svg_path_data("M 0 0 10 0 10 10")
+    assert imp.segments.len() == 3u64
+    let cls: ParsedSvgPath = parse_svg_path_data("M 10 10 L 20 20 Z l 5 5")
+    match cls.segments[3u64] {
+        PathSegment.LineTo { x, y } => assert approx_s(x, 15.0f32) && approx_s(y, 15.0f32),
+        _ => assert false,
+    }
+}
+
+test "svg: smooth cubic and quadratic reflection rules" {
+    let sc: ParsedSvgPath = parse_svg_path_data("M 0 0 C 10 0 20 10 30 10 S 50 20 60 20")
+    match sc.segments[2u64] {
+        PathSegment.CubicTo { x1, y1, x2, y2, x, y } => {
+            assert approx_s(x1, 40.0f32) && approx_s(y1, 10.0f32)
+            assert approx_s(x2, 50.0f32) && approx_s(y2, 20.0f32)
+            assert approx_s(x, 60.0f32) && approx_s(y, 20.0f32)
+        },
+        _ => assert false,
+    }
+    let scr: ParsedSvgPath = parse_svg_path_data("M 10 10 C 20 10 30 20 40 20 s 20 10 30 10")
+    match scr.segments[2u64] {
+        PathSegment.CubicTo { x1, y1, x, y, .. } => {
+            assert approx_s(x1, 50.0f32) && approx_s(y1, 20.0f32)
+            assert approx_s(x, 70.0f32) && approx_s(y, 30.0f32)
+        },
+        _ => assert false,
+    }
+    let sq: ParsedSvgPath = parse_svg_path_data("M 0 0 Q 10 0 20 0 T 40 0")
+    match sq.segments[2u64] {
+        PathSegment.QuadTo { x1, y1, x, y } => {
+            assert approx_s(x1, 30.0f32) && approx_s(y1, 0.0f32)
+            assert approx_s(x, 40.0f32) && approx_s(y, 0.0f32)
+        },
+        _ => assert false,
+    }
+    let after_z: ParsedSvgPath = parse_svg_path_data("M 0 0 C 10 0 20 10 30 10 Z S 40 20 50 20")
+    match after_z.segments[after_z.segments.len() - 1u64] {
+        PathSegment.CubicTo { x1, y1, .. } => assert approx_s(x1, 0.0f32) && approx_s(y1, 0.0f32),
+        _ => assert false,
+    }
+    let empty: ParsedSvgPath = parse_svg_path_data("   ")
+    assert approx_s(empty.min_x, 0.0f32) && approx_s(empty.max_x, 1.0f32) && approx_s(empty.max_y, 1.0f32)
+    let arc: ParsedSvgPath = parse_svg_path_data("M 0 0 A 10 10 0 0 1 20 0")
+    assert arc.segments.len() >= 10u64
+    let polys: Vec<Vec<f32>> = tessellate_svg_path(arc, 8u32)
+    assert polys.len() == 1u64 && polys[0u64].len() >= 20u64
+}
+
+test "spring: convergence, fixed point, translation equivariance, non-finite recovery" {
+    let s: SpringState = spring_state_new(48.0f32, spring_spec_snappy())
+    s.set_target(168.0f32)
+    let i: u32 = 0u32
+    let active: bool = true
+    while i < 120u32 {
+        active = s.step(1.0f32 / 60.0f32)
+        if !active { break }
+        i = i + 1u32
+    }
+    assert !active && std.f32.abs(s.value - 168.0f32) < 0.02f32
+
+    // Fixed point
+    let fp: SpringState = spring_state_new(5.0f32, spring_spec_snappy())
+    assert !fp.step(1.0f32 / 60.0f32)
+    assert fp.value == 5.0f32 && fp.velocity == 0.0f32
+
+    // Translation equivariance
+    let dt: f32 = 1.0f32 / 60.0f32
+    let a: SpringState = spring_state_new(10.0f32, spring_spec_default())
+    a.set_target(90.0f32)
+    let b: SpringState = spring_state_new(47.5f32, spring_spec_default())
+    b.set_target(127.5f32)
+    assert a.step(dt) == b.step(dt)
+    assert approx_s(b.value - a.value, 37.5f32)
+    assert approx_s(a.velocity, b.velocity)
+
+    // Non-finite recovery
+    let nf1: SpringState = spring_state_new(std.f32.NAN, spring_spec_snappy())
+    nf1.set_target(12.0f32)
+    assert !nf1.step(dt) && nf1.value == 12.0f32 && nf1.velocity == 0.0f32
+    let nf2: SpringState = spring_state_new(3.0f32, spring_spec_snappy())
+    nf2.set_target(std.f32.INFINITY)
+    assert !nf2.step(dt) && nf2.value == 0.0f32 && nf2.target == 0.0f32
+}
+
+priv fn make_anim_node(changed: bool) -> lightitup.protocol.WidgetNode {
+    let n: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    n.key = .Some("card")
+    n.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: if changed { 200.0f32 } else { 80.0f32 } })
+    n.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: if changed { 120.0f32 } else { 40.0f32 } })
+    n.style.opacity = .Some(if changed { 1.0f32 } else { 0.4f32 })
+    n.style.background = .Some(if changed { "#ffffff" } else { "#000000" })
+    let tf: lightitup.protocol.TransformSpec = lightitup.protocol.transform_spec_default()
+    tf.scale = .Some(if changed { 1.4f32 } else { 0.6f32 })
+    n.style.transform = .Some(tf)
+    let m: lightitup.protocol.MotionSpec = lightitup.protocol.motion_spec_default()
+    m.spring = .Some("snappy")
+    n.motion = .Some(move m)
+    move n
+}
+
+test "spring: animator is_active agrees with step_and_apply and clamps channels" {
+    let base: ComputedLayout = compute_layout(make_anim_node(false), 240.0f32, 160.0f32)
+    let target: ComputedLayout = compute_layout(make_anim_node(true), 240.0f32, 160.0f32)
+    let anim: WidgetSpringAnimator = widget_spring_animator_new()
+    anim.sync_targets(base)
+    assert !anim.is_active()
+    anim.sync_targets(target)
+    assert anim.is_active()
+    let ticks: u32 = 0u32
+    while ticks < 240u32 {
+        let moving: bool = anim.step_and_apply(1.0f32 / 60.0f32, mut target)
+        assert moving == anim.is_active()
+        let op: f32 = target.nodes[0u64].style.opacity ?? -1.0f32
+        assert op >= 0.0f32 && op <= 1.0f32
+        assert target.nodes[0u64].width >= 0.0f32 && target.nodes[0u64].height >= 0.0f32
+        ticks = ticks + 1u32
+        if !moving { break }
+    }
+    assert !anim.is_active() && ticks < 240u32
+}
+
+test "spring: property builtin springs converge finitely" {
+    verify.property(seed: 303u64, trials: 80u64) { mut t =>
+        let spec_idx: i64 = t.int_span(0i64, 2i64)
+        let init_i: i64 = t.int_span(-1000i64, 1000i64)
+        let tgt_i: i64 = t.int_span(-1000i64, 1000i64)
+        let spec: SpringSpec = if spec_idx == 0i64 { spring_spec_snappy() }
+            else if spec_idx == 1i64 { spring_spec_default() }
+            else { spring_spec_calm() }
+        let st: SpringState = spring_state_new(init_i.to_f32(), spec)
+        st.set_target(tgt_i.to_f32())
+        let settled: bool = false
+        let all_fin: bool = true
+        let i: u32 = 0u32
+        while i < 600u32 {
+            let moving: bool = st.step(1.0f32 / 60.0f32)
+            if !std.f32.is_finite(st.value) || !std.f32.is_finite(st.velocity) { all_fin = false; break }
+            if !moving { settled = true; break }
+            i = i + 1u32
+        }
+        all_fin && settled && st.value == tgt_i.to_f32() && st.velocity == 0.0f32
+    }
+}

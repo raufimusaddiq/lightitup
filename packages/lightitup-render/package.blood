@@ -1,0 +1,34 @@
+/// `lightitup.render`: color/style parsing, SVG paths, spring animations, pure-Blood Flexbox/Grid layout,
+/// confined asset resolution, 3D math/geometry/glTF/HDR/picking/WGSL hooks, headless 2D/3D software renderer,
+/// and native Windows Direct2D/DirectWrite/Composition/DX12 C11 shims.
+Package {
+    name: "lightitup.render"
+    src: "src"
+    deps: [
+        Dep { name: "lightitup.protocol" }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+    caps: [.Fs]
+    ffi: .Some { value: Ffi {
+        symbols: ["liup_render_*"]
+        windows: Link {
+            c_sources: ["c/win_d2d.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["d2d1", "dwrite", "d3d11", "d3d12", "dxgi", "dcomp", "windowscodecs", "ole32", "user32"]
+        }
+        linux: Link {
+            c_sources: ["c/posix_render_stubs.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11"]
+        }
+        macos: Link {
+            c_sources: ["c/posix_render_stubs.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11"]
+        }
+    } }
+}

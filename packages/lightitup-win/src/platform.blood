@@ -1,0 +1,150 @@
+/// Typed C11 FFI boundary and platform queries for desktop host, monitors, fullscreen, and autostart.
+namespace lightitup.win
+
+shareable extern service WinHostAbi {
+    fn init_dpi() -> i32 = "liup_win_init_dpi"
+    fn list_monitors_json(mut out: [u8]) -> i64 = "liup_win_list_monitors_json"
+    fn discover_desktop_host_json(mut out: [u8]) -> i64 = "liup_win_discover_desktop_host_json"
+    fn get_wallpaper_path(mut out: [u8]) -> i64 = "liup_win_get_wallpaper_path"
+    fn is_fullscreen() -> i32 = "liup_win_is_fullscreen"
+    fn autostart_get(mut out: [u8]) -> i64 = "liup_win_autostart_get"
+    fn autostart_set(cmd: [u8]) -> i32 = "liup_win_autostart_set"
+    fn autostart_delete() -> i32 = "liup_win_autostart_delete"
+}
+
+priv fn read_ffi_str(n: i64, buf: [u8]) -> Option<str> {
+    if n <= 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    if len > buf.len() { return .None }
+    let s: str = std.text.from_utf8_lossy(buf[0u64..len])
+    .Some(move s)
+}
+
+pub fn init_dpi_awareness() needs { WinHostAbi } {
+    let _ = WinHostAbi.init_dpi()
+}
+
+pub fn list_monitors() -> Vec<lightitup.protocol.MonitorInfo> needs { WinHostAbi } {
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let n: i64 = WinHostAbi.list_monitors_json(mut buf)
+    let fallback: Vec<lightitup.protocol.MonitorInfo> = [
+        lightitup.protocol.MonitorInfo {
+            index: 0u64,
+            id: "primary",
+            name: "Primary Display",
+            is_primary: true,
+            bounds: lightitup.protocol.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 },
+            work_area: lightitup.protocol.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 },
+            dpi_x: 96u32,
+            dpi_y: 96u32,
+            scale_factor: 1.0f32,
+        }
+    ]
+    let raw: str = match read_ffi_str(n, buf.view_of()) {
+        .Some(s) => s,
+        .None => return fallback,
+    }
+    let parsed: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw) {
+        .Ok(v) => v,
+        .Err(_) => return fallback,
+    }
+    let arr: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_as_array(parsed) {
+        .Some(a) => a,
+        .None => return fallback,
+    }
+    let out: Vec<lightitup.protocol.MonitorInfo> = []
+    for i in 0u64..arr.len() {
+        let m: lightitup.protocol.JsonValue = arr[i]
+        let b: lightitup.protocol.Rect = match lightitup.protocol.json_obj_get(m, "bounds") {
+            .Some(bv) => (lightitup.protocol.rect_from_json(bv)).ok() ?? lightitup.protocol.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 },
+            .None => lightitup.protocol.Rect { x: 0i32, y: 0i32, width: 1920i32, height: 1080i32 },
+        }
+        let wa: lightitup.protocol.Rect = match lightitup.protocol.json_obj_get(m, "workArea") {
+            .Some(wv) => (lightitup.protocol.rect_from_json(wv)).ok() ?? b,
+            .None => b,
+        }
+        out.push(lightitup.protocol.MonitorInfo {
+            index: match lightitup.protocol.json_obj_get(m, "index") { .Some(x) => lightitup.protocol.json_as_u64(x) ?? i, .None => i },
+            id: match lightitup.protocol.json_obj_get(m, "id") { .Some(x) => lightitup.protocol.json_as_str(x) ?? "monitor-${i}", .None => "monitor-${i}" },
+            name: match lightitup.protocol.json_obj_get(m, "name") { .Some(x) => lightitup.protocol.json_as_str(x) ?? "Display ${i}", .None => "Display ${i}" },
+            is_primary: match lightitup.protocol.json_obj_get(m, "isPrimary") { .Some(x) => lightitup.protocol.json_as_bool(x) ?? (i == 0u64), .None => i == 0u64 },
+            bounds: b,
+            work_area: wa,
+            dpi_x: match lightitup.protocol.json_obj_get(m, "dpiX") { .Some(x) => (lightitup.protocol.json_as_u64(x) ?? 96u64).to_u32(), .None => 96u32 },
+            dpi_y: match lightitup.protocol.json_obj_get(m, "dpiY") { .Some(x) => (lightitup.protocol.json_as_u64(x) ?? 96u64).to_u32(), .None => 96u32 },
+            scale_factor: match lightitup.protocol.json_obj_get(m, "scaleFactor") { .Some(x) => lightitup.protocol.json_as_f32(x) ?? 1.0f32, .None => 1.0f32 },
+        })
+    }
+    if out.len() == 0u64 { fallback } else { out }
+}
+
+pub fn discover_desktop_icons_host() -> lightitup.protocol.DesktopHostInfo needs { WinHostAbi } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let n: i64 = WinHostAbi.discover_desktop_host_json(mut buf)
+    let def: lightitup.protocol.DesktopHostInfo = lightitup.protocol.DesktopHostInfo {
+        kind: lightitup.protocol.DesktopHostKind.NotFound,
+        host_hwnd: "0x0",
+        def_view_hwnd: "0x0",
+        class_name: "",
+    }
+    let raw: str = match read_ffi_str(n, buf.view_of()) { .Some(s) => s, .None => return def }
+    let parsed: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(raw) { .Ok(v) => v, .Err(_) => return def }
+    let kind_s: str = match lightitup.protocol.json_obj_get(parsed, "kind") { .Some(x) => lightitup.protocol.json_as_str(x) ?? "not_found", .None => "not_found" }
+    let kind: lightitup.protocol.DesktopHostKind = if kind_s == "progman" {
+        lightitup.protocol.DesktopHostKind.Progman
+    } else if kind_s == "worker_w" {
+        lightitup.protocol.DesktopHostKind.WorkerW
+    } else {
+        lightitup.protocol.DesktopHostKind.NotFound
+    }
+    lightitup.protocol.DesktopHostInfo {
+        kind: kind,
+        host_hwnd: match lightitup.protocol.json_obj_get(parsed, "hostHwnd") { .Some(x) => lightitup.protocol.json_as_str(x) ?? "0x0", .None => "0x0" },
+        def_view_hwnd: match lightitup.protocol.json_obj_get(parsed, "defViewHwnd") { .Some(x) => lightitup.protocol.json_as_str(x) ?? "0x0", .None => "0x0" },
+        class_name: match lightitup.protocol.json_obj_get(parsed, "className") { .Some(x) => lightitup.protocol.json_as_str(x) ?? "", .None => "" },
+    }
+}
+
+pub fn get_desktop_wallpaper_path() -> Option<str> needs { WinHostAbi } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let n: i64 = WinHostAbi.get_wallpaper_path(mut buf)
+    read_ffi_str(n, buf.view_of())
+}
+
+pub fn is_fullscreen_active() -> bool needs { WinHostAbi } {
+    WinHostAbi.is_fullscreen() != 0i32
+}
+
+pub fn get_autostart_status() -> Option<str> needs { WinHostAbi } {
+    let buf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let n: i64 = WinHostAbi.autostart_get(mut buf)
+    read_ffi_str(n, buf.view_of())
+}
+
+pub fn enable_autostart(exe_path: str) -> Result<str, str> needs { WinHostAbi } {
+    let cmd: str = format_autostart_command(exe_path)
+    let bytes: Vec<u8> = std.bytes.of_str(cmd)
+    let rc: i32 = WinHostAbi.autostart_set(bytes.view_of())
+    if rc == 0i32 { .Ok(move cmd) } else { .Err("autostart enable failed (code ${rc})") }
+}
+
+pub fn disable_autostart() -> Result<bool, str> needs { WinHostAbi } {
+    let rc: i32 = WinHostAbi.autostart_delete()
+    if rc == 0i32 { .Ok(true) }
+    else if rc == 2i32 { .Ok(false) }
+    else { .Err("autostart disable failed (code ${rc})") }
+}
+
+pub fn host_platform() -> str {
+    let p: str = "linux-x86_64"
+    p
+}
+
+pub fn build_doctor_report(gpu: lightitup.protocol.GpuCheckReport) -> lightitup.protocol.DoctorReport needs { WinHostAbi } {
+    lightitup.protocol.DoctorReport {
+        platform: host_platform(),
+        desktop_host: discover_desktop_icons_host(),
+        monitors: list_monitors(),
+        gpu: gpu.clone(),
+    }
+}

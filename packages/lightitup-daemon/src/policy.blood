@@ -1,0 +1,427 @@
+/// Security policy lattice (`Strict <= Balanced <= Dev`), per-widget persistent grants,
+/// and strict loopback URL / Origin validation mirroring `crates/lightitup-daemon/src/policy.rs`.
+namespace lightitup.daemon
+
+@derive(Copy, Eq)
+pub enum SecurityPolicyMode {
+    Balanced,
+    Strict,
+    Dev,
+}
+
+pub fn policy_mode_to_str(m: SecurityPolicyMode) -> str {
+    match m {
+        SecurityPolicyMode.Balanced => "balanced",
+        SecurityPolicyMode.Strict => "strict",
+        SecurityPolicyMode.Dev => "dev",
+    }
+}
+
+pub fn policy_mode_from_str(s: str) -> Result<SecurityPolicyMode, str> {
+    let l: str = d_ascii_lower(d_trim(s))
+    if l == "balanced" { .Ok(SecurityPolicyMode.Balanced) }
+    else if l == "strict" { .Ok(SecurityPolicyMode.Strict) }
+    else if l == "dev" { .Ok(SecurityPolicyMode.Dev) }
+    else { .Err("unknown policy mode `${s}` (expected strict, balanced, or dev)") }
+}
+
+pub fn d_trim(s: str) -> str {
+    std.text.trim(s)
+}
+
+pub fn d_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn d_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(start) }
+    try { .Some(std.text.find_from(hay, needle, start)?) } catch { _ => .None }
+}
+
+pub fn d_substr(s: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = s
+    let c_lo: u64 = if lo > b.len() { b.len() } else { lo }
+    let c_hi: u64 = if hi > b.len() { b.len() } else { hi }
+    if c_hi <= c_lo { return "" }
+    std.text.from_utf8_lossy(b[c_lo..c_hi])
+}
+
+pub fn d_starts_with(s: str, prefix: str) -> bool {
+    std.text.starts_with(s, prefix)
+}
+
+pub fn d_split_byte(s: str, delim: u8) -> Vec<str> {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == delim {
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    move out
+}
+
+priv fn parse_port_strict(s: str) -> bool {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    if b.len() == 0u64 || b.len() > 5u64 { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i = i + 1u64
+    }
+    let p_opt: Option<u32> = try std.num.parse_u32(s)
+    match p_opt {
+        .Some(p) => p >= 1u32 && p <= 65535u32,
+        .None => false,
+    }
+}
+
+priv fn is_loopback_authority(auth: str) -> bool {
+    if auth.len() == 0u64 { return false }
+    let av: Vec<u8> = std.bytes.of_str(auth.clone())
+    let ab: [u8] = av.view_of()
+    // Reject userinfo (@), backslashes, whitespace, control bytes
+    let i: u64 = 0u64
+    while i < ab.len() {
+        let ch: u8 = ab[i]
+        if ch == 64u8 || ch == 92u8 || ch <= 32u8 || ch == 127u8 { return false }
+        i = i + 1u64
+    }
+    if ab[0u64] == 91u8 {
+        // Bracketed IPv6 literal must be [::1] optionally followed by :port
+        match d_find_from(auth.clone(), "]", 1u64) {
+            .Some(end_b) => {
+                let host: str = d_substr(auth.clone(), 0u64, end_b + 1u64)
+                if host != "[::1]" { return false }
+                let rest: str = d_substr(auth, end_b + 1u64, ab.len())
+                if rest.len() == 0u64 { return true }
+                if d_starts_with(rest.clone(), ":") {
+                    return parse_port_strict(d_substr(rest, 1u64, std.bytes.of_str(rest.clone()).len()))
+                }
+                false
+            },
+            .None => false,
+        }
+    } else {
+        let lower: str = d_ascii_lower(auth)
+        match d_find_from(lower.clone(), ":", 0u64) {
+            .Some(colon) => {
+                let host: str = d_substr(lower.clone(), 0u64, colon)
+                let port: str = d_substr(lower, colon + 1u64, ab.len())
+                if host != "localhost" && host != "127.0.0.1" { return false }
+                parse_port_strict(port)
+            },
+            .None => lower == "localhost" || lower == "127.0.0.1",
+        }
+    }
+}
+
+/// Strictly validates a loopback HTTP(S) Origin header (no path/query/fragment/userinfo/suffixes).
+pub fn is_loopback_http_origin(origin: str) -> bool {
+    let lower: str = d_ascii_lower(origin.clone())
+    let rest: str = if d_starts_with(lower.clone(), "http://") {
+        d_substr(origin, 7u64, std.bytes.of_str(origin.clone()).len())
+    } else if d_starts_with(lower, "https://") {
+        d_substr(origin, 8u64, std.bytes.of_str(origin.clone()).len())
+    } else {
+        return false
+    }
+    let rb: Vec<u8> = std.bytes.of_str(rest.clone())
+    let i: u64 = 0u64
+    while i < rb.len() {
+        let ch: u8 = rb[i]
+        if ch == 47u8 || ch == 63u8 || ch == 35u8 { return false }
+        i = i + 1u64
+    }
+    is_loopback_authority(rest)
+}
+
+/// Strictly validates whether a URL (`http`/`https`/`ws`/`wss`) targets loopback only.
+pub fn is_localhost_url(url: str) -> bool {
+    let lower: str = d_ascii_lower(url.clone())
+    let total: u64 = std.bytes.of_str(url.clone()).len()
+    let after: str = if d_starts_with(lower.clone(), "http://") {
+        d_substr(url, 7u64, total)
+    } else if d_starts_with(lower.clone(), "https://") {
+        d_substr(url, 8u64, total)
+    } else if d_starts_with(lower.clone(), "ws://") {
+        d_substr(url, 5u64, total)
+    } else if d_starts_with(lower, "wss://") {
+        d_substr(url, 6u64, total)
+    } else {
+        return false
+    }
+    let ab: Vec<u8> = std.bytes.of_str(after.clone())
+    let end: u64 = ab.len()
+    let i: u64 = 0u64
+    while i < ab.len() {
+        let ch: u8 = ab[i]
+        if ch == 47u8 || ch == 63u8 || ch == 35u8 { end = i; break }
+        i = i + 1u64
+    }
+    is_loopback_authority(d_substr(after, 0u64, end))
+}
+
+priv fn extract_url_host_port(url: str) -> str {
+    let after: str = match d_find_from(url.clone(), "://", 0u64) {
+        .Some(idx) => d_substr(url, idx + 3u64, std.bytes.of_str(url.clone()).len()),
+        .None => url.clone(),
+    }
+    let ab: Vec<u8> = std.bytes.of_str(after.clone())
+    let end: u64 = ab.len()
+    let i: u64 = 0u64
+    while i < ab.len() {
+        if ab[i] == 47u8 || ab[i] == 63u8 || ab[i] == 35u8 { end = i; break }
+        i = i + 1u64
+    }
+    d_substr(after, 0u64, end)
+}
+
+priv fn is_inside_dir(raw_path: str, _widget_dir: str) -> bool {
+    let bv: Vec<u8> = std.bytes.of_str(raw_path.clone())
+    let b: [u8] = bv.view_of()
+    if b.len() == 0u64 { return false }
+    // Absolute POSIX or Windows drive path is external
+    if b[0u64] == 47u8 || b[0u64] == 92u8 { return false }
+    if b.len() >= 2u64 && b[1u64] == 58u8 { return false }
+    let norm: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 { norm.push_byte(47u8) } else { norm.push_byte(b[i]) }
+        i = i + 1u64
+    }
+    let segs: Vec<str> = d_split_byte(std.text.from_utf8_lossy(norm.view_of()), 47u8)
+    let depth: i64 = 0i64
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let seg: str = segs[si].clone()
+        if seg == ".." {
+            depth = depth - 1i64
+            if depth < 0i64 { return false }
+        } else if seg.len() > 0u64 && seg != "." {
+            depth = depth + 1i64
+        }
+        si = si + 1u64
+    }
+    true
+}
+
+pub struct PolicyGrantEntry {
+    pub widget_id: str
+    pub caps: Vec<str>
+}
+
+pub struct PolicyEngine {
+    pub mode: SecurityPolicyMode
+    pub grants: Vec<PolicyGrantEntry>
+}
+
+pub fn policy_engine_new(mode: SecurityPolicyMode, raw_grants: [(str, Vec<str>)]) -> PolicyEngine {
+    let eng: PolicyEngine = PolicyEngine { mode, grants: [] }
+    let i: u64 = 0u64
+    while i < raw_grants.len() {
+        let j: u64 = 0u64
+        while j < raw_grants[i].1.len() {
+            eng.approve(raw_grants[i].0.clone(), raw_grants[i].1[j].clone())
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    move eng
+}
+
+pub fn PolicyEngine.approve(mut eng: PolicyEngine, widget_id: str, cap: str) {
+    let i: u64 = 0u64
+    while i < eng.grants.len() {
+        if eng.grants[i].widget_id == widget_id {
+            let j: u64 = 0u64
+            while j < eng.grants[i].caps.len() {
+                if eng.grants[i].caps[j] == cap { return }
+                j = j + 1u64
+            }
+            eng.grants[i].caps.push(cap.clone())
+            return
+        }
+        i = i + 1u64
+    }
+    eng.grants.push(PolicyGrantEntry { widget_id: widget_id.clone(), caps: [cap.clone()] })
+}
+
+pub fn PolicyEngine.total_grants(eng: PolicyEngine) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < eng.grants.len() {
+        total = total + eng.grants[i].caps.len()
+        i = i + 1u64
+    }
+    total
+}
+
+pub fn PolicyEngine.export_grants(eng: PolicyEngine) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let i: u64 = 0u64
+    while i < eng.grants.len() {
+        out.push((eng.grants[i].widget_id.clone(), eng.grants[i].caps.clone()))
+        i = i + 1u64
+    }
+    move out
+}
+
+pub fn PolicyEngine.grants_to_json(eng: PolicyEngine) -> lightitup.protocol.JsonValue {
+    let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < eng.grants.len() {
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let j: u64 = 0u64
+        while j < eng.grants[i].caps.len() {
+            arr.push(lightitup.protocol.json_str(eng.grants[i].caps[j].clone()))
+            j = j + 1u64
+        }
+        entries.push((eng.grants[i].widget_id.clone(), lightitup.protocol.json_array(move arr)))
+        i = i + 1u64
+    }
+    lightitup.protocol.json_object(move entries)
+}
+
+priv fn is_granted(eng: PolicyEngine, widget_id: str, cap: str) -> bool {
+    let i: u64 = 0u64
+    while i < eng.grants.len() {
+        if eng.grants[i].widget_id == widget_id {
+            let j: u64 = 0u64
+            while j < eng.grants[i].caps.len() {
+                if eng.grants[i].caps[j] == cap { return true }
+                j = j + 1u64
+            }
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn str_vec_contains(items: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn require_approval(eng: PolicyEngine, widget_id: str, cap: str, summary: str) -> Result<(), str> {
+    if is_granted(eng, widget_id.clone(), cap.clone()) { return .Ok(()) }
+    .Err("permission denied by `${policy_mode_to_str(eng.mode)}` policy for widget `${widget_id}`: missing approval for `${cap}` (${summary})")
+}
+
+pub fn PolicyEngine.check_source(
+    eng: PolicyEngine,
+    widget_id: str,
+    widget_dir: str,
+    manifest: lightitup.protocol.WidgetManifest,
+    spec: lightitup.protocol.SourceSpec,
+) -> Result<(), str> {
+    if eng.mode == SecurityPolicyMode.Dev { return .Ok(()) }
+    match spec {
+        lightitup.protocol.SourceSpec.Builtin { .. } => .Ok(()),
+        lightitup.protocol.SourceSpec.Push { .. } => .Ok(()),
+        lightitup.protocol.SourceSpec.Script { .. } => .Ok(()),
+        lightitup.protocol.SourceSpec.Fs { path, .. } => {
+            let inside: bool = is_inside_dir(path.clone(), widget_dir.clone())
+            if inside && eng.mode == SecurityPolicyMode.Balanced { return .Ok(()) }
+            let resolved: str = lightitup.sources.resolve_source_path(path.clone(), .Some(widget_dir.clone()))
+            let declared: bool = str_vec_contains(manifest.permissions.fs_read.view_of(), path.clone())
+                || str_vec_contains(manifest.permissions.fs_read.view_of(), resolved.clone())
+            if !declared && (!inside || eng.mode == SecurityPolicyMode.Strict) {
+                return .Err("widget `${widget_id}` must declare `${path}` under [permissions].fs_read")
+            }
+            if !inside {
+                return require_approval(eng, widget_id, "fs_read:${resolved}", "Read external file `${resolved}`")
+            }
+            .Ok(())
+        },
+        lightitup.protocol.SourceSpec.Http { url, .. } => check_net_source(eng, widget_id, manifest, url),
+        lightitup.protocol.SourceSpec.Stream { url, .. } => check_net_source(eng, widget_id, manifest, url),
+        lightitup.protocol.SourceSpec.Shm { name, .. } => {
+            if eng.mode == SecurityPolicyMode.Balanced { return .Ok(()) }
+            if !str_vec_contains(manifest.permissions.shm.view_of(), name.clone())
+                && !str_vec_contains(manifest.permissions.shm.view_of(), "*") {
+                return .Err("widget `${widget_id}` must declare `${name}` under [permissions].shm in strict mode")
+            }
+            require_approval(eng, widget_id, "shm:${name}", "Read shared memory `${name}`")
+        },
+        lightitup.protocol.SourceSpec.Command { cmd, .. } => {
+            if !manifest.permissions.command {
+                return .Err("widget `${widget_id}` must set `[permissions].command = true`")
+            }
+            let prog: str = if cmd.len() > 0u64 { cmd[0u64].clone() } else { "command" }
+            require_approval(eng, widget_id, "command:${prog}", "Execute command datasource `${prog}`")
+        },
+    }
+}
+
+priv fn check_net_source(eng: PolicyEngine, widget_id: str, manifest: lightitup.protocol.WidgetManifest, url: str) -> Result<(), str> {
+    if eng.mode == SecurityPolicyMode.Balanced && is_localhost_url(url.clone()) { return .Ok(()) }
+    let hp: str = extract_url_host_port(url.clone())
+    let declared: bool = str_vec_contains(manifest.permissions.network.view_of(), url.clone())
+        || str_vec_contains(manifest.permissions.network.view_of(), hp.clone())
+        || str_vec_contains(manifest.permissions.network.view_of(), "*")
+    if !declared {
+        return .Err("widget `${widget_id}` must declare `${hp}` under [permissions].network")
+    }
+    if !is_localhost_url(url.clone()) || eng.mode == SecurityPolicyMode.Strict {
+        return require_approval(eng, widget_id, "network:${hp}", "Network access to `${url}`")
+    }
+    .Ok(())
+}
+
+pub fn PolicyEngine.check_action(
+    eng: PolicyEngine,
+    widget_id: str,
+    widget_dir: str,
+    manifest: lightitup.protocol.WidgetManifest,
+    spec: lightitup.protocol.ActionSpec,
+) -> Result<(), str> {
+    if eng.mode == SecurityPolicyMode.Dev { return .Ok(()) }
+    if manifest.permissions.actions.len() > 0u64
+        && !str_vec_contains(manifest.permissions.actions.view_of(), spec.id.clone()) {
+        return .Err("action `${spec.id}` not permitted by [permissions].actions on `${widget_id}`")
+    }
+    match spec.kind.clone() {
+        lightitup.protocol.ActionKind.Builtin { op } => {
+            if op == "os.launch" || op == "os.empty_recycle_bin" || op == "os.lock" {
+                return require_approval(eng, widget_id, "builtin:${op}", "Invoke elevated OS action `${op}`")
+            }
+            .Ok(())
+        },
+        lightitup.protocol.ActionKind.Emit { .. } => .Ok(()),
+        lightitup.protocol.ActionKind.Process => .Ok(()),
+        lightitup.protocol.ActionKind.Fs { path, .. } => {
+            let inside: bool = is_inside_dir(path.clone(), widget_dir.clone())
+            if inside && eng.mode == SecurityPolicyMode.Balanced { return .Ok(()) }
+            let resolved: str = lightitup.sources.resolve_source_path(path.clone(), .Some(widget_dir.clone()))
+            if !str_vec_contains(manifest.permissions.fs_write.view_of(), path.clone())
+                && !str_vec_contains(manifest.permissions.fs_write.view_of(), resolved.clone()) {
+                return .Err("widget `${widget_id}` must declare `${path}` under [permissions].fs_write")
+            }
+            if !inside || eng.mode == SecurityPolicyMode.Strict {
+                return require_approval(eng, widget_id, "fs_write:${resolved}", "Write file `${resolved}`")
+            }
+            .Ok(())
+        },
+        lightitup.protocol.ActionKind.Http { url, .. } => check_net_source(eng, widget_id, manifest, url),
+        lightitup.protocol.ActionKind.Command { argv } => {
+            if !manifest.permissions.command {
+                return .Err("widget `${widget_id}` must set `[permissions].command = true`")
+            }
+            let prog: str = if argv.len() > 0u64 { argv[0u64].clone() } else { "command" }
+            require_approval(eng, widget_id, "command:${prog}", "Execute command action `${prog}`")
+        },
+    }
+}

@@ -1,0 +1,254 @@
+/// Conformance tests for color/gradient/shadow parsing, WCAG luminance,
+/// and the StyleProps merge monoid mirroring `crates/lightitup-render/tests/color_style_conformance.rs`.
+namespace lightitup.render
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn px_eq(opt: Option<lightitup.protocol.ScalarOrPx>, expected: f32) -> bool {
+    match opt {
+        .Some(lightitup.protocol.ScalarOrPx.Px { value }) => approx(value, expected, 1.0e-4f32),
+        _ => false,
+    }
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => approx(x, y, 1.0e-5f32),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_sop_eq(a: Option<lightitup.protocol.ScalarOrPx>, b: Option<lightitup.protocol.ScalarOrPx>) -> bool {
+    match (a, b) {
+        (.Some(lightitup.protocol.ScalarOrPx.Px { value: x }), .Some(lightitup.protocol.ScalarOrPx.Px { value: y })) => approx(x, y, 1.0e-5f32),
+        (.Some(lightitup.protocol.ScalarOrPx.Text { text: x }), .Some(lightitup.protocol.ScalarOrPx.Text { text: y })) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn style_key_fields_eq(a: lightitup.protocol.StyleProps, b: lightitup.protocol.StyleProps) -> bool {
+    opt_str_eq(a.display, b.display)
+        && opt_str_eq(a.background, b.background)
+        && opt_sop_eq(a.padding_top, b.padding_top)
+        && opt_sop_eq(a.padding_left, b.padding_left)
+        && opt_f32_eq(a.opacity, b.opacity)
+        && opt_f32_eq(a.border_radius, b.border_radius)
+        && match (a.hover, b.hover) {
+            (.Some(ha), .Some(hb)) => opt_str_eq(ha.get().background, hb.get().background) && opt_sop_eq(ha.get().padding_top, hb.get().padding_top),
+            (.None, .None) => true,
+            _ => false,
+        }
+        && match (a.active, b.active) {
+            (.Some(aa), .Some(ab)) => opt_sop_eq(aa.get().padding_top, ab.get().padding_top) && opt_str_eq(aa.get().background, ab.get().background),
+            (.None, .None) => true,
+            _ => false,
+        }
+}
+
+test "color: hex shorthand equals expanded and is case-insensitive" {
+    let w3: Rgba = parse_color("#fff") ?? rgba_transparent()
+    let w6: Rgba = parse_color("#FFFFFF") ?? rgba_transparent()
+    assert rgba_approx(w3, w6, 1.0e-5f32)
+    let wm: Rgba = parse_color("#FfF") ?? rgba_transparent()
+    assert rgba_approx(wm, rgba_white(), 1.0e-5f32)
+    let c4: Rgba = parse_color("#fa08") ?? rgba_transparent()
+    let c8: Rgba = parse_color("#FFAA0088") ?? rgba_transparent()
+    assert rgba_approx(c4, c8, 1.0e-5f32)
+    assert parse_color("#123456") is .Some(_)
+    assert parse_color("#ggg") is .None
+    assert parse_color("#12345") is .None
+    assert parse_color("#") is .None
+    assert parse_color("#+1+2+3") is .None
+}
+
+test "color: rgb equals opaque rgba and percent channels" {
+    let a: Rgba = parse_color("rgb(10, 20, 30)") ?? rgba_transparent()
+    let b: Rgba = parse_color("rgba(10, 20, 30, 1.0)") ?? rgba_transparent()
+    let c: Rgba = parse_color("RGB(10,20,30)") ?? rgba_transparent()
+    assert rgba_approx(a, b, 1.0e-5f32)
+    assert rgba_approx(a, c, 1.0e-5f32)
+    let p1: Rgba = parse_color("rgb(100%, 0%, 50%)") ?? rgba_transparent()
+    let p2: Rgba = parse_color("rgba(255, 0, 127.5, 1.0)") ?? rgba_transparent()
+    assert rgba_approx(p1, p2, 1.0e-4f32)
+}
+
+test "color: rejects NaN and Inf components" {
+    let bad: Vec<str> = [
+        "rgb(nan, 0, 0)",
+        "rgb(0, inf, 0)",
+        "rgb(0, 0, -inf)",
+        "rgba(0, 0, 0, nan)",
+        "rgba(0, 0, 0, inf)",
+        "rgba(NaN, 0, 0, 1)",
+        "rgb(nan%, 0%, 0%)",
+        "rgb(0%, inf%, 0%)",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert parse_color(bad[i].clone()) is .None
+        i = i + 1u64
+    }
+}
+
+test "color: with_alpha clamps and stays finite" {
+    let c: Rgba = rgba_new(1.0f32, 0.5f32, 0.25f32, 0.5f32)
+    assert approx(c.with_alpha(0.5f32).a, 0.25f32, 1.0e-5f32)
+    assert approx(c.with_alpha(2.0f32).a, 1.0f32, 1.0e-5f32)
+    assert approx(c.with_alpha(-1.0f32).a, 0.0f32, 1.0e-5f32)
+    let n: Rgba = c.with_alpha(std.f32.NAN)
+    assert std.f32.is_finite(n.a) && n.a >= 0.0f32 && n.a <= 1.0f32
+    let inf: Rgba = rgba_transparent().with_alpha(std.f32.INFINITY)
+    assert std.f32.is_finite(inf.a) && inf.a >= 0.0f32 && inf.a <= 1.0f32
+    let ninf: Rgba = rgba_transparent().with_alpha(std.f32.NEG_INFINITY)
+    assert std.f32.is_finite(ninf.a) && ninf.a >= 0.0f32 && ninf.a <= 1.0f32
+}
+
+test "color: wcag_luminance IEC 0.04045 and contrast_ratio" {
+    assert approx(wcag_luminance(rgba_black()), 0.0f32, 1.0e-5f32)
+    assert approx(wcag_luminance(rgba_white()), 1.0f32, 1.0e-5f32)
+    assert approx(contrast_ratio(rgba_white(), rgba_black()), 21.0f32, 0.05f32)
+    assert approx(srgb_to_linear(0.04045f32), 0.04045f32 / 12.92f32, 1.0e-5f32)
+    let high_lin: f32 = srgb_to_linear(0.04046f32)
+    assert approx(high_lin, std.f32.pow((0.04046f32 + 0.055f32) / 1.055f32, 2.4f32), 1.0e-5f32)
+    assert parse_color("hsl(0, 100%, 50%)") is .Some(_)
+    assert rgba_to_hex(rgba_white()) == "#ffffff"
+}
+
+test "color: linear gradient defaults and stop normalization" {
+    match parse_paint("linear-gradient(red, blue)") {
+        .Some(PaintFill.LinearGradient { angle_deg, stops }) => {
+            assert approx(angle_deg, 180.0f32, 0.01f32)
+            assert stops.len() == 2u64
+            assert approx(stops[0u64].offset, 0.0f32, 1.0e-4f32)
+            assert approx(stops[1u64].offset, 1.0f32, 1.0e-4f32)
+        },
+        _ => assert false,
+    }
+    match parse_paint("linear-gradient(90deg, red 20%, blue 80%)") {
+        .Some(PaintFill.LinearGradient { angle_deg, stops }) => {
+            assert approx(angle_deg, 90.0f32, 0.01f32)
+            assert approx(stops[0u64].offset, 0.2f32, 1.0e-4f32)
+            assert approx(stops[1u64].offset, 0.8f32, 1.0e-4f32)
+        },
+        _ => assert false,
+    }
+    match parse_paint("linear-gradient(rgba(255,0,0,0.5), #0000ff)") {
+        .Some(PaintFill.LinearGradient { stops, .. }) => {
+            assert approx(stops[0u64].color.a, 0.5f32, 1.0e-4f32)
+        },
+        _ => assert false,
+    }
+}
+
+test "color: gradient rejects NaN, Inf, and empty" {
+    let bad: Vec<str> = [
+        "linear-gradient(nan deg, red, blue)",
+        "linear-gradient(inf deg, red, blue)",
+        "linear-gradient(90deg, red nan%, blue)",
+        "linear-gradient(90deg, red inf, blue)",
+        "linear-gradient(90deg, rgb(nan,0,0), blue)",
+        "linear-gradient()",
+        "linear-gradient(90deg)",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert parse_paint(bad[i].clone()) is .None
+        i = i + 1u64
+    }
+}
+
+test "color: box shadow accepts 2/3/4 tokens and color-first" {
+    let s1: ShadowSpec = parse_box_shadow("2px 4px") ?? ShadowSpec { offset_x: 0.0f32, offset_y: 0.0f32, blur: 0.0f32, color: rgba_transparent() }
+    assert approx(s1.offset_x, 2.0f32, 1.0e-4f32) && approx(s1.offset_y, 4.0f32, 1.0e-4f32) && approx(s1.blur, 8.0f32, 1.0e-4f32)
+    let s2: ShadowSpec = parse_box_shadow("2px 4px 6px rgba(0,0,0,0.3)") ?? ShadowSpec { offset_x: 0.0f32, offset_y: 0.0f32, blur: 0.0f32, color: rgba_transparent() }
+    assert approx(s2.blur, 6.0f32, 1.0e-4f32) && approx(s2.color.a, 0.3f32, 1.0e-4f32)
+    let s3: ShadowSpec = parse_box_shadow("#000 2px 4px") ?? ShadowSpec { offset_x: 0.0f32, offset_y: 0.0f32, blur: 0.0f32, color: rgba_transparent() }
+    assert approx(s3.offset_x, 2.0f32, 1.0e-4f32) && approx(s3.offset_y, 4.0f32, 1.0e-4f32)
+    let s4: ShadowSpec = parse_box_shadow("0 0 9px 3px rgba(255,150,50,0.55)") ?? ShadowSpec { offset_x: 0.0f32, offset_y: 0.0f32, blur: 0.0f32, color: rgba_transparent() }
+    assert approx(s4.blur, 9.0f32, 1.0e-4f32) && approx(s4.color.a, 0.55f32, 1.0e-4f32)
+}
+
+test "color: box shadow rejects garbage and non-finite offsets" {
+    let bad: Vec<str> = [
+        "0px 2px garbage",
+        "0px 2px 4px garbage",
+        "nan 2px",
+        "0px inf",
+        "1px",
+        "0px 2px 4px 6px 8px",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert parse_box_shadow(bad[i].clone()) is .None
+        i = i + 1u64
+    }
+}
+
+test "style: merge_styles is a right-biased idempotent monoid" {
+    let empty: lightitup.protocol.StyleProps = lightitup.protocol.style_props_default()
+    let a: lightitup.protocol.StyleProps = parse_class_list("p-2 bg-red hover:p-1")
+    let b: lightitup.protocol.StyleProps = parse_class_list("p-4 flex hover:bg-blue")
+    let c: lightitup.protocol.StyleProps = parse_class_list("p-6 active:p-3")
+    assert style_key_fields_eq(merge_styles(empty.clone(), a.clone()), a.clone())
+    assert style_key_fields_eq(merge_styles(a.clone(), empty), a.clone())
+    assert style_key_fields_eq(
+        merge_styles(merge_styles(a.clone(), b.clone()), c.clone()),
+        merge_styles(a.clone(), merge_styles(b.clone(), c)),
+    )
+    assert style_key_fields_eq(merge_styles(a.clone(), a.clone()), a)
+
+    let merged: lightitup.protocol.StyleProps = merge_styles(parse_class_list("p-2 bg-red flex"), parse_class_list("p-4 bg-blue"))
+    assert px_eq(merged.padding_top, 16.0f32)
+    assert px_eq(merged.padding_bottom, 16.0f32)
+    assert opt_str_eq(merged.display, .Some("flex"))
+}
+
+test "style: spacing scale and later token overrides" {
+    let s1: lightitup.protocol.StyleProps = parse_class_list("p-4")
+    assert px_eq(s1.padding_top, 16.0f32) && px_eq(s1.padding_right, 16.0f32)
+    assert px_eq(s1.padding_bottom, 16.0f32) && px_eq(s1.padding_left, 16.0f32)
+    let s2: lightitup.protocol.StyleProps = parse_class_list("px-2")
+    assert px_eq(s2.padding_left, 8.0f32) && px_eq(s2.padding_right, 8.0f32)
+    assert s2.padding_top is .None && s2.padding_bottom is .None
+    let s3: lightitup.protocol.StyleProps = parse_class_list("p-4 px-1 py-2")
+    assert px_eq(s3.padding_top, 8.0f32) && px_eq(s3.padding_bottom, 8.0f32)
+    assert px_eq(s3.padding_left, 4.0f32) && px_eq(s3.padding_right, 4.0f32)
+    let s4: lightitup.protocol.StyleProps = parse_class_list("m-2 mx-1")
+    assert px_eq(s4.margin_top, 8.0f32) && px_eq(s4.margin_bottom, 8.0f32)
+    assert px_eq(s4.margin_left, 4.0f32) && px_eq(s4.margin_right, 4.0f32)
+}
+
+test "style: utility values reject NaN, Inf, and overflow" {
+    let s: lightitup.protocol.StyleProps = parse_class_list("opacity-nan opacity-inf p-nan gap-inf w-nan border-nan bg-red/nan bg-red/inf")
+    assert s.opacity is .None && s.padding_top is .None && s.gap is .None
+    assert s.width is .None && s.border_width is .None && s.background is .None
+    let ov: lightitup.protocol.StyleProps = parse_class_list("p-1e38 w-1e38 h-1e38 m-1e38")
+    assert ov.padding_top is .None && ov.width is .None && ov.height is .None && ov.margin_top is .None
+}
+
+test "style: resolve_node_style precedence class < inline < hover < active" {
+    let node: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    node.class_name = .Some("p-2 bg-red")
+    node.style = parse_class_list("p-3 bg-blue")
+    node.style.hover = .Some(Box.new(parse_class_list("p-5 bg-red")))
+    node.style.active = .Some(Box.new(parse_class_list("p-7 bg-green")))
+    let base: lightitup.protocol.StyleProps = resolve_node_style(node.clone(), false, false)
+    assert px_eq(base.padding_top, 12.0f32)
+    let hov: lightitup.protocol.StyleProps = resolve_node_style(node.clone(), true, false)
+    assert px_eq(hov.padding_top, 20.0f32)
+    let act: lightitup.protocol.StyleProps = resolve_node_style(node, true, true)
+    assert px_eq(act.padding_top, 28.0f32)
+    assert opt_str_eq(act.background, parse_class_list("bg-green").background)
+}

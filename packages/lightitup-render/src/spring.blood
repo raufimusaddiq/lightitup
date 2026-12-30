@@ -1,0 +1,329 @@
+/// Pure-Blood damped spring animator mirroring `crates/lightitup-render/src/spring.rs`
+/// and `specs/svg_spring`.
+namespace lightitup.render
+
+
+pub const SETTLE_POS_EPS: f32 = 0.005f32
+pub const SETTLE_VEL_EPS: f32 = 0.02f32
+
+@derive(Copy)
+pub struct SpringSpec {
+    pub stiffness: f32
+    pub damping: f32
+}
+
+pub fn spring_spec_snappy() -> SpringSpec {
+    SpringSpec { stiffness: 380.0f32, damping: 32.0f32 }
+}
+
+pub fn spring_spec_default() -> SpringSpec {
+    SpringSpec { stiffness: 240.0f32, damping: 26.0f32 }
+}
+
+pub fn spring_spec_calm() -> SpringSpec {
+    SpringSpec { stiffness: 150.0f32, damping: 22.0f32 }
+}
+
+@derive(Copy)
+pub struct SpringState {
+    pub value: f32
+    pub velocity: f32
+    pub target: f32
+    pub spec: SpringSpec
+}
+
+pub fn spring_state_new(initial: f32, spec: SpringSpec) -> SpringState {
+    SpringState { value: initial, velocity: 0.0f32, target: initial, spec }
+}
+
+pub fn SpringState.set_target(mut st: SpringState, target: f32) {
+    st.target = target
+}
+
+pub fn SpringState.is_moving(st: SpringState) -> bool {
+    std.f32.abs(st.value - st.target) >= SETTLE_POS_EPS
+        || std.f32.abs(st.velocity) >= SETTLE_VEL_EPS
+}
+
+/// Advances the spring by `dt` seconds. Returns `true` if still moving.
+pub fn SpringState.step(mut st: SpringState, dt_in: f32) -> bool {
+    if !std.f32.is_finite(dt_in)
+        || !std.f32.is_finite(st.value)
+        || !std.f32.is_finite(st.velocity)
+        || !std.f32.is_finite(st.target)
+    {
+        let reset: f32 = if std.f32.is_finite(st.target) { st.target } else { 0.0f32 }
+        st.value = reset
+        st.target = reset
+        st.velocity = 0.0f32
+        return false
+    }
+    let dt: f32 = if dt_in < 0.0f32 { 0.0f32 } else if dt_in > 0.05f32 { 0.05f32 } else { dt_in }
+    let disp: f32 = st.value - st.target
+    let force: f32 = -st.spec.stiffness * disp - st.spec.damping * st.velocity
+    st.velocity = st.velocity + force * dt
+    st.value = st.value + st.velocity * dt
+    if std.f32.abs(st.value - st.target) < SETTLE_POS_EPS
+        && std.f32.abs(st.velocity) < SETTLE_VEL_EPS
+    {
+        st.value = st.target
+        st.velocity = 0.0f32
+        return false
+    }
+    true
+}
+
+priv struct NodeSprings {
+    pub key: str
+    pub opacity: SpringState
+    pub scale: SpringState
+    pub translate_x: SpringState
+    pub translate_y: SpringState
+    pub width: SpringState
+    pub height: SpringState
+    pub has_bg: bool
+    pub bg_r: SpringState
+    pub bg_g: SpringState
+    pub bg_b: SpringState
+    pub bg_a: SpringState
+}
+
+priv fn spec_from_motion(motion: Option<lightitup.protocol.MotionSpec>) -> SpringSpec {
+    match motion {
+        .Some(m) => match m.spring {
+            .Some(sp) => if sp == "snappy" { spring_spec_snappy() }
+                else if sp == "calm" { spring_spec_calm() }
+                else { spring_spec_default() },
+            .None => spring_spec_default(),
+        },
+        .None => spring_spec_default(),
+    }
+}
+
+pub struct WidgetSpringAnimator {
+    nodes: Vec<NodeSprings>
+}
+
+pub fn widget_spring_animator_new() -> WidgetSpringAnimator {
+    WidgetSpringAnimator { nodes: [] }
+}
+
+priv fn find_spring_idx(nodes: [NodeSprings], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].key == key { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn key_in_list(keys: [str], key: str) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn WidgetSpringAnimator.sync_targets(mut anim: WidgetSpringAnimator, layout: ComputedLayout) {
+    let active_keys: Vec<str> = []
+    let i: u64 = 0u64
+    while i < layout.nodes.len() {
+        let has_motion: bool = (layout.nodes[i].node.motion is .Some(_))
+            || (layout.nodes[i].node.style.hover is .Some(_))
+            || (layout.nodes[i].node.style.active is .Some(_))
+        if has_motion {
+            match layout.nodes[i].node.key {
+                .Some(k) => {
+                    let key: str = k.clone()
+                    active_keys.push(key.clone())
+                    let spec: SpringSpec = spec_from_motion(layout.nodes[i].node.motion.clone())
+                    let target_opacity: f32 = layout.nodes[i].style.opacity ?? 1.0f32
+                    let (target_scale, target_tx, target_ty): (f32, f32, f32) = match layout.nodes[i].style.transform {
+                        .Some(tf) => (tf.scale ?? 1.0f32, tf.translate_x ?? 0.0f32, tf.translate_y ?? 0.0f32),
+                        .None => (1.0f32, 0.0f32, 0.0f32),
+                    }
+                    let target_bg: Option<Rgba> = match layout.nodes[i].style.background {
+                        .Some(bg_s) => match parse_paint(bg_s.clone()) {
+                            .Some(PaintFill.Solid { color }) => .Some(color),
+                            _ => .None,
+                        },
+                        .None => .None,
+                    }
+                    let nw: f32 = layout.nodes[i].width
+                    let nh: f32 = layout.nodes[i].height
+                    match find_spring_idx(anim.nodes.view_of(), key) {
+                        .Some(idx) => {
+                            anim.nodes[idx].opacity.spec = spec
+                            anim.nodes[idx].scale.spec = spec
+                            anim.nodes[idx].translate_x.spec = spec
+                            anim.nodes[idx].translate_y.spec = spec
+                            anim.nodes[idx].width.spec = spec
+                            anim.nodes[idx].height.spec = spec
+                            anim.nodes[idx].opacity.set_target(target_opacity)
+                            anim.nodes[idx].scale.set_target(target_scale)
+                            anim.nodes[idx].translate_x.set_target(target_tx)
+                            anim.nodes[idx].translate_y.set_target(target_ty)
+                            anim.nodes[idx].width.set_target(nw)
+                            anim.nodes[idx].height.set_target(nh)
+                            match target_bg {
+                                .Some(c) => {
+                                    if anim.nodes[idx].has_bg {
+                                        anim.nodes[idx].bg_r.spec = spec
+                                        anim.nodes[idx].bg_g.spec = spec
+                                        anim.nodes[idx].bg_b.spec = spec
+                                        anim.nodes[idx].bg_a.spec = spec
+                                        anim.nodes[idx].bg_r.set_target(c.r)
+                                        anim.nodes[idx].bg_g.set_target(c.g)
+                                        anim.nodes[idx].bg_b.set_target(c.b)
+                                        anim.nodes[idx].bg_a.set_target(c.a)
+                                    } else {
+                                        anim.nodes[idx].has_bg = true
+                                        anim.nodes[idx].bg_r = spring_state_new(c.r, spec)
+                                        anim.nodes[idx].bg_g = spring_state_new(c.g, spec)
+                                        anim.nodes[idx].bg_b = spring_state_new(c.b, spec)
+                                        anim.nodes[idx].bg_a = spring_state_new(c.a, spec)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {
+                            let (has_bg, bg_r, bg_g, bg_b, bg_a): (bool, SpringState, SpringState, SpringState, SpringState) = match target_bg {
+                                .Some(c) => (
+                                    true,
+                                    spring_state_new(c.r, spec),
+                                    spring_state_new(c.g, spec),
+                                    spring_state_new(c.b, spec),
+                                    spring_state_new(c.a, spec),
+                                ),
+                                .None => (
+                                    false,
+                                    spring_state_new(0.0f32, spec),
+                                    spring_state_new(0.0f32, spec),
+                                    spring_state_new(0.0f32, spec),
+                                    spring_state_new(0.0f32, spec),
+                                ),
+                            }
+                            anim.nodes.push(NodeSprings {
+                                key,
+                                opacity: spring_state_new(target_opacity, spec),
+                                scale: spring_state_new(target_scale, spec),
+                                translate_x: spring_state_new(target_tx, spec),
+                                translate_y: spring_state_new(target_ty, spec),
+                                width: spring_state_new(nw, spec),
+                                height: spring_state_new(nh, spec),
+                                has_bg,
+                                bg_r,
+                                bg_g,
+                                bg_b,
+                                bg_a,
+                            })
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    let kept: Vec<NodeSprings> = []
+    let k: u64 = 0u64
+    while k < anim.nodes.len() {
+        if key_in_list(active_keys.view_of(), anim.nodes[k].key.clone()) {
+            kept.push(anim.nodes[k].clone())
+        }
+        k = k + 1u64
+    }
+    anim.nodes = move kept
+}
+
+pub fn WidgetSpringAnimator.is_active(anim: WidgetSpringAnimator) -> bool {
+    let i: u64 = 0u64
+    while i < anim.nodes.len() {
+        let moving: bool = anim.nodes[i].opacity.is_moving()
+            || anim.nodes[i].scale.is_moving()
+            || anim.nodes[i].translate_x.is_moving()
+            || anim.nodes[i].translate_y.is_moving()
+            || anim.nodes[i].width.is_moving()
+            || anim.nodes[i].height.is_moving()
+            || (anim.nodes[i].has_bg && (
+                anim.nodes[i].bg_r.is_moving()
+                || anim.nodes[i].bg_g.is_moving()
+                || anim.nodes[i].bg_b.is_moving()
+                || anim.nodes[i].bg_a.is_moving()
+            ))
+        if moving { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn clamp01(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { 0.0f32 } else if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+pub fn WidgetSpringAnimator.step_and_apply(mut anim: WidgetSpringAnimator, dt: f32, mut layout: ComputedLayout) -> bool {
+    let any_moving: bool = false
+    let i: u64 = 0u64
+    while i < anim.nodes.len() {
+        if anim.nodes[i].opacity.step(dt) { any_moving = true }
+        if anim.nodes[i].scale.step(dt) { any_moving = true }
+        if anim.nodes[i].translate_x.step(dt) { any_moving = true }
+        if anim.nodes[i].translate_y.step(dt) { any_moving = true }
+        if anim.nodes[i].width.step(dt) { any_moving = true }
+        if anim.nodes[i].height.step(dt) { any_moving = true }
+        if anim.nodes[i].has_bg {
+            if anim.nodes[i].bg_r.step(dt) { any_moving = true }
+            if anim.nodes[i].bg_g.step(dt) { any_moving = true }
+            if anim.nodes[i].bg_b.step(dt) { any_moving = true }
+            if anim.nodes[i].bg_a.step(dt) { any_moving = true }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < layout.nodes.len() {
+        match layout.nodes[j].node.key {
+            .Some(k) => match find_spring_idx(anim.nodes.view_of(), k.clone()) {
+                .Some(idx) => {
+                    layout.nodes[j].style.opacity = .Some(clamp01(anim.nodes[idx].opacity.value))
+                    let w: f32 = anim.nodes[idx].width.value
+                    let h: f32 = anim.nodes[idx].height.value
+                    layout.nodes[j].width = if w < 0.0f32 { 0.0f32 } else { w }
+                    layout.nodes[j].height = if h < 0.0f32 { 0.0f32 } else { h }
+                    if anim.nodes[idx].has_bg {
+                        let r: u8 = rgba_to_u8(clamp01(anim.nodes[idx].bg_r.value))
+                        let g: u8 = rgba_to_u8(clamp01(anim.nodes[idx].bg_g.value))
+                        let b: u8 = rgba_to_u8(clamp01(anim.nodes[idx].bg_b.value))
+                        let a: f32 = clamp01(anim.nodes[idx].bg_a.value)
+                        layout.nodes[j].style.background = .Some("rgba(${r},${g},${b},${a})")
+                    }
+                    let rot: Option<f32> = match layout.nodes[j].style.transform {
+                        .Some(tf) => tf.rotate_deg,
+                        .None => .None,
+                    }
+                    let sc: f32 = anim.nodes[idx].scale.value
+                    let tx: f32 = anim.nodes[idx].translate_x.value
+                    let ty: f32 = anim.nodes[idx].translate_y.value
+                    if std.f32.abs(sc - 1.0f32) > 0.001f32
+                        || std.f32.abs(tx) > 0.01f32
+                        || std.f32.abs(ty) > 0.01f32
+                        || (rot is .Some(_))
+                    {
+                        let tf: lightitup.protocol.TransformSpec = lightitup.protocol.transform_spec_default()
+                        tf.scale = .Some(sc)
+                        tf.rotate_deg = rot
+                        tf.translate_x = .Some(tx)
+                        tf.translate_y = .Some(ty)
+                        layout.nodes[j].style.transform = .Some(tf)
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        j = j + 1u64
+    }
+    any_moving
+}

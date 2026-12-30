@@ -1,0 +1,684 @@
+/// Pure-Blood JSX-to-`__h`/`__Frag` transpiler and line-preserving module export rewriter.
+/// Correctly skips strings, comments, regex literals, and template literals (including nested
+/// `${...}` expressions) so WGSL generics like `vec4<f32>` and TS comparisons stay untouched.
+namespace lightitup.runtime
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn is_id_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8
+}
+
+priv fn is_id_cont(c: u8) -> bool {
+    is_id_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_tag_cont(c: u8) -> bool {
+    is_id_cont(c) || c == 46u8 || c == 45u8
+}
+
+priv fn is_lower_ascii(c: u8) -> bool {
+    c >= 97u8 && c <= 122u8
+}
+
+priv fn prev_word_is_expr_kw(src: [u8], end_pos: u64) -> bool {
+    let i: u64 = end_pos
+    while i > 0u64 && is_id_cont(src[i - 1u64]) { i = i - 1u64 }
+    let w: str = std.text.from_utf8_lossy(src[i..end_pos])
+    w == "return" || w == "case" || w == "throw" || w == "yield" || w == "await"
+        || w == "typeof" || w == "void" || w == "delete" || w == "in" || w == "of"
+        || w == "new" || w == "else" || w == "do" || w == "export" || w == "default"
+}
+
+priv fn is_jsx_expr_start(last_sig: u8, last_was_kw: bool, last_was_arrow: bool) -> bool {
+    if last_sig == 0u8 || last_was_kw || last_was_arrow { return true }
+    last_sig == 40u8 || last_sig == 91u8 || last_sig == 123u8 || last_sig == 44u8
+        || last_sig == 59u8 || last_sig == 58u8 || last_sig == 61u8 || last_sig == 63u8
+        || last_sig == 38u8 || last_sig == 124u8 || last_sig == 33u8 || last_sig == 43u8
+        || last_sig == 45u8 || last_sig == 42u8 || last_sig == 37u8 || last_sig == 94u8
+        || last_sig == 126u8 || last_sig == 62u8
+}
+
+priv fn can_start_regex(last_sig: u8, last_was_kw: bool, last_was_arrow: bool) -> bool {
+    is_jsx_expr_start(last_sig, last_was_kw, last_was_arrow)
+}
+
+priv fn escape_js_str(s: str) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn clean_jsx_text(raw: [u8]) -> Option<str> {
+    let has_nl: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 10u8 || raw[i] == 13u8 { has_nl = true; break }
+        i = i + 1u64
+    }
+    if !has_nl {
+        if raw.len() == 0u64 { return .None }
+        return .Some(std.text.from_utf8_lossy(raw))
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && is_ws(raw[lo]) { lo = lo + 1u64 }
+    while hi > lo && is_ws(raw[hi - 1u64]) { hi = hi - 1u64 }
+    if lo >= hi { return .None }
+    let j: u64 = lo
+    let in_sp: bool = false
+    while j < hi {
+        if is_ws(raw[j]) {
+            if !in_sp {
+                out.push_byte(32u8)
+                in_sp = true
+            }
+        } else {
+            out.push_byte(raw[j])
+            in_sp = false
+        }
+        j = j + 1u64
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn skip_string(src: [u8], start: u64, quote: u8) -> u64 {
+    let i: u64 = start + 1u64
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if ch == 92u8 {
+            i = i + 2u64
+            continue
+        }
+        if ch == quote {
+            return i + 1u64
+        }
+        i = i + 1u64
+    }
+    src.len()
+}
+
+priv fn skip_line_comment(src: [u8], start: u64) -> u64 {
+    let i: u64 = start + 2u64
+    while i < src.len() && src[i] != 10u8 { i = i + 1u64 }
+    i
+}
+
+priv fn skip_block_comment(src: [u8], start: u64) -> u64 {
+    let i: u64 = start + 2u64
+    while i + 1u64 < src.len() {
+        if src[i] == 42u8 && src[i + 1u64] == 47u8 { return i + 2u64 }
+        i = i + 1u64
+    }
+    src.len()
+}
+
+priv fn skip_regex(src: [u8], start: u64) -> u64 {
+    let i: u64 = start + 1u64
+    let in_class: bool = false
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if ch == 92u8 {
+            i = i + 2u64
+            continue
+        }
+        if ch == 10u8 || ch == 13u8 { return start + 1u64 }
+        if ch == 91u8 { in_class = true }
+        else if ch == 93u8 { in_class = false }
+        else if ch == 47u8 && !in_class {
+            i = i + 1u64
+            while i < src.len() && is_id_start(src[i]) { i = i + 1u64 }
+            return i
+        }
+        i = i + 1u64
+    }
+    src.len()
+}
+
+/// Scans a balanced `{...}` expression starting at `open_brace`, returning index right after matching `}`.
+priv fn find_matching_brace(src: [u8], open_brace: u64) -> Option<u64> {
+    let i: u64 = open_brace + 1u64
+    let depth: u64 = 1u64
+    let last_sig: u8 = 123u8
+    let last_kw: bool = false
+    let last_arrow: bool = false
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if is_ws(ch) { i = i + 1u64; continue }
+        if ch == 34u8 || ch == 39u8 {
+            i = skip_string(src, i, ch)
+            last_sig = ch; last_kw = false; last_arrow = false
+            continue
+        }
+        if ch == 96u8 {
+            i = skip_template(src, i)
+            last_sig = 96u8; last_kw = false; last_arrow = false
+            continue
+        }
+        if ch == 47u8 && i + 1u64 < src.len() {
+            if src[i + 1u64] == 47u8 { i = skip_line_comment(src, i); continue }
+            if src[i + 1u64] == 42u8 { i = skip_block_comment(src, i); continue }
+            if can_start_regex(last_sig, last_kw, last_arrow) {
+                i = skip_regex(src, i)
+                last_sig = 47u8; last_kw = false; last_arrow = false
+                continue
+            }
+        }
+        if ch == 123u8 {
+            depth = depth + 1u64
+            i = i + 1u64
+            last_sig = 123u8; last_kw = false; last_arrow = false
+            continue
+        }
+        if ch == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return .Some(i + 1u64) }
+            i = i + 1u64
+            last_sig = 125u8; last_kw = false; last_arrow = false
+            continue
+        }
+        if ch == 61u8 && i + 1u64 < src.len() && src[i + 1u64] == 62u8 {
+            last_sig = 62u8; last_kw = false; last_arrow = true
+            i = i + 2u64
+            continue
+        }
+        if is_id_start(ch) {
+            let ws: u64 = i
+            i = i + 1u64
+            while i < src.len() && is_id_cont(src[i]) { i = i + 1u64 }
+            last_kw = prev_word_is_expr_kw(src, i)
+            last_sig = 65u8
+            last_arrow = false
+            let _ = ws
+            continue
+        }
+        last_sig = ch
+        last_kw = false
+        last_arrow = false
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn skip_template(src: [u8], start: u64) -> u64 {
+    let i: u64 = start + 1u64
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if ch == 92u8 { i = i + 2u64; continue }
+        if ch == 96u8 { return i + 1u64 }
+        if ch == 36u8 && i + 1u64 < src.len() && src[i + 1u64] == 123u8 {
+            match find_matching_brace(src, i + 1u64) {
+                .Some(after) => { i = after; continue },
+                .None => return src.len(),
+            }
+        }
+        i = i + 1u64
+    }
+    src.len()
+}
+
+/// Parses a single JSX element starting at `start` (pointing at `<`), returning `(js_code, end_idx)`.
+/// Returns `.None` if this `<` is NOT a valid JSX element (e.g. comparison or TS generic).
+priv fn parse_jsx_element(src: [u8], start: u64, depth: u32) -> Option<(str, u64)> {
+    if depth > 64u32 || start >= src.len() || src[start] != 60u8 { return .None }
+    let i: u64 = start + 1u64
+    if i >= src.len() { return .None }
+
+    let is_frag: bool = false
+    let tag_name: str = ""
+    let self_closing: bool = false
+    let prop_parts: Vec<str> = []
+    let has_spread: bool = false
+
+    if src[i] == 62u8 {
+        is_frag = true
+        i = i + 1u64
+    } else if src[i] == 47u8 {
+        return .None
+    } else if is_id_start(src[i]) {
+        let ts: u64 = i
+        i = i + 1u64
+        while i < src.len() && is_tag_cont(src[i]) { i = i + 1u64 }
+        tag_name = std.text.from_utf8_lossy(src[ts..i])
+        // Scan attributes
+        let found_end: bool = false
+        while i < src.len() {
+            while i < src.len() && is_ws(src[i]) { i = i + 1u64 }
+            if i >= src.len() { return .None }
+            if src[i] == 47u8 && i + 1u64 < src.len() && src[i + 1u64] == 62u8 {
+                self_closing = true
+                i = i + 2u64
+                found_end = true
+                break
+            }
+            if src[i] == 62u8 {
+                i = i + 1u64
+                found_end = true
+                break
+            }
+            if src[i] == 123u8 {
+                // Spread attribute `{...expr}`
+                match find_matching_brace(src, i) {
+                    .Some(after) => {
+                        let inner: str = std.text.from_utf8_lossy(src[i + 1u64..after - 1u64])
+                        let trimmed: str = rt_trim(inner)
+                        let tb: Vec<u8> = std.bytes.of_str(trimmed.clone())
+                        if tb.len() >= 3u64 && tb[0u64] == 46u8 && tb[1u64] == 46u8 && tb[2u64] == 46u8 {
+                            let sp: str = std.text.from_utf8_lossy(tb[3u64..tb.len()])
+                            has_spread = true
+                            prop_parts.push("...(${transpile_jsx_range(sp, depth + 1u32)})")
+                            i = after
+                            continue
+                        }
+                        return .None
+                    },
+                    .None => return .None,
+                }
+            }
+            if !is_id_start(src[i]) { return .None }
+            let ks: u64 = i
+            i = i + 1u64
+            while i < src.len() && (is_id_cont(src[i]) || src[i] == 45u8 || src[i] == 58u8) { i = i + 1u64 }
+            let key: str = std.text.from_utf8_lossy(src[ks..i])
+            let key_emit: str = if rt_find_from(key, "-", 0u64) is .Some(_) || rt_find_from(key, ":", 0u64) is .Some(_) {
+                escape_js_str(key)
+            } else {
+                key
+            }
+            while i < src.len() && is_ws(src[i]) { i = i + 1u64 }
+            if i < src.len() && src[i] == 61u8 {
+                i = i + 1u64
+                while i < src.len() && is_ws(src[i]) { i = i + 1u64 }
+                if i >= src.len() { return .None }
+                if src[i] == 34u8 || src[i] == 39u8 {
+                    let end_s: u64 = skip_string(src, i, src[i])
+                    let lit: str = std.text.from_utf8_lossy(src[i..end_s])
+                    prop_parts.push("${key_emit}: ${lit}")
+                    i = end_s
+                } else if src[i] == 123u8 {
+                    match find_matching_brace(src, i) {
+                        .Some(after) => {
+                            let inner: str = std.text.from_utf8_lossy(src[i + 1u64..after - 1u64])
+                            let tx: str = transpile_jsx_range(inner, depth + 1u32)
+                            prop_parts.push("${key_emit}: (${tx})")
+                            i = after
+                        },
+                        .None => return .None,
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                prop_parts.push("${key_emit}: true")
+            }
+        }
+        if !found_end { return .None }
+    } else {
+        return .None
+    }
+
+    let callee_tag: str = if is_frag {
+        "__Frag"
+    } else {
+        let tb: Vec<u8> = std.bytes.of_str(tag_name.clone())
+        if tb.len() > 0u64 && is_lower_ascii(tb[0u64]) && rt_find_from(tag_name, ".", 0u64) is .None {
+            escape_js_str(tag_name.clone())
+        } else {
+            tag_name.clone()
+        }
+    }
+
+    let props_js: str = if prop_parts.len() == 0u64 {
+        "null"
+    } else if has_spread {
+        let ob: std.bytes.Bytes = std.bytes.Bytes.new()
+        ob.push_str("Object.assign({}")
+        let cur_obj: Vec<str> = []
+        let pi: u64 = 0u64
+        while pi < prop_parts.len() {
+            let p_str: str = prop_parts[pi].clone()
+            let pb: Vec<u8> = std.bytes.of_str(p_str.clone())
+            if pb.len() >= 3u64 && pb[0u64] == 46u8 && pb[1u64] == 46u8 && pb[2u64] == 46u8 {
+                if cur_obj.len() > 0u64 {
+                    ob.push_str(", { ")
+                    let ci: u64 = 0u64
+                    while ci < cur_obj.len() {
+                        if ci > 0u64 { ob.push_str(", ") }
+                        ob.push_str(cur_obj[ci].clone())
+                        ci = ci + 1u64
+                    }
+                    ob.push_str(" }")
+                    cur_obj.clear()
+                }
+                ob.push_str(", ")
+                ob.push_str(std.text.from_utf8_lossy(pb[3u64..pb.len()]))
+            } else {
+                cur_obj.push(p_str)
+            }
+            pi = pi + 1u64
+        }
+        if cur_obj.len() > 0u64 {
+            ob.push_str(", { ")
+            let ci: u64 = 0u64
+            while ci < cur_obj.len() {
+                if ci > 0u64 { ob.push_str(", ") }
+                ob.push_str(cur_obj[ci].clone())
+                ci = ci + 1u64
+            }
+            ob.push_str(" }")
+        }
+        ob.push_byte(41u8)
+        std.text.from_utf8_lossy(ob.view_of())
+    } else {
+        let ob: std.bytes.Bytes = std.bytes.Bytes.new()
+        ob.push_str("{ ")
+        let pi: u64 = 0u64
+        while pi < prop_parts.len() {
+            if pi > 0u64 { ob.push_str(", ") }
+            ob.push_str(prop_parts[pi].clone())
+            pi = pi + 1u64
+        }
+        ob.push_str(" }")
+        std.text.from_utf8_lossy(ob.view_of())
+    }
+
+    if self_closing {
+        return .Some(("__h(${callee_tag}, ${props_js})", i))
+    }
+
+    // Parse children until matching closing tag
+    let children: Vec<str> = []
+    let text_start: u64 = i
+    let closed: bool = false
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if ch == 60u8 {
+            // Flush preceding text
+            if i > text_start {
+                if clean_jsx_text(src[text_start..i]) is .Some(txt) {
+                    children.push(escape_js_str(txt))
+                }
+            }
+            if i + 1u64 < src.len() && src[i + 1u64] == 47u8 {
+                let ci: u64 = i + 2u64
+                if is_frag {
+                    while ci < src.len() && is_ws(src[ci]) { ci = ci + 1u64 }
+                    if ci < src.len() && src[ci] == 62u8 {
+                        i = ci + 1u64
+                        closed = true
+                        break
+                    }
+                    return .None
+                } else {
+                    let cts: u64 = ci
+                    while ci < src.len() && is_tag_cont(src[ci]) { ci = ci + 1u64 }
+                    let close_name: str = std.text.from_utf8_lossy(src[cts..ci])
+                    while ci < src.len() && is_ws(src[ci]) { ci = ci + 1u64 }
+                    if close_name == tag_name && ci < src.len() && src[ci] == 62u8 {
+                        i = ci + 1u64
+                        closed = true
+                        break
+                    }
+                    return .None
+                }
+            } else {
+                match parse_jsx_element(src, i, depth + 1u32) {
+                    .Some((child_js, after_child)) => {
+                        children.push(child_js)
+                        i = after_child
+                        text_start = i
+                        continue
+                    },
+                    .None => {
+                        i = i + 1u64
+                        continue
+                    },
+                }
+            }
+        } else if ch == 123u8 {
+            if i > text_start {
+                if clean_jsx_text(src[text_start..i]) is .Some(txt) {
+                    children.push(escape_js_str(txt))
+                }
+            }
+            match find_matching_brace(src, i) {
+                .Some(after) => {
+                    let inner: str = std.text.from_utf8_lossy(src[i + 1u64..after - 1u64])
+                    let stripped: str = strip_comments_only(inner)
+                    if rt_trim(stripped).len() > 0u64 {
+                        children.push(transpile_jsx_range(inner, depth + 1u32))
+                    }
+                    i = after
+                    text_start = i
+                    continue
+                },
+                .None => return .None,
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if !closed { return .None }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("__h(${callee_tag}, ${props_js}")
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        out.push_str(", ")
+        out.push_str(children[ci].clone())
+        ci = ci + 1u64
+    }
+    out.push_byte(41u8)
+    .Some((std.text.from_utf8_lossy(out.view_of()), i))
+}
+
+priv fn strip_comments_only(code: str) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(code)
+    let src: [u8] = bv.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        if src[i] == 47u8 && i + 1u64 < src.len() {
+            if src[i + 1u64] == 47u8 { i = skip_line_comment(src, i); continue }
+            if src[i + 1u64] == 42u8 { i = skip_block_comment(src, i); continue }
+        }
+        out.push_byte(src[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn emit_template_with_jsx(src: [u8], start: u64, depth: u32, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(96u8)
+    let i: u64 = start + 1u64
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if ch == 92u8 {
+            out.push_byte(ch)
+            if i + 1u64 < src.len() { out.push_byte(src[i + 1u64]); i = i + 2u64 } else { i = i + 1u64 }
+            continue
+        }
+        if ch == 96u8 {
+            out.push_byte(96u8)
+            return i + 1u64
+        }
+        if ch == 36u8 && i + 1u64 < src.len() && src[i + 1u64] == 123u8 {
+            match find_matching_brace(src, i + 1u64) {
+                .Some(after) => {
+                    out.push_str("$${")
+                    let inner: str = std.text.from_utf8_lossy(src[i + 2u64..after - 1u64])
+                    out.push_str(transpile_jsx_range(inner, depth + 1u32))
+                    out.push_byte(125u8)
+                    i = after
+                    continue
+                },
+                .None => {
+                    out.push_str(std.text.from_utf8_lossy(src[i..src.len()]))
+                    return src.len()
+                },
+            }
+        }
+        out.push_byte(ch)
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn transpile_jsx_range(code: str, depth: u32) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(code)
+    let src: [u8] = bv.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let last_sig: u8 = 0u8
+    let last_kw: bool = false
+    let last_arrow: bool = false
+    while i < src.len() {
+        let ch: u8 = src[i]
+        if is_ws(ch) {
+            out.push_byte(ch)
+            i = i + 1u64
+            continue
+        }
+        if ch == 34u8 || ch == 39u8 {
+            let end_s: u64 = skip_string(src, i, ch)
+            out.push_str(std.text.from_utf8_lossy(src[i..end_s]))
+            i = end_s
+            last_sig = ch; last_kw = false; last_arrow = false
+            continue
+        }
+        if ch == 96u8 {
+            i = emit_template_with_jsx(src, i, depth, mut out)
+            last_sig = 96u8; last_kw = false; last_arrow = false
+            continue
+        }
+        if ch == 47u8 && i + 1u64 < src.len() {
+            if src[i + 1u64] == 47u8 {
+                let end_c: u64 = skip_line_comment(src, i)
+                out.push_str(std.text.from_utf8_lossy(src[i..end_c]))
+                i = end_c
+                continue
+            }
+            if src[i + 1u64] == 42u8 {
+                let end_c: u64 = skip_block_comment(src, i)
+                out.push_str(std.text.from_utf8_lossy(src[i..end_c]))
+                i = end_c
+                continue
+            }
+            if can_start_regex(last_sig, last_kw, last_arrow) {
+                let end_r: u64 = skip_regex(src, i)
+                out.push_str(std.text.from_utf8_lossy(src[i..end_r]))
+                i = end_r
+                last_sig = 47u8; last_kw = false; last_arrow = false
+                continue
+            }
+        }
+        if ch == 60u8 && is_jsx_expr_start(last_sig, last_kw, last_arrow) {
+            match parse_jsx_element(src, i, depth) {
+                .Some((jsx_js, after_jsx)) => {
+                    out.push_str(jsx_js)
+                    i = after_jsx
+                    last_sig = 41u8; last_kw = false; last_arrow = false
+                    continue
+                },
+                .None => {},
+            }
+        }
+        if ch == 61u8 && i + 1u64 < src.len() && src[i + 1u64] == 62u8 {
+            out.push_str("=>")
+            i = i + 2u64
+            last_sig = 62u8; last_kw = false; last_arrow = true
+            continue
+        }
+        if is_id_start(ch) {
+            let ws: u64 = i
+            i = i + 1u64
+            while i < src.len() && is_id_cont(src[i]) { i = i + 1u64 }
+            out.push_str(std.text.from_utf8_lossy(src[ws..i]))
+            last_kw = prev_word_is_expr_kw(src, i)
+            last_sig = 65u8
+            last_arrow = false
+            continue
+        }
+        out.push_byte(ch)
+        last_sig = ch; last_kw = false; last_arrow = false
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn starts_with_bytes(s: [u8], prefix: str) -> bool {
+    let pv: Vec<u8> = std.bytes.of_str(prefix)
+    if pv.len() > s.len() { return false }
+    let i: u64 = 0u64
+    while i < pv.len() {
+        if s[i] != pv[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Line-preserving module export rewrite:
+/// - `export default ...` -> `globalThis.__widget_default = ...`
+/// - `export <decl>` -> `<decl>`
+pub fn rewrite_module_exports(code: str) -> str {
+    let lines: Vec<str> = rt_split_byte(code, 10u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        if li > 0u64 { out.push_byte(10u8) }
+        let line: str = lines[li].clone()
+        let lv: Vec<u8> = std.bytes.of_str(line.clone())
+        let lb: [u8] = lv.view_of()
+        let ind: u64 = 0u64
+        while ind < lb.len() && (lb[ind] == 32u8 || lb[ind] == 9u8) { ind = ind + 1u64 }
+        let indent_s: str = std.text.from_utf8_lossy(lb[0u64..ind])
+        let rest_b: [u8] = lb[ind..lb.len()]
+        if starts_with_bytes(rest_b, "export default") {
+            let after_len: u64 = 14u64
+            if rest_b.len() == after_len || is_ws(rest_b[after_len]) {
+                out.push_str(indent_s)
+                out.push_str("globalThis.__widget_default =")
+                out.push_str(std.text.from_utf8_lossy(rest_b[after_len..rest_b.len()]))
+            } else {
+                out.push_str(line)
+            }
+        } else if starts_with_bytes(rest_b, "export ") {
+            out.push_str(indent_s)
+            out.push_str(std.text.from_utf8_lossy(rest_b[7u64..rest_b.len()]))
+        } else {
+            out.push_str(line)
+        }
+        li = li + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Transpiles TSX/JSX into classic `__h` / `__Frag` calls and rewrites ES module exports.
+/// TypeScript type erasure is handled natively by Psychoscript (`typescript: true`).
+pub fn transpile_tsx(source: str, filename: str) -> Result<str, str> {
+    let lower: str = rt_ascii_lower(filename)
+    let is_jsx: bool = rt_ends_with(lower, ".tsx") || rt_ends_with(lower, ".jsx")
+    let body: str = if is_jsx {
+        transpile_jsx_range(source, 0u32)
+    } else {
+        source.clone()
+    }
+    .Ok(rewrite_module_exports(body))
+}

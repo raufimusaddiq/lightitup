@@ -1,0 +1,118 @@
+/// Hardened localhost-only HTTP webhook (`POST /push/<topic>`) enforcing exact precedence:
+/// malformed (400) > bad Origin (403) > missing/invalid Bearer (401) > non-POST (405)
+/// > bad path (404) > invalid JSON (400) > 200 OK.
+namespace lightitup.daemon
+
+pub struct WebhookPush {
+    pub topic: str
+    pub data: lightitup.protocol.JsonValue
+    pub ttl_ms: Option<u64>
+}
+
+pub struct WebhookReply {
+    pub status: str
+    pub body: str
+    pub push: Option<WebhookPush>
+}
+
+pub fn handle_webhook_http_request(raw: str, expected_token: str) -> WebhookReply {
+    let sep_idx: u64 = match d_find_from(raw.clone(), "\r\n\r\n", 0u64) {
+        .Some(idx) => idx,
+        .None => return WebhookReply {
+            status: "400 Bad Request",
+            body: "{\"error\":\"malformed HTTP request\"}",
+            push: .None,
+        },
+    }
+    let total: u64 = std.bytes.of_str(raw.clone()).len()
+    let head: str = d_substr(raw.clone(), 0u64, sep_idx)
+    let body: str = d_substr(raw, sep_idx + 4u64, total)
+
+    let lines: Vec<str> = d_split_byte(head, 10u8)
+    let req_line: str = if lines.len() > 0u64 { d_trim(lines[0u64].clone()) } else { "" }
+    let req_parts: Vec<str> = d_split_byte(req_line, 32u8)
+    let method: str = if req_parts.len() > 0u64 { d_trim(req_parts[0u64].clone()) } else { "" }
+    let path: str = if req_parts.len() > 1u64 { d_trim(req_parts[1u64].clone()) } else { "" }
+
+    let auth_ok: bool = false
+    let origin_bad: bool = false
+    let expected_hdr: str = "Bearer ${expected_token}"
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line: str = d_trim(lines[li].clone())
+        if d_find_from(line.clone(), ":", 0u64) is .Some(col) {
+            let llen: u64 = std.bytes.of_str(line.clone()).len()
+            let key: str = d_ascii_lower(d_trim(d_substr(line.clone(), 0u64, col)))
+            let val: str = d_trim(d_substr(line, col + 1u64, llen))
+            if key == "authorization" && val == expected_hdr {
+                auth_ok = true
+            }
+            if key == "origin" && !is_loopback_http_origin(val) {
+                origin_bad = true
+            }
+        }
+        li = li + 1u64
+    }
+
+    if origin_bad {
+        return WebhookReply { status: "403 Forbidden", body: "{\"error\":\"invalid origin\"}", push: .None }
+    }
+    if !auth_ok {
+        return WebhookReply { status: "401 Unauthorized", body: "{\"error\":\"missing or invalid bearer token\"}", push: .None }
+    }
+    if d_ascii_lower(method) != "post" {
+        return WebhookReply { status: "405 Method Not Allowed", body: "{\"error\":\"expected POST\"}", push: .None }
+    }
+
+    let path_len: u64 = std.bytes.of_str(path.clone()).len()
+    let (path_only, query): (str, str) = match d_find_from(path.clone(), "?", 0u64) {
+        .Some(qi) => (d_substr(path.clone(), 0u64, qi), d_substr(path, qi + 1u64, path_len)),
+        .None => (path, ""),
+    }
+    if !d_starts_with(path_only.clone(), "/push/") {
+        return WebhookReply { status: "404 Not Found", body: "{\"error\":\"expected POST /push/<topic>\"}", push: .None }
+    }
+    let po_len: u64 = std.bytes.of_str(path_only.clone()).len()
+    let topic: str = d_substr(path_only, 6u64, po_len)
+    if topic.len() == 0u64 {
+        return WebhookReply { status: "404 Not Found", body: "{\"error\":\"expected POST /push/<topic>\"}", push: .None }
+    }
+
+    let ttl_ms: Option<u64> = .None
+    if query.len() > 0u64 {
+        let pairs: Vec<str> = d_split_byte(query, 38u8)
+        let pi: u64 = 0u64
+        while pi < pairs.len() {
+            let pair: str = pairs[pi].clone()
+            if d_find_from(pair.clone(), "=", 0u64) is .Some(eq) {
+                let plen: u64 = std.bytes.of_str(pair.clone()).len()
+                let k: str = d_substr(pair.clone(), 0u64, eq)
+                let v: str = d_substr(pair, eq + 1u64, plen)
+                if k == "ttlMs" || k == "ttl_ms" {
+                    let parsed: Option<u64> = try std.num.parse_u64(v)
+                    if parsed is .Some(n) { ttl_ms = .Some(n) }
+                }
+            }
+            pi = pi + 1u64
+        }
+    }
+
+    let data: lightitup.protocol.JsonValue = match lightitup.protocol.json_parse(d_trim(body)) {
+        .Ok(v) => move v,
+        .Err(_) => return WebhookReply { status: "400 Bad Request", body: "{\"error\":\"invalid JSON body\"}", push: .None },
+    }
+    let ttl_j: lightitup.protocol.JsonValue = match ttl_ms {
+        .Some(t) => lightitup.protocol.json_int(t.to_i64()),
+        .None => lightitup.protocol.json_null(),
+    }
+    let resp_body: str = lightitup.protocol.json_encode(lightitup.protocol.json_object([
+        ("pushed", lightitup.protocol.json_bool(true)),
+        ("topic", lightitup.protocol.json_str(topic.clone())),
+        ("ttlMs", move ttl_j),
+    ]))
+    WebhookReply {
+        status: "200 OK",
+        body: resp_body,
+        push: .Some(WebhookPush { topic, data: move data, ttl_ms }),
+    }
+}

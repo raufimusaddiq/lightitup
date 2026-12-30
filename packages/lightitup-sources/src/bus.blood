@@ -1,0 +1,167 @@
+/// TopicBus state machine with mock shadowing and TTL expiry mirroring
+/// `crates/lightitup-sources/src/bus.rs` and `specs/sources_dsp_bus`.
+namespace lightitup.sources
+
+pub struct BusLiveEntry {
+    pub topic: str
+    pub envelope: lightitup.protocol.TopicEnvelope
+    pub deadline_ms: Option<i64>
+}
+
+pub struct BusMockEntry {
+    pub topic: str
+    pub data: lightitup.protocol.JsonValue
+}
+
+pub struct TopicBus {
+    live: Vec<BusLiveEntry>
+    mocks: Vec<BusMockEntry>
+}
+
+pub fn topic_bus_new() -> TopicBus {
+    TopicBus { live: [], mocks: [] }
+}
+
+priv fn find_live_idx(items: [BusLiveEntry], topic: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].topic == topic { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_mock_idx(items: [BusMockEntry], topic: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].topic == topic { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn TopicBus.publish(mut bus: TopicBus, env: lightitup.protocol.TopicEnvelope) {
+    let topic: str = env.topic.clone()
+    match find_live_idx(bus.live.view_of(), topic.clone()) {
+        .Some(idx) => {
+            bus.live[idx].envelope = env.clone()
+            bus.live[idx].deadline_ms = .None
+        },
+        .None => bus.live.push(BusLiveEntry { topic, envelope: env.clone(), deadline_ms: .None }),
+    }
+}
+
+pub fn TopicBus.publish_with_ttl(
+    mut bus: TopicBus,
+    env: lightitup.protocol.TopicEnvelope,
+    ttl_ms: Option<u64>,
+    now_ms: i64,
+) {
+    let deadline: Option<i64> = match ttl_ms {
+        .Some(ms) => {
+            if ms == 0u64 || ms > 9_000_000_000_000_000_000u64 {
+                .None
+            } else {
+                let d_u: i64 = ms.to_i64()
+                if now_ms > 0i64 && now_ms > 9_223_372_036_854_775_807i64 - d_u {
+                    .None
+                } else {
+                    .Some(now_ms + d_u)
+                }
+            }
+        },
+        .None => .None,
+    }
+    let topic: str = env.topic.clone()
+    match find_live_idx(bus.live.view_of(), topic.clone()) {
+        .Some(idx) => {
+            bus.live[idx].envelope = env.clone()
+            bus.live[idx].deadline_ms = deadline
+        },
+        .None => bus.live.push(BusLiveEntry { topic, envelope: env.clone(), deadline_ms: deadline }),
+    }
+}
+
+pub fn TopicBus.prune_expired(mut bus: TopicBus, now_ms: i64) -> Vec<str> {
+    let expired: Vec<str> = []
+    let kept: Vec<BusLiveEntry> = []
+    let i: u64 = 0u64
+    while i < bus.live.len() {
+        let is_exp: bool = match bus.live[i].deadline_ms {
+            .Some(dl) => now_ms >= dl,
+            .None => false,
+        }
+        if is_exp {
+            expired.push(bus.live[i].topic.clone())
+        } else {
+            kept.push(bus.live[i].clone())
+        }
+        i = i + 1u64
+    }
+    bus.live = move kept
+    move expired
+}
+
+pub fn TopicBus.set_mock(mut bus: TopicBus, topic: str, data: lightitup.protocol.JsonValue) {
+    match find_mock_idx(bus.mocks.view_of(), topic.clone()) {
+        .Some(idx) => { bus.mocks[idx].data = data.clone() },
+        .None => bus.mocks.push(BusMockEntry { topic: topic.clone(), data: data.clone() }),
+    }
+}
+
+pub fn TopicBus.clear_mock(mut bus: TopicBus, topic: str) {
+    match find_mock_idx(bus.mocks.view_of(), topic) {
+        .Some(idx) => {
+            let _ = (try bus.mocks.remove(idx)).ok()
+        },
+        .None => {},
+    }
+}
+
+pub fn TopicBus.clear_all_mocks(mut bus: TopicBus) {
+    bus.mocks.clear()
+}
+
+pub fn TopicBus.get_data(bus: TopicBus, topic: str) -> Option<lightitup.protocol.JsonValue> {
+    match find_mock_idx(bus.mocks.view_of(), topic.clone()) {
+        .Some(idx) => return .Some(bus.mocks[idx].data.clone()),
+        .None => {},
+    }
+    match find_live_idx(bus.live.view_of(), topic) {
+        .Some(idx) => .Some(bus.live[idx].envelope.data.clone()),
+        .None => .None,
+    }
+}
+
+pub fn TopicBus.snapshot_data_map(bus: TopicBus) -> Vec<(str, lightitup.protocol.JsonValue)> {
+    let out: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < bus.live.len() {
+        out.push((bus.live[i].topic.clone(), bus.live[i].envelope.data.clone()))
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < bus.mocks.len() {
+        let topic: str = bus.mocks[j].topic.clone()
+        let replaced: bool = false
+        let k: u64 = 0u64
+        while k < out.len() {
+            if out[k].0 == topic {
+                out[k] = (topic.clone(), bus.mocks[j].data.clone())
+                replaced = true
+                break
+            }
+            k = k + 1u64
+        }
+        if !replaced {
+            out.push((topic, bus.mocks[j].data.clone()))
+        }
+        j = j + 1u64
+    }
+    move out
+}
+
+pub fn TopicBus.snapshot_json(bus: TopicBus) -> lightitup.protocol.JsonValue {
+    let entries: Vec<(str, lightitup.protocol.JsonValue)> = bus.snapshot_data_map()
+    lightitup.protocol.json_object(move entries)
+}

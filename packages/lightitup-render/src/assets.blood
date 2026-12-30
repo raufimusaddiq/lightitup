@@ -1,0 +1,289 @@
+/// Shared, strictly confined asset resolution for widget trees
+/// mirroring `crates/lightitup-render/src/assets.rs` and `specs/layout_assets`.
+namespace lightitup.render
+
+pub shareable extern service RenderHostAbi {
+    fn liup_render_canonical_file(path: [u8], mut out: [u8]) -> i64 = "liup_render_canonical_file"
+    fn liup_render_canonical_dir(path: [u8], mut out: [u8]) -> i64 = "liup_render_canonical_dir"
+    fn liup_render_probe_gpu(mut out: [u8]) -> i64 = "liup_render_probe_gpu"
+    fn liup_render_present_rgba(hwnd: u64, rgba: [u8], width: u32, height: u32, corner_radius: f32) -> i32 = "liup_render_present_rgba"
+}
+
+priv fn read_render_ffi_str(n: i64, buf: [u8]) -> Option<str> {
+    if n < 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    if len > buf.len() { return .None }
+    .Some(std.text.from_utf8_lossy(buf[0u64..len]))
+}
+
+pub fn canonicalize_file(path: str) -> Option<str> needs { RenderHostAbi } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096u64)
+    let bytes: [u8] = path
+    let n: i64 = RenderHostAbi.liup_render_canonical_file(bytes, mut buf)
+    read_render_ffi_str(n, buf.view_of())
+}
+
+pub fn canonicalize_dir(path: str) -> Option<str> needs { RenderHostAbi } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096u64)
+    let bytes: [u8] = path
+    let n: i64 = RenderHostAbi.liup_render_canonical_dir(bytes, mut buf)
+    read_render_ffi_str(n, buf.view_of())
+}
+
+/// Validates and joins `asset://` URIs strictly under `<base_dir>/assets/`. Passes `data:` URIs through.
+pub fn resolve_asset_uri(uri_in: str, base_dir: Option<str>) -> Result<str, str> {
+    let uri: str = trim_ascii(uri_in)
+    if str_starts_with(uri, "data:") {
+        return .Ok(uri)
+    }
+    if !str_starts_with(uri, "asset://") {
+        return .Err("`${uri}` is not an asset:// or data: URI")
+    }
+    let base: str = match base_dir {
+        .Some(b) => b.clone(),
+        .None => return .Err("`${uri}` needs a widget bundle directory; inline drafts can only use data: URIs"),
+    }
+    let ub_v: Vec<u8> = std.bytes.of_str(uri)
+    let ub: [u8] = ub_v.view_of()
+    let raw_rel: str = slice_ascii(ub, 8u64, ub.len())
+    // Reject UNC/authority escapes like asset:////server/share or asset://\\server\share
+    if str_starts_with(raw_rel, "//") || str_starts_with(raw_rel, "\\") {
+        return .Err("`${uri}` escapes widget assets directory")
+    }
+    // Strip a single leading `/` (asset:///icons/logo.png)
+    let rel: str = match strip_prefix(raw_rel, "/") {
+        .Some(r) => r,
+        .None => raw_rel,
+    }
+    // Reject backslashes, colons (drive letters/streams), NULs, and percent-encoded dots
+    let rb_v: Vec<u8> = std.bytes.of_str(rel)
+    let rb: [u8] = rb_v.view_of()
+    if rb.len() == 0u64 {
+        return .Err("`${uri}` is empty")
+    }
+    let i: u64 = 0u64
+    while i < rb.len() {
+        let ch: u8 = rb[i]
+        if ch == 92u8 || ch == 58u8 || ch == 0u8 {
+            return .Err("`${uri}` contains forbidden path character")
+        }
+        i = i + 1u64
+    }
+    let low_rel: str = ascii_lower(rel)
+    if str_contains(low_rel, "%2e") || str_contains(low_rel, "%2f") || str_contains(low_rel, "%5c") {
+        return .Err("`${uri}` contains encoded path escape")
+    }
+    // Split on `/` and validate every segment strictly
+    let parts: Vec<str> = split_by_byte(rel, 47u8)
+    let clean: Vec<str> = []
+    let p: u64 = 0u64
+    while p < parts.len() {
+        let seg: str = parts[p].clone()
+        if seg == ".." {
+            return .Err("`${uri}` contains parent traversal `..`")
+        }
+        if std.bytes.of_str(seg).len() > 0u64 && seg != "." {
+            clean.push(seg)
+        }
+        p = p + 1u64
+    }
+    if clean.len() == 0u64 {
+        return .Err("`${uri}` resolves to assets directory root")
+    }
+    let sep: str = if str_contains(base, "\\") && !str_contains(base, "/") { "\\" } else { "/" }
+    let base_trimmed: str = trim_trailing_seps(base)
+    let joined: str = "${base_trimmed}${sep}assets"
+    let j: u64 = 0u64
+    while j < clean.len() {
+        joined = "${joined}${sep}${clean[j]}"
+        j = j + 1u64
+    }
+    .Ok(joined)
+}
+
+priv fn trim_trailing_seps(s: str) -> str {
+    let b_v: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = b_v.view_of()
+    let hi: u64 = b.len()
+    while hi > 1u64 && (b[hi - 1u64] == 47u8 || b[hi - 1u64] == 92u8) {
+        hi = hi - 1u64
+    }
+    slice_ascii(b, 0u64, hi)
+}
+
+pub fn str_contains(haystack: str, needle: str) -> bool {
+    let hb_v: Vec<u8> = std.bytes.of_str(haystack)
+    let hb: [u8] = hb_v.view_of()
+    let nb_v: Vec<u8> = std.bytes.of_str(needle)
+    let nb: [u8] = nb_v.view_of()
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn split_by_byte(s: str, sep: u8) -> Vec<str> {
+    let b_v: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = b_v.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == sep {
+            out.push(slice_ascii(b, start, i))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(slice_ascii(b, start, b.len()))
+    move out
+}
+
+priv fn is_canonical_child(file_path: str, root_dir: str) -> bool {
+    if file_path == root_dir { return false }
+    let root_clean: str = trim_trailing_seps(root_dir)
+    if str_starts_with(file_path, "${root_clean}/") { return true }
+    if str_starts_with(file_path, "${root_clean}\\") { return true }
+    false
+}
+
+priv fn reject_diag(source: str, why: str) -> lightitup.protocol.Diagnostic {
+    let d: lightitup.protocol.Diagnostic = lightitup.protocol.diagnostic_error("asset_path_rejected", why)
+    let d2: lightitup.protocol.Diagnostic = lightitup.protocol.diagnostic_with_hint(
+        move d,
+        "reference files as asset://<path under the widget's assets/ folder> or embed a data: URI",
+    )
+    lightitup.protocol.diagnostic_with_source(move d2, source)
+}
+
+priv fn check_slot(
+    slot: Option<str>,
+    base_dir: Option<str>,
+    source: str,
+    mut out: Vec<lightitup.protocol.Diagnostic>,
+) -> Option<str> needs { RenderHostAbi } {
+    let raw: str = match slot {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    let uri: str = trim_ascii(raw)
+    if str_starts_with(uri, "data:") {
+        return .Some(raw)
+    }
+    if !str_starts_with(uri, "asset://") {
+        out.push(reject_diag(source, "`${uri}` is not an asset:// or data: URI"))
+        return .None
+    }
+    let base: str = match base_dir {
+        .Some(b) => b.clone(),
+        .None => {
+            out.push(reject_diag(source, "`${uri}` needs a widget bundle directory; inline drafts can only use data: URIs"))
+            return .None
+        },
+    }
+    let candidate: str = match resolve_asset_uri(uri, .Some(base.clone())) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            out.push(reject_diag(source, e))
+            return .None
+        },
+    }
+    let assets_dir: str = "${trim_trailing_seps(base)}/assets"
+    let root_opt: Option<str> = canonicalize_dir(assets_dir)
+    let file_opt: Option<str> = canonicalize_file(candidate.clone())
+    match (file_opt, root_opt) {
+        (.Some(file_canon), .Some(root_canon)) => {
+            if !is_canonical_child(file_canon.clone(), root_canon) {
+                out.push(reject_diag(source, "`${uri}` resolves outside the widget's assets/ folder"))
+                return .None
+            }
+            .Some(file_canon)
+        },
+        _ => {
+            let d: lightitup.protocol.Diagnostic = lightitup.protocol.diagnostic_error(
+                "asset_not_found",
+                "`${uri}` does not exist (${candidate})",
+            )
+            let d2: lightitup.protocol.Diagnostic = lightitup.protocol.diagnostic_with_hint(
+                move d,
+                "put the file under the widget's assets/ folder",
+            )
+            out.push(lightitup.protocol.diagnostic_with_source(move d2, source))
+            .None
+        },
+    }
+}
+
+pub fn resolve_widget_assets(mut node: lightitup.protocol.WidgetNode, base_dir: Option<str>) -> Vec<lightitup.protocol.Diagnostic> needs { RenderHostAbi } {
+    let out: Vec<lightitup.protocol.Diagnostic> = []
+    walk_assets(mut node, base_dir, mut out)
+    move out
+}
+
+priv fn walk_assets(
+    mut node: lightitup.protocol.WidgetNode,
+    base_dir: Option<str>,
+    mut out: Vec<lightitup.protocol.Diagnostic>,
+) needs { RenderHostAbi } {
+    match (node.image.clone(), base_dir.clone()) {
+        (.Some(src), .Some(b)) => {
+            if str_starts_with(src, "asset://") {
+                match resolve_asset_uri(src, .Some(b)) {
+                    .Ok(resolved) => { node.image = .Some(resolved) },
+                    .Err(_) => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    match node.scene3d.clone() {
+        .Some(scene) => {
+            let k: u64 = 0u64
+            while k < scene.diagnostics.len() {
+                out.push(scene.diagnostics[k].clone())
+                k = k + 1u64
+            }
+            scene.diagnostics.clear()
+            let i: u64 = 0u64
+            while i < scene.meshes.len() {
+                let who: str = scene.meshes[i].key.clone() ?? "${i}"
+                scene.meshes[i].map = check_slot(scene.meshes[i].map.clone(), base_dir.clone(), "mesh:${who}.map", mut out)
+                scene.meshes[i].normal_map = check_slot(scene.meshes[i].normal_map.clone(), base_dir.clone(), "mesh:${who}.normalMap", mut out)
+                scene.meshes[i].roughness_map = check_slot(scene.meshes[i].roughness_map.clone(), base_dir.clone(), "mesh:${who}.roughnessMap", mut out)
+                scene.meshes[i].metalness_map = check_slot(scene.meshes[i].metalness_map.clone(), base_dir.clone(), "mesh:${who}.metalnessMap", mut out)
+                scene.meshes[i].emissive_map = check_slot(scene.meshes[i].emissive_map.clone(), base_dir.clone(), "mesh:${who}.emissiveMap", mut out)
+                scene.meshes[i].ao_map = check_slot(scene.meshes[i].ao_map.clone(), base_dir.clone(), "mesh:${who}.aoMap", mut out)
+                scene.meshes[i].model = check_slot(scene.meshes[i].model.clone(), base_dir.clone(), "mesh:${who}.model", mut out)
+                i = i + 1u64
+            }
+            match scene.environment.clone() {
+                .Some(env) => {
+                    env.map = check_slot(env.map.clone(), base_dir.clone(), "environment.map", mut out)
+                    scene.environment = .Some(move env)
+                },
+                .None => {},
+            }
+            node.scene3d = .Some(move scene)
+        },
+        .None => {},
+    }
+    let c: u64 = 0u64
+    while c < node.children.len() {
+        walk_assets(mut node.children[c], base_dir.clone(), mut out)
+        c = c + 1u64
+    }
+}

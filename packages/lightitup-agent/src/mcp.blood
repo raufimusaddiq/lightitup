@@ -1,0 +1,920 @@
+/// Native Model Context Protocol (MCP) server for LightItUp speaking JSON-RPC 2.0
+/// over stdio and hardened loopback-only HTTP (strict Origin validation + Bearer token auth).
+namespace lightitup.agent
+
+pub struct McpServerConfig {
+    pub pipe_name: str
+    pub bearer_token: str
+}
+
+pub fn mcp_server_config_default() -> McpServerConfig needs { lightitup.daemon.IpcHostAbi } {
+    McpServerConfig {
+        pipe_name: lightitup.daemon.default_pipe_name(),
+        bearer_token: "",
+    }
+}
+
+pub enum HttpGate {
+    Allow
+    ForbiddenOrigin
+    Unauthorized
+}
+
+pub fn is_loopback_http_origin(origin: str) -> bool {
+    lightitup.daemon.is_loopback_http_origin(origin)
+}
+
+priv fn mcp_split_lines(s: str) -> Vec<str> {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end: u64 = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(std.text.from_utf8_lossy(b[start..end]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < b.len() {
+        let end: u64 = if b[b.len() - 1u64] == 13u8 && b.len() > start { b.len() - 1u64 } else { b.len() }
+        out.push(std.text.from_utf8_lossy(b[start..end]))
+    }
+    move out
+}
+
+/// Validates a raw HTTP request head against loopback `Origin` rules (403) BEFORE Bearer auth (401).
+pub fn check_mcp_http_request(head: str, token: str) -> HttpGate {
+    let auth_ok: bool = false
+    let origin_bad: bool = false
+    let expected: str = "Bearer ${token}"
+    let lines: Vec<str> = mcp_split_lines(head)
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if a_find_from(line.clone(), ":", 0u64) is .Some(colon) {
+            let key: str = a_ascii_lower(a_trim(a_substr(line.clone(), 0u64, colon)))
+            let val: str = a_trim(a_substr(line, colon + 1u64, std.bytes.of_str(lines[i].clone()).len()))
+            if key == "authorization" && val == expected {
+                auth_ok = true
+            }
+            if key == "origin" && !is_loopback_http_origin(val) {
+                origin_bad = true
+            }
+        }
+        i = i + 1u64
+    }
+    if origin_bad {
+        HttpGate.ForbiddenOrigin
+    } else if !auth_ok {
+        HttpGate.Unauthorized
+    } else {
+        HttpGate.Allow
+    }
+}
+
+priv fn mcp_text_tool_result(val: lightitup.protocol.JsonValue) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("content", lightitup.protocol.json_array([
+            lightitup.protocol.json_object([
+                ("type", lightitup.protocol.json_str("text")),
+                ("text", lightitup.protocol.json_str(lightitup.protocol.json_encode(val))),
+            ]),
+        ])),
+    ])
+}
+
+priv fn mcp_empty_obj_schema() -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("type", lightitup.protocol.json_str("object")),
+        ("properties", lightitup.protocol.json_empty_object()),
+    ])
+}
+
+priv fn mcp_prop_str() -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([("type", lightitup.protocol.json_str("string"))])
+}
+
+priv fn mcp_prop_int() -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([("type", lightitup.protocol.json_str("integer"))])
+}
+
+priv fn mcp_prop_num() -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([("type", lightitup.protocol.json_str("number"))])
+}
+
+priv fn mcp_prop_obj() -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([("type", lightitup.protocol.json_str("object"))])
+}
+
+priv fn mcp_prop_enum(items: [str]) -> lightitup.protocol.JsonValue {
+    let arr: Vec<lightitup.protocol.JsonValue> = []
+    let i: u64 = 0u64
+    while i < items.len() { arr.push(lightitup.protocol.json_str(items[i].clone())); i = i + 1u64 }
+    lightitup.protocol.json_object([
+        ("type", lightitup.protocol.json_str("string")),
+        ("enum", lightitup.protocol.json_array(move arr)),
+    ])
+}
+
+priv fn mcp_schema(props: [(str, lightitup.protocol.JsonValue)], req: [str]) -> lightitup.protocol.JsonValue {
+    let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+    let i: u64 = 0u64
+    while i < props.len() { entries.push((props[i].0.clone(), props[i].1.clone())); i = i + 1u64 }
+    let req_arr: Vec<lightitup.protocol.JsonValue> = []
+    let r: u64 = 0u64
+    while r < req.len() { req_arr.push(lightitup.protocol.json_str(req[r].clone())); r = r + 1u64 }
+    let obj_entries: Vec<(str, lightitup.protocol.JsonValue)> = [
+        ("type", lightitup.protocol.json_str("object")),
+        ("properties", lightitup.protocol.json_object(move entries)),
+    ]
+    if req_arr.len() > 0u64 {
+        obj_entries.push(("required", lightitup.protocol.json_array(move req_arr)))
+    }
+    lightitup.protocol.json_object(move obj_entries)
+}
+
+priv fn mcp_tool(name: str, desc: str, schema: lightitup.protocol.JsonValue) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("name", lightitup.protocol.json_str(name)),
+        ("description", lightitup.protocol.json_str(desc)),
+        ("inputSchema", schema.clone()),
+    ])
+}
+
+/// Returns all 21 MCP tool definitions matching `crates/lightitup-agent/src/mcp.rs`.
+pub fn mcp_tool_definitions() -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_array([
+        mcp_tool("desktop_context", "Inspect desktop host, monitors/DPI, 3D capabilities, and active widgets", mcp_empty_obj_schema()),
+        mcp_tool("render_capabilities", "Inspect supported 2D canvas primitives, 3D scene primitives, and builtin action schemas", mcp_empty_obj_schema()),
+        mcp_tool("source_test", "Test a builtin, fs, http, shm, stream (ws/sse), or argv command datasource and return its TopicEnvelope payload",
+            mcp_schema([
+                ("kind", mcp_prop_enum(["builtin", "fs", "http", "shm", "command", "stream"])),
+                ("topic", mcp_prop_str()),
+                ("path", mcp_prop_str()),
+                ("parser", mcp_prop_str()),
+                ("url", mcp_prop_str()),
+                ("method", mcp_prop_str()),
+                ("protocol", mcp_prop_str()),
+                ("timeoutMs", mcp_prop_int()),
+                ("name", mcp_prop_str()),
+                ("maxBytes", mcp_prop_int()),
+                ("cmd", lightitup.protocol.json_object([
+                    ("type", lightitup.protocol.json_str("array")),
+                    ("items", mcp_prop_str()),
+                ])),
+            ], ["kind"])),
+        mcp_tool("widget_preview_draft", "Render a 2D or 3D widget bundle or inline TSX draft headlessly and return PNG + layout report",
+            mcp_schema([
+                ("dir", mcp_prop_str()),
+                ("code", mcp_prop_str()),
+                ("width", mcp_prop_num()),
+                ("height", mcp_prop_num()),
+                ("mocks", mcp_prop_obj()),
+                ("mockSources", mcp_prop_obj()),
+                ("theme", mcp_prop_obj()),
+                ("frames", mcp_prop_int()),
+                ("dtMs", mcp_prop_int()),
+                ("outPath", mcp_prop_str()),
+            ], [])),
+        mcp_tool("widget_list", "List all active widgets running on lightitup-daemon", mcp_empty_obj_schema()),
+        mcp_tool("widget_upsert", "Load or hot-update a widget bundle onto the live desktop daemon",
+            mcp_schema([("dir", mcp_prop_str())], ["dir"])),
+        mcp_tool("widget_move", "Move, re-anchor, or update window layer/click-through/backdrop on a live widget",
+            mcp_schema([
+                ("id", mcp_prop_str()),
+                ("x", mcp_prop_int()),
+                ("y", mcp_prop_int()),
+                ("anchor", mcp_prop_str()),
+                ("layer", mcp_prop_str()),
+                ("clickThrough", mcp_prop_str()),
+                ("backdrop", mcp_prop_str()),
+            ], ["id"])),
+        mcp_tool("widget_rollback", "Roll back a live widget to its previous or specified revision snapshot",
+            mcp_schema([
+                ("id", mcp_prop_str()),
+                ("revision", mcp_prop_int()),
+            ], ["id"])),
+        mcp_tool("widget_remove", "Close and remove a widget from the live desktop daemon",
+            mcp_schema([("id", mcp_prop_str())], ["id"])),
+        mcp_tool("widget_inspect", "Inspect live widget bounds, layout tree, errors, and optional PNG screenshot",
+            mcp_schema([
+                ("id", mcp_prop_str()),
+                ("screenshotPath", mcp_prop_str()),
+            ], ["id"])),
+        mcp_tool("sensor_mock", "Override or clear a datasource topic payload on the live daemon",
+            mcp_schema([
+                ("topic", mcp_prop_str()),
+                ("data", lightitup.protocol.json_empty_object()),
+            ], ["topic"])),
+        mcp_tool("theme_set", "Update shared workspace theme tokens exposed via useTheme() across live widgets",
+            lightitup.protocol.json_object([("type", lightitup.protocol.json_str("object"))])),
+        mcp_tool("data_push", "Push a transient event or structured payload onto a named topic with optional TTL expiry",
+            mcp_schema([
+                ("topic", mcp_prop_str()),
+                ("data", lightitup.protocol.json_empty_object()),
+                ("ttlMs", mcp_prop_int()),
+            ], ["topic", "data"])),
+        mcp_tool("widget_action", "Execute a declared action (builtin, fs, http, command, emit) on a live widget",
+            mcp_schema([
+                ("id", mcp_prop_str()),
+                ("action", mcp_prop_str()),
+                ("args", mcp_prop_obj()),
+            ], ["id", "action"])),
+        mcp_tool("group_control", "List or control widget groups atomically (list, show, hide, toggle, reload)",
+            mcp_schema([
+                ("op", mcp_prop_enum(["list", "show", "hide", "toggle", "reload"])),
+                ("group", mcp_prop_str()),
+            ], ["op"])),
+        mcp_tool("policy_control", "Inspect or update daemon security policy mode (balanced, strict, dev) and capability approvals",
+            mcp_schema([
+                ("op", mcp_prop_enum(["get", "set", "approve"])),
+                ("mode", mcp_prop_enum(["balanced", "strict", "dev"])),
+                ("id", mcp_prop_str()),
+                ("capability", mcp_prop_str()),
+            ], ["op"])),
+        mcp_tool("widget_preview_states", "Render a state & mock comparison matrix (default, hover, active, plus custom variants) as PNGs",
+            mcp_schema([
+                ("dir", mcp_prop_str()),
+                ("code", mcp_prop_str()),
+                ("width", mcp_prop_num()),
+                ("height", mcp_prop_num()),
+                ("mocks", mcp_prop_obj()),
+                ("mockSources", mcp_prop_obj()),
+                ("theme", mcp_prop_obj()),
+                ("hoverKey", mcp_prop_str()),
+                ("activeKey", mcp_prop_str()),
+                ("variants", lightitup.protocol.json_object([("type", lightitup.protocol.json_str("array"))])),
+            ], [])),
+        mcp_tool("widget_stage", "Load and verify a widget into hidden staged state on the daemon before promoting it live",
+            mcp_schema([("dir", mcp_prop_str())], ["dir"])),
+        mcp_tool("widget_promote", "Promote a staged widget onto the live desktop window surface",
+            mcp_schema([("id", mcp_prop_str())], ["id"])),
+        mcp_tool("hotkey_control", "List, register, or unregister global desktop hotkeys (list, register, unregister)",
+            mcp_schema([
+                ("op", mcp_prop_enum(["list", "register", "unregister"])),
+                ("chord", mcp_prop_str()),
+                ("command", mcp_prop_str()),
+            ], ["op"])),
+        mcp_tool("execute_code", "Run a confined Psychoscript Code Mode script with access to the native `engine.*` namespace API",
+            mcp_schema([("code", mcp_prop_str())], ["code"])),
+    ])
+}
+
+priv fn mcp_resource_entry(uri: str, name: str, mime: str) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("uri", lightitup.protocol.json_str(uri)),
+        ("name", lightitup.protocol.json_str(name)),
+        ("mimeType", lightitup.protocol.json_str(mime)),
+    ])
+}
+
+priv fn mcp_read_text_contents(uri: str, mime: str, text: str) -> lightitup.protocol.JsonValue {
+    lightitup.protocol.json_object([
+        ("contents", lightitup.protocol.json_array([
+            lightitup.protocol.json_object([
+                ("uri", lightitup.protocol.json_str(uri)),
+                ("mimeType", lightitup.protocol.json_str(mime)),
+                ("text", lightitup.protocol.json_str(text)),
+            ]),
+        ])),
+    ])
+}
+
+priv fn mcp_monitors_json() -> lightitup.protocol.JsonValue needs { lightitup.win.WinHostAbi } {
+    let mons: Vec<lightitup.protocol.MonitorInfo> = lightitup.win.list_monitors()
+    let arr: Vec<lightitup.protocol.JsonValue> = []
+    let i: u64 = 0u64
+    while i < mons.len() {
+        let m: lightitup.protocol.MonitorInfo = mons[i].clone()
+        arr.push(lightitup.protocol.json_object([
+            ("index", lightitup.protocol.json_int(m.index.to_i64())),
+            ("id", lightitup.protocol.json_str(m.id)),
+            ("name", lightitup.protocol.json_str(m.name)),
+            ("isPrimary", lightitup.protocol.json_bool(m.is_primary)),
+            ("bounds", lightitup.protocol.rect_to_json(m.bounds)),
+            ("workArea", lightitup.protocol.rect_to_json(m.work_area)),
+            ("scaleFactor", lightitup.protocol.json_float(m.scale_factor.to_f64())),
+        ]))
+        i = i + 1u64
+    }
+    lightitup.protocol.json_array(move arr)
+}
+
+priv fn mcp_sources_json() -> lightitup.protocol.JsonValue {
+    let topics: Vec<lightitup.sources.BuiltinTopicMeta> = lightitup.sources.list_builtin_topics()
+    let arr: Vec<lightitup.protocol.JsonValue> = []
+    let i: u64 = 0u64
+    while i < topics.len() {
+        arr.push(lightitup.protocol.json_object([
+            ("topic", lightitup.protocol.json_str(topics[i].topic.clone())),
+            ("description", lightitup.protocol.json_str(topics[i].description.clone())),
+        ]))
+        i = i + 1u64
+    }
+    lightitup.protocol.json_array(move arr)
+}
+
+priv fn mcp_read_widget_resource(
+    uri: str,
+    cfg: McpServerConfig,
+) -> Result<lightitup.protocol.JsonValue, (i64, str)> needs { std.sys.Fs, lightitup.daemon.IpcHostAbi } {
+    let rest: str = a_substr(uri.clone(), 9u64, std.bytes.of_str(uri.clone()).len())
+    let slash: u64 = match a_find_from(rest.clone(), "/", 0u64) {
+        .Some(pos) => pos,
+        .None => return .Err((-32602i64, "invalid widget resource URI `${uri}`")),
+    }
+    let wid: str = a_substr(rest.clone(), 0u64, slash)
+    let leaf: str = a_substr(rest, slash + 1u64, rest.len())
+    let report: lightitup.protocol.JsonValue = match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.inspect", lightitup.protocol.json_object([("id", lightitup.protocol.json_str(wid))])) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err((-32000i64, e)),
+    }
+    if leaf == "manifest" {
+        let dir: str = match lightitup.protocol.json_obj_get(report, "summary") {
+            .Some(s) => lightitup.protocol.json_get_str(s, "dir") ?? "",
+            .None => "",
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text("${dir}/widget.toml")
+        match text_opt {
+            .Some(t) => .Ok(mcp_read_text_contents(uri, "application/toml", t)),
+            .None => .Err((-32000i64, "failed to read `${dir}/widget.toml`")),
+        }
+    } else if leaf == "tree.json" {
+        let tree: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(report, "tree") ?? lightitup.protocol.json_null()
+        .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(tree)))
+    } else if leaf == "logs" {
+        let summary_err: lightitup.protocol.JsonValue = match lightitup.protocol.json_obj_get(report, "summary") {
+            .Some(s) => lightitup.protocol.json_obj_get(s, "lastError") ?? lightitup.protocol.json_null(),
+            .None => lightitup.protocol.json_null(),
+        }
+        let logs: lightitup.protocol.JsonValue = lightitup.protocol.json_object([
+            ("consoleLogs", lightitup.protocol.json_obj_get(report, "consoleLogs") ?? lightitup.protocol.json_empty_array()),
+            ("warnings", lightitup.protocol.json_obj_get(report, "warnings") ?? lightitup.protocol.json_empty_array()),
+            ("lastError", move summary_err),
+        ])
+        .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(logs)))
+    } else {
+        .Err((-32602i64, "unknown widget resource `${leaf}`"))
+    }
+}
+
+priv fn mcp_get_str(obj: lightitup.protocol.JsonValue, key: str, fallback: str) -> str {
+    lightitup.protocol.json_get_str(obj, key) ?? fallback
+}
+
+priv fn mcp_call_tool(
+    name: str,
+    args: lightitup.protocol.JsonValue,
+    cfg: McpServerConfig,
+) -> Result<lightitup.protocol.JsonValue, str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    if name == "desktop_context" {
+        return .Ok(mcp_text_tool_result(build_desktop_context(cfg.pipe_name.clone())))
+    }
+    if name == "render_capabilities" {
+        return .Ok(mcp_text_tool_result(render_capabilities_json()))
+    }
+    if name == "source_test" {
+        let kind: str = mcp_get_str(args, "kind", "builtin")
+        let env: lightitup.protocol.TopicEnvelope = if kind == "fs" {
+            let path: str = match lightitup.protocol.json_get_str(args, "path") {
+                .Some(s) => s,
+                .None => return .Err("missing `path`"),
+            }
+            let parser: str = mcp_get_str(args, "parser", "raw")
+            lightitup.sources.read_fs_source_with_query("fs-test", path, parser, .None, .None)
+        } else if kind == "http" {
+            let url: str = match lightitup.protocol.json_get_str(args, "url") {
+                .Some(s) => s,
+                .None => return .Err("missing `url`"),
+            }
+            let method: str = mcp_get_str(args, "method", "GET")
+            let parser_opt: Option<str> = lightitup.protocol.json_get_str(args, "parser")
+            lightitup.sources.fetch_http_source_with_vault("http-test", url, method, [], parser_opt, .None)
+        } else if kind == "shm" {
+            let sname: str = match lightitup.protocol.json_get_str(args, "name") {
+                .Some(s) => s,
+                .None => return .Err("missing `name`"),
+            }
+            let max_b: Option<u64> = lightitup.protocol.json_get_u64(args, "maxBytes")
+            lightitup.sources.read_shm_source("shm-test", sname, max_b)
+        } else if kind == "command" {
+            let argv_j: Vec<lightitup.protocol.JsonValue> = match lightitup.protocol.json_obj_get(args, "cmd") {
+                .Some(v) => lightitup.protocol.json_as_array(v) ?? [],
+                .None => return .Err("missing string[] `cmd`"),
+            }
+            let argv: Vec<str> = []
+            let i: u64 = 0u64
+            while i < argv_j.len() {
+                if lightitup.protocol.json_as_str(argv_j[i]) is .Some(s) { argv.push(s) }
+                i = i + 1u64
+            }
+            if argv.len() == 0u64 { return .Err("missing string[] `cmd`") }
+            let parser: str = mcp_get_str(args, "parser", "raw")
+            lightitup.sources.run_command_source("cmd-test", argv.view_of(), parser, .None, 4000u64)
+        } else if kind == "stream" {
+            let url: str = mcp_get_str(args, "url", "")
+            let proto: str = mcp_get_str(args, "protocol", "ws")
+            lightitup.protocol.TopicEnvelope {
+                topic: "stream-test",
+                status: lightitup.protocol.SourceStatus.Pending,
+                updated_at_ms: 0i64,
+                latency_ms: 0u64,
+                data: lightitup.protocol.json_object([
+                    ("url", lightitup.protocol.json_str(url)),
+                    ("protocol", lightitup.protocol.json_str(proto)),
+                ]),
+                error: .None,
+            }
+        } else {
+            let topic: str = mcp_get_str(args, "topic", "system.time")
+            lightitup.sources.read_builtin_topic(topic)
+        }
+        return .Ok(mcp_text_tool_result(lightitup.protocol.topic_envelope_to_json(env)))
+    }
+    if name == "widget_preview_draft" {
+        let rep: lightitup.protocol.JsonValue = match preview_widget_draft(args) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err(e),
+        }
+        let b64: str = mcp_get_str(rep.clone(), "pngBase64", "")
+        return .Ok(lightitup.protocol.json_object([
+            ("content", lightitup.protocol.json_array([
+                lightitup.protocol.json_object([
+                    ("type", lightitup.protocol.json_str("image")),
+                    ("data", lightitup.protocol.json_str(b64)),
+                    ("mimeType", lightitup.protocol.json_str("image/png")),
+                ]),
+                lightitup.protocol.json_object([
+                    ("type", lightitup.protocol.json_str("text")),
+                    ("text", lightitup.protocol.json_str(lightitup.protocol.json_encode(rep))),
+                ]),
+            ])),
+        ]))
+    }
+    if name == "widget_preview_states" {
+        let rep: lightitup.protocol.JsonValue = match preview_widget_states(args) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err(e),
+        }
+        let content: Vec<lightitup.protocol.JsonValue> = []
+        if lightitup.protocol.json_obj_get(rep.clone(), "items") is .Some(iv) {
+            if lightitup.protocol.json_as_array(iv) is .Some(arr) {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    let b64: str = mcp_get_str(arr[i].clone(), "pngBase64", "")
+                    if b64.len() > 0u64 {
+                        content.push(lightitup.protocol.json_object([
+                            ("type", lightitup.protocol.json_str("image")),
+                            ("data", lightitup.protocol.json_str(b64)),
+                            ("mimeType", lightitup.protocol.json_str("image/png")),
+                        ]))
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        content.push(lightitup.protocol.json_object([
+            ("type", lightitup.protocol.json_str("text")),
+            ("text", lightitup.protocol.json_str(lightitup.protocol.json_encode(rep))),
+        ]))
+        return .Ok(lightitup.protocol.json_object([("content", lightitup.protocol.json_array(move content))]))
+    }
+    if name == "execute_code" {
+        let code: str = match lightitup.protocol.json_obj_get(args, "code") {
+            .Some(v) => match lightitup.protocol.json_as_str(v) {
+                .Some(s) => s,
+                .None => return .Err("missing `code` parameter"),
+            },
+            .None => return .Err("missing `code` parameter"),
+        }
+        let cm_cfg: CodemodeConfig = CodemodeConfig {
+            pipe_name: cfg.pipe_name.clone(),
+            max_eval_ms: 5000u64,
+            memory_limit_bytes: 33_554_432u64,
+        }
+        let out: CodemodeOutput = match execute_codemode(code, cm_cfg) {
+            .Ok(o) => move o,
+            .Err(e) => return .Err(e),
+        }
+        let logs_j: Vec<lightitup.protocol.JsonValue> = []
+        let li: u64 = 0u64
+        while li < out.logs.len() { logs_j.push(lightitup.protocol.json_str(out.logs[li].clone())); li = li + 1u64 }
+        return .Ok(mcp_text_tool_result(lightitup.protocol.json_object([
+            ("result", move out.result),
+            ("logs", lightitup.protocol.json_array(move logs_j)),
+            ("evalMs", lightitup.protocol.json_float(out.eval_ms)),
+        ])))
+    }
+    if name == "widget_list" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.list", lightitup.protocol.json_empty_object()) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_upsert" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.upsert", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_move" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.move", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_rollback" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.rollback", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_remove" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.remove", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_inspect" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.inspect", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "sensor_mock" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("sensor.mock", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "theme_set" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("theme.set", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "data_push" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("data.push", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_action" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.action", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "group_control" {
+        let op: str = mcp_get_str(args.clone(), "op", "list")
+        let method: str = if op == "list" || op == "show" || op == "hide" || op == "toggle" || op == "reload" {
+            "group.${op}"
+        } else {
+            return .Err("unsupported group op `${op}`")
+        }
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call(method, args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "policy_control" {
+        let op: str = mcp_get_str(args.clone(), "op", "get")
+        let method: str = if op == "get" || op == "set" || op == "approve" {
+            "policy.${op}"
+        } else {
+            return .Err("unsupported policy op `${op}`")
+        }
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call(method, args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_stage" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.stage", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "widget_promote" {
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.promote", args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if name == "hotkey_control" {
+        let op: str = mcp_get_str(args.clone(), "op", "list")
+        let method: str = if op == "list" || op == "register" || op == "unregister" {
+            "hotkey.${op}"
+        } else {
+            return .Err("unsupported hotkey op `${op}`")
+        }
+        return match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call(method, args) {
+            .Ok(v) => .Ok(mcp_text_tool_result(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+    .Err("unknown tool `${name}`")
+}
+
+/// Handles a single JSON-RPC 2.0 MCP message; returns `.None` iff `id` is absent (notification).
+pub fn handle_mcp_message(
+    msg: lightitup.protocol.JsonValue,
+    cfg: McpServerConfig,
+) -> Option<lightitup.protocol.JsonValue> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let id_opt: Option<lightitup.protocol.JsonValue> = lightitup.protocol.json_obj_get(msg.clone(), "id")
+    let id: lightitup.protocol.JsonValue = match id_opt {
+        .Some(v) => move v,
+        .None => return .None,
+    }
+    let method: str = mcp_get_str(msg.clone(), "method", "")
+    let params: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(msg, "params") ?? lightitup.protocol.json_empty_object()
+
+    let res: Result<lightitup.protocol.JsonValue, (i64, str)> = if method == "initialize" {
+        .Ok(lightitup.protocol.json_object([
+            ("protocolVersion", lightitup.protocol.json_str("2024-11-05")),
+            ("capabilities", lightitup.protocol.json_object([
+                ("tools", lightitup.protocol.json_object([("listChanged", lightitup.protocol.json_bool(false))])),
+                ("resources", lightitup.protocol.json_object([
+                    ("subscribe", lightitup.protocol.json_bool(false)),
+                    ("listChanged", lightitup.protocol.json_bool(false)),
+                ])),
+                ("prompts", lightitup.protocol.json_object([("listChanged", lightitup.protocol.json_bool(false))])),
+            ])),
+            ("serverInfo", lightitup.protocol.json_object([
+                ("name", lightitup.protocol.json_str("lightitup")),
+                ("version", lightitup.protocol.json_str("0.3.0")),
+            ])),
+        ]))
+    } else if method == "ping" {
+        .Ok(lightitup.protocol.json_empty_object())
+    } else if method == "resources/list" {
+        let resources: Vec<lightitup.protocol.JsonValue> = [
+            mcp_resource_entry("lightitup://sdk/widget.d.ts", "LightItUp Widget TSX SDK", "text/typescript"),
+            mcp_resource_entry("lightitup://sdk/codemode.d.ts", "LightItUp Codemode Sandbox SDK", "text/typescript"),
+            mcp_resource_entry("lightitup://sdk/guide.md", "LightItUp Agent Co-Design Guide", "text/markdown"),
+            mcp_resource_entry("lightitup://state/desktop", "Live Desktop Context", "application/json"),
+            mcp_resource_entry("engine://monitors", "Connected Display Monitors", "application/json"),
+            mcp_resource_entry("engine://widgets", "Active Desktop Widgets", "application/json"),
+            mcp_resource_entry("engine://sources", "Available Built-in Datasource Topics", "application/json"),
+            mcp_resource_entry("engine://theme", "Live Shared Theme Tokens", "application/json"),
+        ]
+        if lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.list", lightitup.protocol.json_empty_object()) is .Ok(wval) {
+            if lightitup.protocol.json_as_array(wval) is .Some(arr) {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    if lightitup.protocol.json_obj_get(arr[i].clone(), "id") is .Some(idv) {
+                        if lightitup.protocol.json_as_str(idv) is .Some(wid) {
+                            resources.push(mcp_resource_entry("widget://${wid}/manifest", "Widget `${wid}` Manifest (widget.toml)", "application/toml"))
+                            resources.push(mcp_resource_entry("widget://${wid}/tree.json", "Widget `${wid}` Layout Tree", "application/json"))
+                            resources.push(mcp_resource_entry("widget://${wid}/logs", "Widget `${wid}` Console Logs & Warnings", "application/json"))
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .Ok(lightitup.protocol.json_object([("resources", lightitup.protocol.json_array(move resources))]))
+    } else if method == "resources/read" {
+        let uri: str = mcp_get_str(params, "uri", "")
+        if uri == "lightitup://sdk/widget.d.ts" {
+            .Ok(mcp_read_text_contents(uri, "text/typescript", sdk_widget_dts()))
+        } else if uri == "lightitup://sdk/codemode.d.ts" {
+            .Ok(mcp_read_text_contents(uri, "text/typescript", sdk_codemode_dts()))
+        } else if uri == "lightitup://sdk/guide.md" {
+            .Ok(mcp_read_text_contents(uri, "text/markdown", sdk_guide_md()))
+        } else if uri == "lightitup://state/desktop" {
+            .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(build_desktop_context(cfg.pipe_name.clone()))))
+        } else if uri == "engine://monitors" {
+            .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(mcp_monitors_json())))
+        } else if uri == "engine://widgets" {
+            let wv: lightitup.protocol.JsonValue = match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("widget.list", lightitup.protocol.json_empty_object()) {
+                .Ok(v) => move v,
+                .Err(_) => lightitup.protocol.json_empty_array(),
+            }
+            .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(wv)))
+        } else if uri == "engine://sources" {
+            .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(mcp_sources_json())))
+        } else if uri == "engine://theme" {
+            let tv: lightitup.protocol.JsonValue = match lightitup.daemon.pipe_client_new(cfg.pipe_name.clone()).call("theme.get", lightitup.protocol.json_empty_object()) {
+                .Ok(v) => move v,
+                .Err(_) => lightitup.protocol.json_empty_object(),
+            }
+            .Ok(mcp_read_text_contents(uri, "application/json", lightitup.protocol.json_encode(tv)))
+        } else if a_starts_with(uri.clone(), "widget://") {
+            mcp_read_widget_resource(uri, cfg)
+        } else {
+            .Err((-32602i64, "unknown resource URI `${uri}`"))
+        }
+    } else if method == "prompts/list" {
+        .Ok(lightitup.protocol.json_object([
+            ("prompts", lightitup.protocol.json_array([
+                lightitup.protocol.json_object([
+                    ("name", lightitup.protocol.json_str("co_design_widget")),
+                    ("description", lightitup.protocol.json_str("Co-design a native desktop widget with live visual verification")),
+                    ("arguments", lightitup.protocol.json_array([
+                        lightitup.protocol.json_object([
+                            ("name", lightitup.protocol.json_str("goal")),
+                            ("description", lightitup.protocol.json_str("What the widget should display or control")),
+                            ("required", lightitup.protocol.json_bool(true)),
+                        ]),
+                    ])),
+                ]),
+                lightitup.protocol.json_object([
+                    ("name", lightitup.protocol.json_str("audit_desktop_layout")),
+                    ("description", lightitup.protocol.json_str("Inspect connected monitors, active widgets, and layout overlap/clipping")),
+                    ("arguments", lightitup.protocol.json_empty_array()),
+                ]),
+                lightitup.protocol.json_object([
+                    ("name", lightitup.protocol.json_str("build_custom_source")),
+                    ("description", lightitup.protocol.json_str("Synthesize a custom fs, http, or builtin datasource and verify its payload")),
+                    ("arguments", lightitup.protocol.json_array([
+                        lightitup.protocol.json_object([
+                            ("name", lightitup.protocol.json_str("target")),
+                            ("description", lightitup.protocol.json_str("File path, local HTTP endpoint, or OS metric")),
+                            ("required", lightitup.protocol.json_bool(true)),
+                        ]),
+                    ])),
+                ]),
+            ])),
+        ]))
+    } else if method == "prompts/get" {
+        let pname: str = mcp_get_str(params.clone(), "name", "")
+        let pargs: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params, "arguments") ?? lightitup.protocol.json_empty_object()
+        if pname == "co_design_widget" {
+            let goal: str = mcp_get_str(pargs, "goal", "a desktop widget")
+            .Ok(lightitup.protocol.json_object([
+                ("description", lightitup.protocol.json_str("Closed-loop LightItUp widget Co-Design workflow")),
+                ("messages", lightitup.protocol.json_array([
+                    lightitup.protocol.json_object([
+                        ("role", lightitup.protocol.json_str("user")),
+                        ("content", lightitup.protocol.json_object([
+                            ("type", lightitup.protocol.json_str("text")),
+                            ("text", lightitup.protocol.json_str("Co-design a LightItUp widget for: ${goal}. 1. Call desktop_context and render_capabilities. 2. Read lightitup://sdk/widget.d.ts and lightitup://sdk/guide.md. 3. Use widget_preview_draft to render and inspect PNG output. 4. Deploy with widget_upsert only after visual verification.")),
+                        ])),
+                    ]),
+                ])),
+            ]))
+        } else if pname == "audit_desktop_layout" {
+            .Ok(lightitup.protocol.json_object([
+                ("description", lightitup.protocol.json_str("Audit active LightItUp desktop layout")),
+                ("messages", lightitup.protocol.json_array([
+                    lightitup.protocol.json_object([
+                        ("role", lightitup.protocol.json_str("user")),
+                        ("content", lightitup.protocol.json_object([
+                            ("type", lightitup.protocol.json_str("text")),
+                            ("text", lightitup.protocol.json_str("Call desktop_context and widget_list, check for overlapping bounds or degraded widgets, and propose exact widget_move adjustments.")),
+                        ])),
+                    ]),
+                ])),
+            ]))
+        } else if pname == "build_custom_source" {
+            let target: str = mcp_get_str(pargs, "target", "local data source")
+            .Ok(lightitup.protocol.json_object([
+                ("description", lightitup.protocol.json_str("Build and verify a custom LightItUp datasource")),
+                ("messages", lightitup.protocol.json_array([
+                    lightitup.protocol.json_object([
+                        ("role", lightitup.protocol.json_str("user")),
+                        ("content", lightitup.protocol.json_object([
+                            ("type", lightitup.protocol.json_str("text")),
+                            ("text", lightitup.protocol.json_str("Use source_test to probe `${target}` first, inspect its JSON schema, and wire it into widget.toml [[sources]].")),
+                        ])),
+                    ]),
+                ])),
+            ]))
+        } else {
+            .Err((-32602i64, "unknown prompt `${pname}`"))
+        }
+    } else if method == "tools/list" {
+        .Ok(lightitup.protocol.json_object([("tools", mcp_tool_definitions())]))
+    } else if method == "tools/call" {
+        let tname: str = mcp_get_str(params.clone(), "name", "")
+        let targs: lightitup.protocol.JsonValue = lightitup.protocol.json_obj_get(params, "arguments") ?? lightitup.protocol.json_empty_object()
+        match mcp_call_tool(tname, targs, cfg) {
+            .Ok(r) => .Ok(move r),
+            .Err(e) => .Err((-32000i64, e)),
+        }
+    } else {
+        .Err((-32601i64, "method not found: `${method}`"))
+    }
+
+    match move res {
+        .Ok(val) => .Some(lightitup.protocol.json_object([
+            ("jsonrpc", lightitup.protocol.json_str("2.0")),
+            ("id", move id),
+            ("result", move val),
+        ])),
+        .Err((code, message)) => .Some(lightitup.protocol.json_object([
+            ("jsonrpc", lightitup.protocol.json_str("2.0")),
+            ("id", move id),
+            ("error", lightitup.protocol.json_object([
+                ("code", lightitup.protocol.json_int(code)),
+                ("message", lightitup.protocol.json_str(message)),
+            ])),
+        ])),
+    }
+}
+
+priv fn mcp_write_line(line: str) needs { std.sys.Stdio } {
+    let payload: Vec<u8> = std.bytes.of_str("${line}\n")
+    let _ = try std.sys.Stdio.write_out(payload.view_of())
+}
+
+/// Runs the MCP server over newline-delimited JSON-RPC 2.0 on stdin/stdout.
+pub fn serve_mcp_stdio(
+    cfg: McpServerConfig,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.default())
+    while true {
+        let line_res: Result<Option<str>, str> = try {
+            .Ok(reader.next_line()?)
+        } catch {
+            _ => .Err("stdin read error"),
+        }
+        let line_opt: Option<str> = match line_res {
+            .Ok(o) => move o,
+            .Err(e) => return .Err(e),
+        }
+        let raw_line: str = match line_opt {
+            .Some(l) => l,
+            .None => break,
+        }
+        let trimmed: str = a_trim(raw_line)
+        if trimmed.len() == 0u64 { continue }
+        let resp_opt: Option<lightitup.protocol.JsonValue> = match lightitup.protocol.json_parse(trimmed) {
+            .Ok(msg) => handle_mcp_message(msg, cfg.clone()),
+            .Err(err) => .Some(lightitup.protocol.json_object([
+                ("jsonrpc", lightitup.protocol.json_str("2.0")),
+                ("id", lightitup.protocol.json_null()),
+                ("error", lightitup.protocol.json_object([
+                    ("code", lightitup.protocol.json_int(-32700i64)),
+                    ("message", lightitup.protocol.json_str("parse error: ${err}")),
+                ])),
+            ])),
+        }
+        if resp_opt is .Some(r) {
+            mcp_write_line(lightitup.protocol.json_encode(r))
+        }
+    }
+    .Ok(())
+}
+
+priv fn mcp_http_reply(conn: i64, status: str, body: str) needs { lightitup.daemon.IpcHostAbi } {
+    let blen: u64 = std.bytes.of_str(body.clone()).len()
+    let resp: str = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${body}"
+    let rb: Vec<u8> = std.bytes.of_str(resp)
+    let _ = lightitup.daemon.IpcHostAbi.liup_ipc_write_all(conn, rb.view_of())
+}
+
+/// Runs a hardened loopback-only (`127.0.0.1`) Streamable HTTP MCP server requiring strict
+/// loopback `Origin` (if present) and exact `Authorization: Bearer <token>`.
+pub fn serve_mcp_http(
+    port: u16,
+    cfg: McpServerConfig,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, http.Client, lightitup.win.WinHostAbi, lightitup.sources.SourcesHostAbi, lightitup.runtime.ProcHostAbi, lightitup.daemon.IpcHostAbi } {
+    if cfg.bearer_token.len() == 0u64 {
+        return .Err("MCP HTTP server requires a non-empty bearer token (--token)")
+    }
+    let server: i64 = lightitup.daemon.IpcHostAbi.liup_ipc_tcp_listen_loopback(port)
+    if server < 0i64 {
+        return .Err("failed to bind loopback MCP HTTP server on 127.0.0.1:${port} (code ${server})")
+    }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(1_048_576u64)
+    while true {
+        let conn: i64 = lightitup.daemon.IpcHostAbi.liup_ipc_accept(server, 500u64)
+        if conn > 0i64 {
+            let head_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let line_count: u32 = 0u32
+            while line_count < 64u32 {
+                let n: i64 = lightitup.daemon.IpcHostAbi.liup_ipc_read_line(conn, mut buf, 5000u64)
+                if n <= 0i64 { break }
+                if line_count > 0u32 { head_b.push_str("\r\n") }
+                head_b.push_bytes(buf[0u64..n.to_u64()])
+                line_count = line_count + 1u32
+            }
+            if line_count > 0u32 {
+                let head: str = head_b.into_str_lossy()
+                match check_mcp_http_request(head, cfg.bearer_token.clone()) {
+                    HttpGate.ForbiddenOrigin => mcp_http_reply(conn, "403 Forbidden", "{\"error\":\"forbidden origin\"}"),
+                    HttpGate.Unauthorized => mcp_http_reply(conn, "401 Unauthorized", "{\"error\":\"unauthorized\"}"),
+                    HttpGate.Allow => {
+                        let bn: i64 = lightitup.daemon.IpcHostAbi.liup_ipc_read_line(conn, mut buf, 5000u64)
+                        let body: str = if bn > 0i64 { std.text.from_utf8_lossy(buf[0u64..bn.to_u64()]) } else { "" }
+                        match lightitup.protocol.json_parse(a_trim(body)) {
+                            .Ok(msg) => match handle_mcp_message(msg, cfg.clone()) {
+                                .Some(r) => mcp_http_reply(conn, "200 OK", lightitup.protocol.json_encode(r)),
+                                .None => mcp_http_reply(conn, "202 Accepted", "{}"),
+                            },
+                            .Err(err) => mcp_http_reply(conn, "400 Bad Request", "{\"error\":\"parse error: ${err}\"}"),
+                        }
+                    },
+                }
+            }
+            lightitup.daemon.IpcHostAbi.liup_ipc_close(conn, [])
+        }
+    }
+    lightitup.daemon.IpcHostAbi.liup_ipc_close(server, [])
+    .Ok(())
+}

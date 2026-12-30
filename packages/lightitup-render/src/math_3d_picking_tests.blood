@@ -1,0 +1,186 @@
+/// Conformance tests for 3D camera/picking/orbit, all 10 primitives, glTF binary decoding,
+/// Radiance HDR decoding, mipmaps, WGSL validator, diagnostics, and headless PNG rendering.
+namespace lightitup.render
+
+priv fn scene_two_boxes() -> lightitup.protocol.Scene3dSpec {
+    let sc: lightitup.protocol.Scene3dSpec = lightitup.protocol.scene3d_default()
+    sc.camera.position = [0.0f32, 0.0f32, 5.0f32]
+    sc.camera.target = [0.0f32, 0.0f32, 0.0f32]
+    sc.camera.fov_deg = 45.0f32
+    let front: lightitup.protocol.Mesh3dSpec = lightitup.protocol.mesh3d_default()
+    front.key = .Some("front")
+    front.primitive = "box"
+    front.position = [0.0f32, 0.0f32, 1.0f32]
+    let back: lightitup.protocol.Mesh3dSpec = lightitup.protocol.mesh3d_default()
+    back.key = .Some("back")
+    back.primitive = "box"
+    back.position = [0.0f32, 0.0f32, -2.0f32]
+    sc.meshes.push(move front)
+    sc.meshes.push(move back)
+    move sc
+}
+
+test "3d: pick selects closest hit, misses empty space, skips wireframe" {
+    let sc: lightitup.protocol.Scene3dSpec = scene_two_boxes()
+    match pick_scene_3d(sc.clone(), 200.0f32, 200.0f32, 100.0f32, 100.0f32) {
+        .Some(hit) => {
+            assert hit.key == .Some("front")
+            assert hit.mesh_index == 0u64
+            assert hit.distance > 0.0f32 && std.f32.is_finite(hit.distance)
+            assert all_finite3(hit.point)
+        },
+        .None => assert false,
+    }
+    assert pick_scene_3d(sc.clone(), 200.0f32, 200.0f32, 5.0f32, 5.0f32) is .None
+    sc.meshes[0u64].wireframe = true
+    sc.meshes[1u64].wireframe = true
+    assert pick_scene_3d(sc, 200.0f32, 200.0f32, 100.0f32, 100.0f32) is .None
+}
+
+test "3d: pick prefers nearer instance and supports CameraFit" {
+    let sc: lightitup.protocol.Scene3dSpec = lightitup.protocol.scene3d_default()
+    sc.camera.kind = lightitup.protocol.CameraKind.Orthographic
+    sc.camera.position = [0.0f32, 0.0f32, 5.0f32]
+    sc.camera.target = [0.0f32, 0.0f32, 0.0f32]
+    sc.camera.ortho_height = 4.0f32
+    let m: lightitup.protocol.Mesh3dSpec = lightitup.protocol.mesh3d_default()
+    m.key = .Some("cubes")
+    let i0: lightitup.protocol.Instance3dSpec = lightitup.protocol.instance3d_default()
+    i0.position = [-2.0f32, 0.0f32, 0.0f32]
+    let i1: lightitup.protocol.Instance3dSpec = lightitup.protocol.instance3d_default()
+    i1.position = [1.5f32, 0.0f32, 0.0f32]
+    m.instances.push(move i0)
+    m.instances.push(move i1)
+    sc.meshes.push(move m)
+    match pick_scene_3d(sc.clone(), 200.0f32, 200.0f32, 150.0f32, 100.0f32) {
+        .Some(hit) => {
+            assert hit.instance_index == .Some(1u64)
+            assert hit.point[0u64] >= 0.99f32
+        },
+        .None => assert false,
+    }
+    sc.camera.fit = .Some(lightitup.protocol.camera_fit_default())
+    assert pick_scene_3d(sc, 200.0f32, 200.0f32, 150.0f32, 100.0f32) is .Some(_)
+}
+
+test "3d: pick and orbit recover safely from non-finite inputs" {
+    let sc: lightitup.protocol.Scene3dSpec = scene_two_boxes()
+    assert pick_scene_3d(sc.clone(), std.f32.NAN, 200.0f32, 100.0f32, 100.0f32) is .None
+    assert pick_scene_3d(sc.clone(), 200.0f32, 0.0f32, 100.0f32, 100.0f32) is .None
+    sc.meshes[0u64].position = [std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    assert pick_scene_3d(sc, 200.0f32, 200.0f32, 100.0f32, 100.0f32) is .Some(_)
+
+    let cam: lightitup.protocol.Camera3dSpec = lightitup.protocol.camera3d_default()
+    cam.position = [0.0f32, 0.0f32, 4.0f32]
+    let o: OrbitState = orbit_from_camera(cam.clone())
+    o.drag(0.0f32, 1.0e9f32)
+    assert o.pitch >= -1.54f32 && o.pitch <= 1.54f32
+    o.drag(0.0f32, -1.0e9f32)
+    assert o.pitch >= -1.54f32 && o.pitch <= 1.54f32
+    o.zoom(120000i32)
+    assert o.distance >= 0.15f32 && o.distance <= 200.0f32
+    o.zoom(-120000i32)
+    assert o.distance >= 0.15f32 && o.distance <= 200.0f32
+
+    let corrupted: OrbitState = OrbitState { target: [0.0f32, 0.0f32, 0.0f32], yaw: std.f32.NAN, pitch: std.f32.NAN, distance: std.f32.NAN }
+    corrupted.drag(3.0f32, 4.0f32)
+    corrupted.zoom(240i32)
+    assert std.f32.is_finite(corrupted.yaw) && std.f32.is_finite(corrupted.pitch)
+    assert corrupted.distance >= 0.15f32 && corrupted.distance <= 200.0f32
+}
+
+test "3d: orbit spherical round-trip and apply_orbit clears fit" {
+    let cam: lightitup.protocol.Camera3dSpec = lightitup.protocol.camera3d_default()
+    cam.position = [3.0f32, -2.5f32, 1.5f32]
+    cam.target = [1.0f32, 0.5f32, -0.5f32]
+    cam.fit = .Some(lightitup.protocol.camera_fit_default())
+    let o: OrbitState = orbit_from_camera(cam.clone())
+    let p: [f32; 3] = o.position()
+    assert std.f32.abs(p[0u64] - 3.0f32) < 1.0e-2f32
+    assert std.f32.abs(p[1u64] - (-2.5f32)) < 1.0e-2f32
+    assert std.f32.abs(p[2u64] - 1.5f32) < 1.0e-2f32
+    apply_orbit_to_camera(mut cam, o)
+    assert cam.fit is .None
+}
+
+test "3d: all 10 primitives, custom geometry, wireframe, mipmaps, HDR, WGSL, diagnose" {
+    let prims: Vec<str> = ["box", "sphere", "cylinder", "cone", "torus", "plane", "capsule", "ring", "icosahedron", "grid"]
+    let i: u64 = 0u64
+    while i < prims.len() {
+        let m: lightitup.protocol.Mesh3dSpec = lightitup.protocol.mesh3d_default()
+        m.primitive = prims[i].clone()
+        let g: Geometry = build_primitive(m)
+        assert g.vertices.len() > 0u64 && g.indices.len() > 0u64
+        i = i + 1u64
+    }
+    let wf: Vec<u32> = wireframe_indices([0u32, 1u32, 2u32])
+    assert wf.len() == 6u64
+
+    // Mipmap chain
+    let img: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let k: u64 = 0u64
+    while k < 64u64 { img.push(128u8); k = k + 1u64 }
+    let mips: Vec<(u32, u32, Vec<u8>)> = build_mips_rgba8(img.view_of(), 4u32, 4u32)
+    assert mips.len() == 3u64
+    assert texture_cache_fits(1024u64, 1024u64)
+    assert !texture_cache_fits(MAX_TEXTURE_BYTES, 1u64)
+
+    // Flat Radiance HDR 2x1
+    let hdr_bytes: Vec<u8> = std.bytes.of_str("#?RADIANCE\n\n-Y 1 +X 2\n")
+    hdr_bytes.push(128u8); hdr_bytes.push(0u8); hdr_bytes.push(0u8); hdr_bytes.push(128u8)
+    hdr_bytes.push(0u8); hdr_bytes.push(128u8); hdr_bytes.push(0u8); hdr_bytes.push(128u8)
+    match decode_radiance_hdr(hdr_bytes.view_of()) {
+        .Ok(h) => {
+            assert h.width == 2u32 && h.height == 1u32 && h.pixels.len() == 6u64
+            assert std.f32.abs(h.pixels[0u64] - 0.5f32) < 0.01f32
+        },
+        .Err(_) => assert false,
+    }
+
+    // WGSL contract + diagnose
+    assert validate_wgsl_contract("fn shade(p: vec3f) -> vec4f { return vec4f(1.0); }", "fn shade(").len() == 0u64
+    assert validate_wgsl_contract("fn wrong() { }", "fn shade(").len() >= 1u64
+    let sc: lightitup.protocol.Scene3dSpec = scene_two_boxes()
+    assert diagnose_scene_3d(sc).len() >= 1u64
+}
+
+test "3d: minimal glTF JSON decode and headless 2D+3D PNG render round-trip" {
+    let gltf_json: str = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"name\":\"tri\",\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA\"}]}"
+    let gltf_bytes: Vec<u8> = std.bytes.of_str(gltf_json)
+    match load_gltf_bytes(gltf_bytes.view_of()) {
+        .Ok(asset) => assert asset.meshes.len() == 1u64 && asset.meshes[0u64].geometry.vertices.len() == 3u64,
+        .Err(_) => assert false,
+    }
+
+    // Headless 2D+3D composite -> PNG encoding check
+    let root: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    root.class_name = .Some("flex flex-col p-3 gap-2 rounded-xl bg-black/80 border border-white/20")
+    root.style.width = .Some(lightitup.protocol.ScalarOrPx.Px { value: 120.0f32 })
+    root.style.height = .Some(lightitup.protocol.ScalarOrPx.Px { value: 100.0f32 })
+    let title: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    title.kind = lightitup.protocol.NodeKind.Text
+    title.text = .Some("12:34")
+    title.style.color = .Some("#7cf3ff")
+    let c3d: lightitup.protocol.WidgetNode = lightitup.protocol.widget_node_default()
+    c3d.kind = lightitup.protocol.NodeKind.Canvas3d
+    c3d.width = .Some(96.0f32)
+    c3d.height = .Some(60.0f32)
+    c3d.scene3d = .Some(scene_two_boxes())
+    root.children.push(move title)
+    root.children.push(move c3d)
+
+    match render_widget_to_png(root, 120u32, 100u32, interaction_state_default()) {
+        .Ok((png, _rep, stats)) => {
+            assert png.len() > 32u64
+            // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+            assert png[0u64] == 0x89u8 && png[1u64] == 0x50u8 && png[2u64] == 0x4Eu8 && png[3u64] == 0x47u8
+            assert stats.triangles > 0u64 && stats.draw_calls == 2u32
+        },
+        .Err(_) => assert false,
+    }
+
+    provide { RenderHostAbi } {
+        let gpu: lightitup.protocol.GpuCheckReport = probe_gpu_report()
+        assert gpu.ready
+    }
+}

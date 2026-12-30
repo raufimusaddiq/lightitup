@@ -1,0 +1,8 @@
+/// `psychoscript`: pure-Blood ECMAScript bytecode VM, GC, compiler, and portable snapshots.
+Package {
+    name: "psychoscript"
+    src: "src"
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+    caps: []
+    test_caps: [.Clock]
+}

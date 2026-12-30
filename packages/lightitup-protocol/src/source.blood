@@ -1,0 +1,300 @@
+/// Datasource specifications and canonical topic envelope wire types.
+namespace lightitup.protocol
+
+@derive(Copy, Eq)
+pub enum SourceStatus {
+    Ok,
+    Pending,
+    Error,
+    Unavailable,
+}
+
+pub fn source_status_to_str(s: SourceStatus) -> str {
+    match s {
+        SourceStatus.Ok => "ok",
+        SourceStatus.Pending => "pending",
+        SourceStatus.Error => "error",
+        SourceStatus.Unavailable => "unavailable",
+    }
+}
+
+pub fn source_status_from_str(s: str) -> SourceStatus {
+    if s == "pending" { SourceStatus.Pending }
+    else if s == "error" { SourceStatus.Error }
+    else if s == "unavailable" { SourceStatus.Unavailable }
+    else { SourceStatus.Ok }
+}
+
+pub enum SourceSpec {
+    Builtin {
+        id: str,
+        topic: str,
+        interval_ms: Option<u64>,
+    },
+    Http {
+        id: str,
+        url: str,
+        method: str,
+        headers: Vec<(str, str)>,
+        interval_ms: u64,
+        parser: Option<str>,
+    },
+    Stream {
+        id: str,
+        url: str,
+        protocol: str,
+        parser: Option<str>,
+    },
+    Fs {
+        id: str,
+        path: str,
+        parser: str,
+        query: Option<str>,
+    },
+    Shm {
+        id: str,
+        name: str,
+        max_bytes: Option<u64>,
+        interval_ms: u64,
+    },
+    Script {
+        id: str,
+        entry: str,
+        inputs: Vec<str>,
+    },
+    Command {
+        id: str,
+        cmd: Vec<str>,
+        interval_ms: u64,
+        parser: str,
+        streaming: bool,
+    },
+    Push {
+        id: str,
+        ttl_ms: Option<u64>,
+        persist: bool,
+    },
+}
+
+pub fn source_spec_id(spec: SourceSpec) -> str {
+    match spec {
+        SourceSpec.Builtin { id, .. } => id.clone(),
+        SourceSpec.Http { id, .. } => id.clone(),
+        SourceSpec.Stream { id, .. } => id.clone(),
+        SourceSpec.Fs { id, .. } => id.clone(),
+        SourceSpec.Shm { id, .. } => id.clone(),
+        SourceSpec.Script { id, .. } => id.clone(),
+        SourceSpec.Command { id, .. } => id.clone(),
+        SourceSpec.Push { id, .. } => id.clone(),
+    }
+}
+
+pub fn source_topic_name(spec: SourceSpec) -> str {
+    match spec {
+        SourceSpec.Builtin { topic, .. } => topic.clone(),
+        other => source_spec_id(other),
+    }
+}
+
+pub struct TopicEnvelope {
+    pub topic: str
+    pub status: SourceStatus
+    pub updated_at_ms: i64
+    pub latency_ms: u64
+    pub data: JsonValue
+    pub error: Option<str>
+}
+
+pub fn topic_envelope_to_json(env: TopicEnvelope) -> JsonValue {
+    let entries: Vec<(str, JsonValue)> = []
+    entries.push(("topic", json_str(env.topic.clone())))
+    entries.push(("status", json_str(source_status_to_str(env.status))))
+    entries.push(("updated_at_ms", json_int(env.updated_at_ms)))
+    entries.push(("latency_ms", json_int(env.latency_ms.to_i64())))
+    entries.push(("data", env.data.clone()))
+    match env.error {
+        .Some(msg) => entries.push(("error", json_str(msg.clone()))),
+        .None => entries.push(("error", json_null())),
+    }
+    json_object(move entries)
+}
+
+pub fn topic_envelope_from_json(v: JsonValue) -> Result<TopicEnvelope, str> {
+    let topic: str = match json_obj_get(v, "topic") {
+        .Some(t) => match json_as_str(t) { .Some(s) => s, .None => return .Err("topic must be string") },
+        .None => return .Err("missing topic"),
+    }
+    let status: SourceStatus = match json_obj_get(v, "status") {
+        .Some(st) => match json_as_str(st) { .Some(s) => source_status_from_str(s), .None => SourceStatus.Ok },
+        .None => SourceStatus.Ok,
+    }
+    let updated_at_ms: i64 = match json_obj_get(v, "updated_at_ms") {
+        .Some(x) => json_as_i64(x) ?? 0i64,
+        .None => 0i64,
+    }
+    let latency_ms: u64 = match json_obj_get(v, "latency_ms") {
+        .Some(x) => json_as_u64(x) ?? 0u64,
+        .None => 0u64,
+    }
+    let data: JsonValue = json_obj_get(v, "data") ?? json_null()
+    let err: Option<str> = match json_obj_get(v, "error") {
+        .Some(e) => json_as_str(e),
+        .None => .None,
+    }
+    .Ok(TopicEnvelope {
+        topic: move topic,
+        status: status,
+        updated_at_ms: updated_at_ms,
+        latency_ms: latency_ms,
+        data: move data,
+        error: move err,
+    })
+}
+
+pub fn source_spec_from_json(v: JsonValue) -> Result<SourceSpec, str> {
+    let kind: str = match json_obj_get(v, "kind") {
+        .Some(k) => json_as_str(k) ?? "",
+        .None => return .Err("source missing `kind`"),
+    }
+    let id: str = match json_obj_get(v, "id") {
+        .Some(x) => json_as_str(x) ?? "",
+        .None => return .Err("source missing `id`"),
+    }
+    if kind == "builtin" {
+        let topic: str = match json_obj_get(v, "topic") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("builtin source missing `topic`") },
+            .None => return .Err("builtin source missing `topic`"),
+        }
+        let interval_ms: Option<u64> = match json_obj_get(v, "interval_ms") {
+            .Some(x) => json_as_u64(x),
+            .None => .None,
+        }
+        .Ok(SourceSpec.Builtin { id: move id, topic: move topic, interval_ms: interval_ms })
+    } else if kind == "http" {
+        let url: str = match json_obj_get(v, "url") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("http source missing `url`") },
+            .None => return .Err("http source missing `url`"),
+        }
+        let method: str = match json_obj_get(v, "method") {
+            .Some(x) => json_as_str(x) ?? "GET",
+            .None => "GET",
+        }
+        let headers: Vec<(str, str)> = match json_obj_get(v, "headers") {
+            .Some(h) => json_str_eq_map(h),
+            .None => [],
+        }
+        let interval_ms: u64 = match json_obj_get(v, "interval_ms") {
+            .Some(x) => json_as_u64(x) ?? 5000u64,
+            .None => 5000u64,
+        }
+        let parser: Option<str> = match json_obj_get(v, "parser") {
+            .Some(x) => json_as_str(x),
+            .None => .None,
+        }
+        .Ok(SourceSpec.Http { id: move id, url: move url, method: move method, headers: move headers, interval_ms: interval_ms, parser: move parser })
+    } else if kind == "stream" {
+        let url: str = match json_obj_get(v, "url") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("stream source missing `url`") },
+            .None => return .Err("stream source missing `url`"),
+        }
+        let protocol: str = match json_obj_get(v, "protocol") {
+            .Some(x) => json_as_str(x) ?? "ws",
+            .None => "ws",
+        }
+        let parser: Option<str> = match json_obj_get(v, "parser") {
+            .Some(x) => json_as_str(x),
+            .None => .None,
+        }
+        .Ok(SourceSpec.Stream { id: move id, url: move url, protocol: move protocol, parser: move parser })
+    } else if kind == "fs" {
+        let path: str = match json_obj_get(v, "path") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("fs source missing `path`") },
+            .None => return .Err("fs source missing `path`"),
+        }
+        let parser: str = match json_obj_get(v, "parser") {
+            .Some(x) => json_as_str(x) ?? "raw",
+            .None => "raw",
+        }
+        let query: Option<str> = match json_obj_get(v, "query") {
+            .Some(x) => json_as_str(x),
+            .None => .None,
+        }
+        .Ok(SourceSpec.Fs { id: move id, path: move path, parser: move parser, query: move query })
+    } else if kind == "shm" {
+        let name: str = match json_obj_get(v, "name") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("shm source missing `name`") },
+            .None => return .Err("shm source missing `name`"),
+        }
+        let max_bytes: Option<u64> = match json_obj_get(v, "max_bytes") {
+            .Some(x) => json_as_u64(x),
+            .None => .None,
+        }
+        let interval_ms: u64 = match json_obj_get(v, "interval_ms") {
+            .Some(x) => json_as_u64(x) ?? 250u64,
+            .None => 250u64,
+        }
+        .Ok(SourceSpec.Shm { id: move id, name: move name, max_bytes: max_bytes, interval_ms: interval_ms })
+    } else if kind == "script" {
+        let entry: str = match json_obj_get(v, "entry") {
+            .Some(x) => match json_as_str(x) { .Some(s) => s, .None => return .Err("script source missing `entry`") },
+            .None => return .Err("script source missing `entry`"),
+        }
+        let inputs: Vec<str> = []
+        if json_obj_get(v, "inputs") is .Some(arr) {
+            if json_as_array(arr) is .Some(items) {
+                for i in 0u64..items.len() {
+                    if json_as_str(items[i]) is .Some(s) { inputs.push(move s) }
+                }
+            }
+        }
+        .Ok(SourceSpec.Script { id: move id, entry: move entry, inputs: move inputs })
+    } else if kind == "command" {
+        let cmd: Vec<str> = []
+        if json_obj_get(v, "cmd") is .Some(arr) {
+            if json_as_array(arr) is .Some(items) {
+                for i in 0u64..items.len() {
+                    if json_as_str(items[i]) is .Some(s) { cmd.push(move s) }
+                }
+            }
+        } else {
+            return .Err("command source missing `cmd`")
+        }
+        let interval_ms: u64 = match json_obj_get(v, "interval_ms") {
+            .Some(x) => json_as_u64(x) ?? 5000u64,
+            .None => 5000u64,
+        }
+        let parser: str = match json_obj_get(v, "parser") {
+            .Some(x) => json_as_str(x) ?? "raw",
+            .None => "raw",
+        }
+        let streaming: bool = match json_obj_get(v, "streaming") {
+            .Some(x) => json_as_bool(x) ?? false,
+            .None => false,
+        }
+        .Ok(SourceSpec.Command { id: move id, cmd: move cmd, interval_ms: interval_ms, parser: move parser, streaming: streaming })
+    } else if kind == "push" {
+        let ttl_ms: Option<u64> = match json_obj_get(v, "ttl_ms") {
+            .Some(x) => json_as_u64(x),
+            .None => .None,
+        }
+        let persist: bool = match json_obj_get(v, "persist") {
+            .Some(x) => json_as_bool(x) ?? false,
+            .None => false,
+        }
+        .Ok(SourceSpec.Push { id: move id, ttl_ms: ttl_ms, persist: persist })
+    } else {
+        .Err("unknown source kind `${kind}`")
+    }
+}
+
+pub fn source_spec_from_toml_str(src: str) -> Result<SourceSpec, str> {
+    let doc: toml.Value = match try toml.parse(src) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e.msg),
+    }
+    let jv: JsonValue = match json_from_toml_value(move doc) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    source_spec_from_json(jv)
+}

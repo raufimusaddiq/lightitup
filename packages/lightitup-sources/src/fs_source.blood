@@ -1,0 +1,534 @@
+/// 9-parser filesystem datasource reader (including native `bsqlite` before `read_text`,
+/// fixing Rust bug #1) mirroring `crates/lightitup-sources/src/fs_source.rs`.
+namespace lightitup.sources
+
+pub fn resolve_source_path(raw_path: str, base_dir: Option<str>) -> str {
+    let bv: Vec<u8> = std.bytes.of_str(raw_path)
+    let b: [u8] = bv.view_of()
+    let is_abs: bool = (b.len() > 0u64 && (b[0u64] == 47u8 || b[0u64] == 92u8))
+        || (b.len() >= 3u64 && b[1u64] == 58u8 && (b[2u64] == 47u8 || b[2u64] == 92u8))
+    if is_abs {
+        return raw_path.clone()
+    }
+    match base_dir {
+        .Some(base) => {
+            let bb: Vec<u8> = std.bytes.of_str(base)
+            let bs: [u8] = bb.view_of()
+            let hi: u64 = bs.len()
+            while hi > 1u64 && (bs[hi - 1u64] == 47u8 || bs[hi - 1u64] == 92u8) { hi = hi - 1u64 }
+            let clean: str = std.text.from_utf8_lossy(bs[0u64..hi])
+            "${clean}/${raw_path}"
+        },
+        .None => raw_path.clone(),
+    }
+}
+
+priv fn yaml_scalar_to_json(s: str) -> lightitup.protocol.JsonValue {
+    let t: str = src_trim(s)
+    if t.len() == 0u64 || t == "null" || t == "~" || t == "Null" || t == "NULL" {
+        return lightitup.protocol.json_null()
+    }
+    if t == "true" || t == "True" || t == "TRUE" { return lightitup.protocol.json_bool(true) }
+    if t == "false" || t == "False" || t == "FALSE" { return lightitup.protocol.json_bool(false) }
+    let i_opt: Option<i64> = try std.num.parse_i64(t)
+    if i_opt is .Some(iv) { return lightitup.protocol.json_int(iv) }
+    let f_opt: Option<f64> = try std.num.parse_f64(t)
+    if f_opt is .Some(fv) {
+        if std.f64.is_finite(fv) { return lightitup.protocol.json_float(fv) }
+    }
+    lightitup.protocol.json_str(s.clone())
+}
+
+priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32) -> lightitup.protocol.JsonValue {
+    if depth > 32u32 { return lightitup.protocol.json_null() }
+    match doc.kind(id) {
+        yaml.NodeKind.Doc => match doc.first_child(id) {
+            .Some(c) => yaml_node_to_json(doc, c, depth + 1u32),
+            .None => lightitup.protocol.json_null(),
+        },
+        yaml.NodeKind.Seq => {
+            let arr: Vec<lightitup.protocol.JsonValue> = []
+            let cur_opt: Option<yaml.NodeId> = doc.first_child(id)
+            while cur_opt is .Some(cid) {
+                arr.push(yaml_node_to_json(doc, cid, depth + 1u32))
+                cur_opt = doc.next_child(id, cid)
+            }
+            lightitup.protocol.json_array(move arr)
+        },
+        yaml.NodeKind.Map => {
+            let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+            let k_opt: Option<yaml.NodeId> = doc.first_child(id)
+            while k_opt is .Some(kid) {
+                let v_opt: Option<yaml.NodeId> = doc.next_child(id, kid)
+                match v_opt {
+                    .Some(vid) => {
+                        let k_target: yaml.NodeId = match doc.kind(kid) {
+                            yaml.NodeKind.Alias => doc.resolve(kid) ?? kid,
+                            _ => kid,
+                        }
+                        let key: str = doc.as_str(k_target) ?? ""
+                        entries.push((key, yaml_node_to_json(doc, vid, depth + 1u32)))
+                        k_opt = doc.next_child(id, vid)
+                    },
+                    .None => break,
+                }
+            }
+            lightitup.protocol.json_object(move entries)
+        },
+        yaml.NodeKind.Scalar => match doc.as_str(id) {
+            .Some(s) => {
+                match doc.scalar_style(id) {
+                    yaml.ScalarStyle.Single => lightitup.protocol.json_str(s),
+                    yaml.ScalarStyle.Double => lightitup.protocol.json_str(s),
+                    _ => yaml_scalar_to_json(s),
+                }
+            },
+            .None => lightitup.protocol.json_null(),
+        },
+        yaml.NodeKind.Alias => match doc.resolve(id) {
+            .Some(target) => yaml_node_to_json(doc, target, depth + 1u32),
+            .None => lightitup.protocol.json_null(),
+        },
+    }
+}
+
+priv fn parse_csv_row(line: str) -> Vec<str> {
+    let bv: Vec<u8> = std.bytes.of_str(line)
+    let b: [u8] = bv.view_of()
+    let fields: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_q: bool = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if in_q {
+            if ch == 34u8 {
+                if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
+                    cur.push_byte(34u8)
+                    i = i + 2u64
+                    continue
+                }
+                in_q = false
+            } else {
+                cur.push_byte(ch)
+            }
+        } else if ch == 34u8 {
+            in_q = true
+        } else if ch == 44u8 {
+            fields.push(src_trim(std.text.from_utf8_lossy(cur.view_of())))
+            cur.clear()
+        } else if ch != 13u8 {
+            cur.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    fields.push(src_trim(cur.into_str_lossy()))
+    move fields
+}
+
+priv fn parse_simple_csv(text: str) -> Vec<lightitup.protocol.JsonValue> {
+    let lines: Vec<str> = split_lines_src(text)
+    let header_idx: u64 = 0u64
+    let found_header: bool = false
+    let headers: Vec<str> = []
+    while header_idx < lines.len() {
+        if src_trim(lines[header_idx].clone()).len() > 0u64 {
+            headers = parse_csv_row(lines[header_idx].clone())
+            found_header = true
+            header_idx = header_idx + 1u64
+            break
+        }
+        header_idx = header_idx + 1u64
+    }
+    if !found_header { return [] }
+    let rows: Vec<lightitup.protocol.JsonValue> = []
+    let r: u64 = header_idx
+    while r < lines.len() {
+        if src_trim(lines[r].clone()).len() > 0u64 {
+            let cols: Vec<str> = parse_csv_row(lines[r].clone())
+            let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+            let c: u64 = 0u64
+            while c < headers.len() {
+                let v: str = if c < cols.len() { cols[c].clone() } else { "" }
+                entries.push((headers[c].clone(), lightitup.protocol.json_str(v)))
+                c = c + 1u64
+            }
+            rows.push(lightitup.protocol.json_object(move entries))
+        }
+        r = r + 1u64
+    }
+    move rows
+}
+
+priv fn owned_val_to_json(v: view bsqlite.OwnedVal) -> lightitup.protocol.JsonValue {
+    match v {
+        bsqlite.OwnedVal.Null => lightitup.protocol.json_null(),
+        bsqlite.OwnedVal.Int(n) => lightitup.protocol.json_int(n),
+        bsqlite.OwnedVal.Real(x) => if std.f64.is_finite(x) { lightitup.protocol.json_float(x) } else { lightitup.protocol.json_null() },
+        bsqlite.OwnedVal.Text(bs) => lightitup.protocol.json_str(std.text.from_utf8_lossy(bs.view_of())),
+        bsqlite.OwnedVal.Blob(bs) => lightitup.protocol.json_str(lightitup.protocol.encode_b64(bs.view_of())),
+    }
+}
+
+priv fn read_sqlite_source(
+    topic: str,
+    path: str,
+    query_opt: Option<str>,
+    t0: i64,
+) -> lightitup.protocol.TopicEnvelope needs { std.sys.Fs, SourcesHostAbi } {
+    let sql: str = match query_opt {
+        .Some(q) => {
+            let tq: str = src_trim(q)
+            if tq.len() > 0u64 { tq } else { "SELECT name FROM sqlite_master WHERE type='table' LIMIT 50;" }
+        },
+        .None => "SELECT name FROM sqlite_master WHERE type='table' LIMIT 50;",
+    }
+    let db_res: Result<bsqlite.Database, bsqlite.Error> = try {
+        .Ok(bsqlite.Database.open(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let db: bsqlite.Database = match move db_res {
+        .Ok(d) => move d,
+        .Err(_) => {
+            let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+            let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+            return lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Error,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: lightitup.protocol.json_null(),
+                error: .Some("failed to open SQLite database `${path}`"),
+            }
+        },
+    }
+    let q_res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        .Ok(db.query(sql.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    bsqlite.Database.close(move db)
+    let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+    match move q_res {
+        .Ok(rs) => {
+            let out_rows: Vec<lightitup.protocol.JsonValue> = []
+            let ri: u64 = 0u64
+            while ri < rs.rows.len() {
+                let entries: Vec<(str, lightitup.protocol.JsonValue)> = []
+                let ci: u64 = 0u64
+                while ci < rs.rows[ri].vals.len() {
+                    let col_name: str = if ci < rs.columns.len() { rs.columns[ci].name.clone() } else { "col_${ci}" }
+                    let jv: lightitup.protocol.JsonValue = match rs.cell(ri, ci) {
+                        .Some(cv) => owned_val_to_json(cv),
+                        .None => lightitup.protocol.json_null(),
+                    }
+                    entries.push((col_name, move jv))
+                    ci = ci + 1u64
+                }
+                out_rows.push(lightitup.protocol.json_object(move entries))
+                ri = ri + 1u64
+            }
+            let cnt: i64 = out_rows.len().to_i64()
+            let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+                ("rows", lightitup.protocol.json_array(move out_rows)),
+                ("count", lightitup.protocol.json_int(cnt)),
+            ]
+            lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Ok,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: lightitup.protocol.json_object(move root),
+                error: .None,
+            }
+        },
+        .Err(_) => lightitup.protocol.TopicEnvelope {
+            topic: topic.clone(),
+            status: lightitup.protocol.SourceStatus.Error,
+            updated_at_ms: t1,
+            latency_ms: lat,
+            data: lightitup.protocol.json_null(),
+            error: .Some("SQLite query failed on `${path}`"),
+        },
+    }
+}
+
+priv fn trim_start_bytes(s: str) -> (str, str) {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    let b: [u8] = bv.view_of()
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    (std.text.from_utf8_lossy(b[0u64..i]), std.text.from_utf8_lossy(b[i..b.len()]))
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    let sv: Vec<u8> = std.bytes.of_str(s)
+    let pv: Vec<u8> = std.bytes.of_str(prefix)
+    let sb: [u8] = sv.view_of()
+    let pb: [u8] = pv.view_of()
+    if pb.len() > sb.len() { return .None }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        if sb[i] != pb[i] { return .None }
+        i = i + 1u64
+    }
+    .Some(std.text.from_utf8_lossy(sb[pb.len()..sb.len()]))
+}
+
+/// Reads a filesystem datasource with an optional query (used by `sqlite-query` and `regex`).
+/// Handles binary SQLite databases BEFORE calling `std.sys.Fs.read_text` (fixes Rust bug #1).
+pub fn read_fs_source_with_query(
+    topic: str,
+    raw_path: str,
+    parser: str,
+    query_opt: Option<str>,
+    base_dir: Option<str>,
+) -> lightitup.protocol.TopicEnvelope needs { std.sys.Fs, SourcesHostAbi } {
+    let t0: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let path: str = resolve_source_path(raw_path, base_dir)
+    let pk: str = ascii_lower_src(src_trim(parser))
+
+    if pk == "sqlite-query" || pk == "sqlite_query" || pk == "sqlite" {
+        return read_sqlite_source(topic, path, query_opt, t0)
+    }
+
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+    let text: str = match text_opt {
+        .Some(t) => t,
+        .None => {
+            let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+            let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+            return lightitup.protocol.TopicEnvelope {
+                topic: topic.clone(),
+                status: lightitup.protocol.SourceStatus.Error,
+                updated_at_ms: t1,
+                latency_ms: lat,
+                data: lightitup.protocol.json_null(),
+                error: .Some("failed to read `${path}`"),
+            }
+        },
+    }
+
+    let status: lightitup.protocol.SourceStatus = lightitup.protocol.SourceStatus.Ok
+    let data: lightitup.protocol.JsonValue = lightitup.protocol.json_null()
+    let err: Option<str> = .None
+
+    if pk == "json" {
+        match lightitup.protocol.json_parse(text) {
+            .Ok(v) => { data = move v },
+            .Err(e) => {
+                status = lightitup.protocol.SourceStatus.Error
+                err = .Some("invalid JSON in `${path}`: ${e}")
+            },
+        }
+    } else if pk == "toml" {
+        let tv_res: Result<toml.Value, toml.Error> = try {
+            .Ok(toml.parse(text)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move tv_res {
+            .Ok(tv) => match lightitup.protocol.json_from_toml_value(move tv) {
+                .Ok(jv) => { data = move jv },
+                .Err(e) => {
+                    status = lightitup.protocol.SourceStatus.Error
+                    err = .Some("TOML conversion error: ${e}")
+                },
+            },
+            .Err(_) => {
+                status = lightitup.protocol.SourceStatus.Error
+                err = .Some("invalid TOML in `${path}`")
+            },
+        }
+    } else if pk == "yaml" || pk == "yml" {
+        let y_res: Result<yaml.Doc, yaml.Error> = try {
+            .Ok(yaml.parse(text)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move y_res {
+            .Ok(doc) => {
+                data = match doc.root_id() {
+                    .Some(rid) => yaml_node_to_json(doc, rid, 0u32),
+                    .None => lightitup.protocol.json_null(),
+                }
+            },
+            .Err(_) => {
+                status = lightitup.protocol.SourceStatus.Error
+                err = .Some("invalid YAML in `${path}`")
+            },
+        }
+    } else if pk == "jsonl-tail" || pk == "jsonl_tail" || pk == "jsonl" {
+        let all: Vec<str> = split_lines_src(text)
+        let non_empty: Vec<str> = []
+        let i: u64 = 0u64
+        while i < all.len() {
+            if src_trim(all[i].clone()).len() > 0u64 { non_empty.push(all[i].clone()) }
+            i = i + 1u64
+        }
+        let start_idx: u64 = if non_empty.len() > 50u64 { non_empty.len() - 50u64 } else { 0u64 }
+        let items: Vec<lightitup.protocol.JsonValue> = []
+        let j: u64 = start_idx
+        while j < non_empty.len() {
+            let line: str = non_empty[j].clone()
+            match lightitup.protocol.json_parse(line.clone()) {
+                .Ok(v) => items.push(move v),
+                .Err(_) => items.push(lightitup.protocol.json_str(line)),
+            }
+            j = j + 1u64
+        }
+        let cnt: i64 = items.len().to_i64()
+        let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("items", lightitup.protocol.json_array(move items)),
+            ("count", lightitup.protocol.json_int(cnt)),
+        ]
+        data = lightitup.protocol.json_object(move root)
+    } else if pk == "csv" {
+        let rows: Vec<lightitup.protocol.JsonValue> = parse_simple_csv(text)
+        let cnt: i64 = rows.len().to_i64()
+        let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("rows", lightitup.protocol.json_array(move rows)),
+            ("count", lightitup.protocol.json_int(cnt)),
+        ]
+        data = lightitup.protocol.json_object(move root)
+    } else if pk == "lines" {
+        let ls: Vec<str> = split_lines_src(text)
+        let arr: Vec<lightitup.protocol.JsonValue> = []
+        let i: u64 = 0u64
+        while i < ls.len() { arr.push(lightitup.protocol.json_str(ls[i].clone())); i = i + 1u64 }
+        let cnt: i64 = arr.len().to_i64()
+        let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("lines", lightitup.protocol.json_array(move arr)),
+            ("count", lightitup.protocol.json_int(cnt)),
+        ]
+        data = lightitup.protocol.json_object(move root)
+    } else if pk == "markdown-tasks" || pk == "markdown_tasks" {
+        let ls: Vec<str> = split_lines_src(text)
+        let items: Vec<lightitup.protocol.JsonValue> = []
+        let completed: u64 = 0u64
+        let i: u64 = 0u64
+        while i < ls.len() {
+            let (_, rest0): (str, str) = trim_start_bytes(ls[i].clone())
+            let parsed_opt: Option<(bool, str)> = match strip_prefix_str(rest0.clone(), "- [x] ") {
+                .Some(r) => .Some((true, r)),
+                .None => match strip_prefix_str(rest0.clone(), "- [X] ") {
+                    .Some(r) => .Some((true, r)),
+                    .None => match strip_prefix_str(rest0.clone(), "* [x] ") {
+                        .Some(r) => .Some((true, r)),
+                        .None => match strip_prefix_str(rest0.clone(), "* [X] ") {
+                            .Some(r) => .Some((true, r)),
+                            .None => match strip_prefix_str(rest0.clone(), "- [ ] ") {
+                                .Some(r) => .Some((false, r)),
+                                .None => match strip_prefix_str(rest0, "* [ ] ") {
+                                    .Some(r) => .Some((false, r)),
+                                    .None => .None,
+                                },
+                            },
+                        },
+                    },
+                },
+            }
+            match parsed_opt {
+                .Some((checked, task_text)) => {
+                    if checked { completed = completed + 1u64 }
+                    let row: Vec<(str, lightitup.protocol.JsonValue)> = [
+                        ("line", lightitup.protocol.json_int((i + 1u64).to_i64())),
+                        ("checked", lightitup.protocol.json_bool(checked)),
+                        ("text", lightitup.protocol.json_str(src_trim(task_text))),
+                    ]
+                    items.push(lightitup.protocol.json_object(move row))
+                },
+                .None => {},
+            }
+            i = i + 1u64
+        }
+        let total: u64 = items.len()
+        let rem: u64 = if total > completed { total - completed } else { 0u64 }
+        let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("items", lightitup.protocol.json_array(move items)),
+            ("total", lightitup.protocol.json_int(total.to_i64())),
+            ("completed", lightitup.protocol.json_int(completed.to_i64())),
+            ("remaining", lightitup.protocol.json_int(rem.to_i64())),
+        ]
+        data = lightitup.protocol.json_object(move root)
+    } else if pk == "regex" {
+        let pat: str = match query_opt {
+            .Some(q) => q,
+            .None => "",
+        }
+        if pat.len() == 0u64 {
+            status = lightitup.protocol.SourceStatus.Error
+            err = .Some("regex parser requires `query` pattern")
+        } else {
+            let re_res: Result<regex.PcreMatcher, regex.Refused> = try {
+                .Ok(regex.compile_pcre(pat.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match move re_res {
+                .Ok(m) => {
+                    let ls: Vec<str> = split_lines_src(text)
+                    let matches: Vec<lightitup.protocol.JsonValue> = []
+                    let i: u64 = 0u64
+                    while i < ls.len() {
+                        let lb: Vec<u8> = std.bytes.of_str(ls[i].clone())
+                        if m.is_match(lb.view_of()) {
+                            matches.push(lightitup.protocol.json_str(ls[i].clone()))
+                        }
+                        i = i + 1u64
+                    }
+                    let cnt: i64 = matches.len().to_i64()
+                    let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+                        ("matches", lightitup.protocol.json_array(move matches)),
+                        ("count", lightitup.protocol.json_int(cnt)),
+                    ]
+                    data = lightitup.protocol.json_object(move root)
+                },
+                .Err(_) => {
+                    status = lightitup.protocol.SourceStatus.Error
+                    err = .Some("invalid regex pattern")
+                },
+            }
+        }
+    } else if pk == "stat" {
+        let byte_len: u64 = std.bytes.of_str(text.clone()).len()
+        let line_cnt: u64 = split_lines_src(text).len()
+        let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("path", lightitup.protocol.json_str(path)),
+            ("bytes", lightitup.protocol.json_int(byte_len.to_i64())),
+            ("lines", lightitup.protocol.json_int(line_cnt.to_i64())),
+            ("exists", lightitup.protocol.json_bool(true)),
+        ]
+        data = lightitup.protocol.json_object(move root)
+    } else {
+        let byte_len: u64 = std.bytes.of_str(text.clone()).len()
+        let root: Vec<(str, lightitup.protocol.JsonValue)> = [
+            ("text", lightitup.protocol.json_str(text)),
+            ("bytes", lightitup.protocol.json_int(byte_len.to_i64())),
+            ("path", lightitup.protocol.json_str(path)),
+        ]
+        data = lightitup.protocol.json_object(move root)
+    }
+
+    let t1: i64 = SourcesHostAbi.liup_src_now_unix_ms()
+    let lat: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+    lightitup.protocol.TopicEnvelope {
+        topic: topic.clone(),
+        status,
+        updated_at_ms: t1,
+        latency_ms: lat,
+        data: move data,
+        error: move err,
+    }
+}
+
+pub fn read_fs_source(
+    topic: str,
+    raw_path: str,
+    parser: str,
+    base_dir: Option<str>,
+) -> lightitup.protocol.TopicEnvelope needs { std.sys.Fs, SourcesHostAbi } {
+    read_fs_source_with_query(topic, raw_path, parser, .None, base_dir)
+}

@@ -1,0 +1,127 @@
+/// UI command and window event coalescing queues (last-write-wins for geometry/hover/wheel,
+/// strict preservation for clicks and discrete actions) mirroring `crates/lightitup-daemon/src/ui_thread.rs`.
+namespace lightitup.daemon
+
+pub enum UiCommand {
+    Upsert { id: str, rect: lightitup.protocol.Rect, layer: lightitup.protocol.WindowLayer }
+    Move { id: str, x: i32, y: i32 }
+    SetOpacity { id: str, opacity: f32 }
+    SetVisible { id: str, visible: bool }
+    Remove { id: str }
+    SetEditMode { enabled: bool }
+    Shutdown
+}
+
+pub enum WindowEvent {
+    Moved { id: str, x: i32, y: i32 }
+    MouseHover { id: str, x: f32, y: f32 }
+    Wheel { id: str, delta: i32 }
+    Click { id: str, target: str }
+    Action { id: str, action: str }
+}
+
+priv fn ui_cmd_coalesce_key(cmd: UiCommand) -> Option<str> {
+    match cmd {
+        UiCommand.Upsert { id, .. } => .Some("upsert:${id}"),
+        UiCommand.Move { id, .. } => .Some("move:${id}"),
+        UiCommand.SetOpacity { id, .. } => .Some("opacity:${id}"),
+        UiCommand.SetVisible { id, .. } => .Some("visible:${id}"),
+        UiCommand.SetEditMode { .. } => .Some("editmode"),
+        UiCommand.Remove { .. } => .None,
+        UiCommand.Shutdown => .None,
+    }
+}
+
+/// Coalesces replaceable UI commands (last-write-wins per widget and kind) while preserving discrete ops.
+pub fn coalesce_ui_commands(cmds: [UiCommand]) -> Vec<UiCommand> {
+    let out: Vec<UiCommand> = []
+    let keys: Vec<Option<str>> = []
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        let k_opt: Option<str> = ui_cmd_coalesce_key(cmds[i].clone())
+        match k_opt.clone() {
+            .Some(k) => {
+                let replaced: bool = false
+                let j: u64 = 0u64
+                while j < keys.len() {
+                    if keys[j] == .Some(k.clone()) {
+                        out[j] = cmds[i].clone()
+                        replaced = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !replaced {
+                    out.push(cmds[i].clone())
+                    keys.push(k_opt)
+                }
+            },
+            .None => {
+                out.push(cmds[i].clone())
+                keys.push(.None)
+            },
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Coalesces high-frequency `Moved` and `MouseHover` events (last-write-wins) and merges `Wheel`
+/// deltas per widget while strictly preserving order of `Click` and `Action` events.
+pub fn coalesce_window_events(events: [WindowEvent]) -> Vec<WindowEvent> {
+    let out: Vec<WindowEvent> = []
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev: WindowEvent = events[i].clone()
+        match move ev {
+            WindowEvent.Moved { id, x, y } => {
+                let found: bool = false
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j] is WindowEvent.Moved { id: oid, .. } {
+                        if oid == id {
+                            out[j] = WindowEvent.Moved { id: id.clone(), x, y }
+                            found = true
+                            break
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if !found { out.push(WindowEvent.Moved { id, x, y }) }
+            },
+            WindowEvent.MouseHover { id, x, y } => {
+                let found: bool = false
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j] is WindowEvent.MouseHover { id: oid, .. } {
+                        if oid == id {
+                            out[j] = WindowEvent.MouseHover { id: id.clone(), x, y }
+                            found = true
+                            break
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if !found { out.push(WindowEvent.MouseHover { id, x, y }) }
+            },
+            WindowEvent.Wheel { id, delta } => {
+                let found: bool = false
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j] is WindowEvent.Wheel { id: oid, delta: old_d } {
+                        if oid == id {
+                            out[j] = WindowEvent.Wheel { id: id.clone(), delta: old_d + delta }
+                            found = true
+                            break
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if !found { out.push(WindowEvent.Wheel { id, delta }) }
+            },
+            other => out.push(move other),
+        }
+        i = i + 1u64
+    }
+    move out
+}

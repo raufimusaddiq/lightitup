@@ -1,0 +1,785 @@
+/// JSON codecs for Scene IR, 3D specs, Diagnostics, and LayoutTreeReport (supporting all aliases).
+namespace lightitup.protocol
+
+priv fn jvec3(v: JsonValue, fb: [f32; 3]) -> [f32; 3] {
+    match json_as_array(v) {
+        .Some(a) => {
+            if a.len() >= 3u64 {
+                [
+                    json_as_f32(a[0u64]) ?? fb[0u64],
+                    json_as_f32(a[1u64]) ?? fb[1u64],
+                    json_as_f32(a[2u64]) ?? fb[2u64],
+                ]
+            } else {
+                fb
+            }
+        }
+        .None => fb,
+    }
+}
+
+priv fn jvec3_to_json(a: [f32; 3]) -> JsonValue {
+    json_array([
+        json_float(a[0u64].to_f64()),
+        json_float(a[1u64].to_f64()),
+        json_float(a[2u64].to_f64()),
+    ])
+}
+
+priv fn jf32_vec(v: JsonValue) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if json_as_array(v) is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if json_as_f32(arr[i]) is .Some(x) { out.push(x) }
+        }
+    }
+    out
+}
+
+priv fn ju32_vec(v: JsonValue) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if json_as_array(v) is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if json_as_u64(arr[i]) is .Some(x) { out.push(x.to_u32()) }
+        }
+    }
+    out
+}
+
+priv fn jstr_vec(v: JsonValue) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_as_array(v) is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if json_as_str(arr[i]) is .Some(s) { out.push(move s) }
+        }
+    }
+    out
+}
+
+priv fn jopt_str(v: JsonValue, keys: [str]) -> Option<str> {
+    match json_obj_get_first(v, keys) {
+        .Some(x) => json_as_str(x),
+        .None => .None,
+    }
+}
+
+priv fn jopt_f32(v: JsonValue, keys: [str]) -> Option<f32> {
+    match json_obj_get_first(v, keys) {
+        .Some(x) => json_as_f32(x),
+        .None => .None,
+    }
+}
+
+priv fn jopt_u32(v: JsonValue, keys: [str]) -> Option<u32> {
+    match json_obj_get_first(v, keys) {
+        .Some(x) => match json_as_u64(x) { .Some(n) => .Some(n.to_u32()), .None => .None },
+        .None => .None,
+    }
+}
+
+priv fn scalar_from_json(v: JsonValue) -> Option<ScalarOrPx> {
+    match v {
+        JsonValue.Int { v: n } => .Some(ScalarOrPx.Px { value: n.to_f32() }),
+        JsonValue.Float { v: f } => .Some(ScalarOrPx.Px { value: f.to_f32() }),
+        JsonValue.Str { v: s } => .Some(ScalarOrPx.Text { text: s.clone() }),
+        _ => .None,
+    }
+}
+
+priv fn scalar_to_json(s: ScalarOrPx) -> JsonValue {
+    match s {
+        ScalarOrPx.Px { value } => json_float(value.to_f64()),
+        ScalarOrPx.Text { text } => json_str(text.clone()),
+    }
+}
+
+priv fn spacing_from_json(v: JsonValue) -> Option<SpacingSpec> {
+    match v {
+        JsonValue.Int { v: n } => .Some(SpacingSpec.Uniform { value: n.to_f32() }),
+        JsonValue.Float { v: f } => .Some(SpacingSpec.Uniform { value: f.to_f32() }),
+        JsonValue.Str { v: s } => .Some(SpacingSpec.Text { text: s.clone() }),
+        JsonValue.Array { items } => {
+            if items.len() == 2u64 {
+                .Some(SpacingSpec.Pair {
+                    v: json_as_f32(items[0u64]) ?? 0.0f32,
+                    h: json_as_f32(items[1u64]) ?? 0.0f32,
+                })
+            } else if items.len() >= 4u64 {
+                .Some(SpacingSpec.Quad {
+                    top: json_as_f32(items[0u64]) ?? 0.0f32,
+                    right: json_as_f32(items[1u64]) ?? 0.0f32,
+                    bottom: json_as_f32(items[2u64]) ?? 0.0f32,
+                    left: json_as_f32(items[3u64]) ?? 0.0f32,
+                })
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn spacing_to_json(s: SpacingSpec) -> JsonValue {
+    match s {
+        SpacingSpec.Uniform { value } => json_float(value.to_f64()),
+        SpacingSpec.Text { text } => json_str(text.clone()),
+        SpacingSpec.Pair { v, h } => json_array([json_float(v.to_f64()), json_float(h.to_f64())]),
+        SpacingSpec.Quad { top, right, bottom, left } => json_array([
+            json_float(top.to_f64()),
+            json_float(right.to_f64()),
+            json_float(bottom.to_f64()),
+            json_float(left.to_f64()),
+        ]),
+    }
+}
+
+priv fn font_weight_from_json(v: JsonValue) -> Option<FontWeightSpec> {
+    match v {
+        JsonValue.Int { v: n } => if n >= 0i64 { .Some(FontWeightSpec.Numeric { value: n.to_u16() }) } else { .None },
+        JsonValue.Float { v: f } => if f >= 0.0 { .Some(FontWeightSpec.Numeric { value: f.to_u16() }) } else { .None },
+        JsonValue.Str { v: s } => .Some(FontWeightSpec.Named { text: s.clone() }),
+        _ => .None,
+    }
+}
+
+priv fn jopt_scalar(v: JsonValue, keys: [str]) -> Option<ScalarOrPx> {
+    match json_obj_get_first(v, keys) {
+        .Some(x) => scalar_from_json(x),
+        .None => .None,
+    }
+}
+
+priv fn jopt_spacing(v: JsonValue, keys: [str]) -> Option<SpacingSpec> {
+    match json_obj_get_first(v, keys) {
+        .Some(x) => spacing_from_json(x),
+        .None => .None,
+    }
+}
+
+pub fn style_props_from_json(v: JsonValue) -> StyleProps {
+    let s: StyleProps = style_props_default()
+    if !(v is JsonValue.Object { .. }) { return s }
+    s.display = jopt_str(v, ["display"])
+    s.flex_direction = jopt_str(v, ["flexDirection", "flex_direction"])
+    s.flex_wrap = jopt_str(v, ["flexWrap", "flex_wrap"])
+    s.align_items = jopt_str(v, ["alignItems", "align_items"])
+    s.align_self = jopt_str(v, ["alignSelf", "align_self"])
+    s.justify_content = jopt_str(v, ["justifyContent", "justify_content"])
+    s.gap = jopt_scalar(v, ["gap"])
+    s.row_gap = jopt_scalar(v, ["rowGap", "row_gap"])
+    s.column_gap = jopt_scalar(v, ["columnGap", "column_gap"])
+    s.padding = jopt_spacing(v, ["padding"])
+    s.padding_top = jopt_scalar(v, ["paddingTop", "padding_top"])
+    s.padding_right = jopt_scalar(v, ["paddingRight", "padding_right"])
+    s.padding_bottom = jopt_scalar(v, ["paddingBottom", "padding_bottom"])
+    s.padding_left = jopt_scalar(v, ["paddingLeft", "padding_left"])
+    s.margin = jopt_spacing(v, ["margin"])
+    s.margin_top = jopt_scalar(v, ["marginTop", "margin_top"])
+    s.margin_right = jopt_scalar(v, ["marginRight", "margin_right"])
+    s.margin_bottom = jopt_scalar(v, ["marginBottom", "margin_bottom"])
+    s.margin_left = jopt_scalar(v, ["marginLeft", "margin_left"])
+    s.width = jopt_scalar(v, ["width"])
+    s.height = jopt_scalar(v, ["height"])
+    s.min_width = jopt_scalar(v, ["minWidth", "min_width"])
+    s.max_width = jopt_scalar(v, ["maxWidth", "max_width"])
+    s.min_height = jopt_scalar(v, ["minHeight", "min_height"])
+    s.max_height = jopt_scalar(v, ["maxHeight", "max_height"])
+    s.flex_grow = jopt_f32(v, ["flexGrow", "flex_grow", "flex"])
+    s.flex_shrink = jopt_f32(v, ["flexShrink", "flex_shrink"])
+    s.flex_basis = jopt_scalar(v, ["flexBasis", "flex_basis"])
+    s.grid_template_columns = jopt_str(v, ["gridTemplateColumns", "grid_template_columns"])
+    s.position = jopt_str(v, ["position"])
+    s.top = jopt_scalar(v, ["top"])
+    s.right = jopt_scalar(v, ["right"])
+    s.bottom = jopt_scalar(v, ["bottom"])
+    s.left = jopt_scalar(v, ["left"])
+    s.background = jopt_str(v, ["background", "backgroundColor", "background_color", "fill"])
+    s.color = jopt_str(v, ["color"])
+    s.font_family = jopt_str(v, ["fontFamily", "font_family"])
+    s.font_size = jopt_f32(v, ["fontSize", "font_size"])
+    if json_obj_get_first(v, ["fontWeight", "font_weight"]) is .Some(fw) {
+        s.font_weight = font_weight_from_json(fw)
+    }
+    s.letter_spacing = jopt_f32(v, ["letterSpacing", "letter_spacing"])
+    s.line_height = jopt_f32(v, ["lineHeight", "line_height"])
+    s.text_align = jopt_str(v, ["textAlign", "text_align"])
+    s.max_lines = jopt_u32(v, ["maxLines", "max_lines"])
+    s.font_variant = jopt_str(v, ["fontVariant", "font_variant"])
+    s.border_radius = jopt_f32(v, ["borderRadius", "border_radius"])
+    s.border_width = jopt_f32(v, ["borderWidth", "border_width"])
+    s.border_color = jopt_str(v, ["borderColor", "border_color"])
+    s.box_shadow = jopt_str(v, ["boxShadow", "box_shadow"])
+    s.text_shadow = jopt_str(v, ["textShadow", "text_shadow"])
+    s.opacity = jopt_f32(v, ["opacity"])
+    s.backdrop_blur = jopt_str(v, ["backdropBlur", "backdrop_blur"])
+    s.overflow = jopt_str(v, ["overflow"])
+    if json_obj_get(v, "transform") is .Some(tv) {
+        if tv is JsonValue.Object { .. } {
+            s.transform = .Some(TransformSpec {
+                scale: jopt_f32(tv, ["scale"]),
+                rotate_deg: jopt_f32(tv, ["rotateDeg", "rotate_deg"]),
+                translate_x: jopt_f32(tv, ["translateX", "translate_x"]),
+                translate_y: jopt_f32(tv, ["translateY", "translate_y"]),
+            })
+        }
+    }
+    if json_obj_get_first(v, ["hover", "_hover"]) is .Some(hv) {
+        if hv is JsonValue.Object { .. } {
+            s.hover = .Some(Box.new(style_props_from_json(hv)))
+        }
+    }
+    if json_obj_get_first(v, ["active", "_active"]) is .Some(av) {
+        if av is JsonValue.Object { .. } {
+            s.active = .Some(Box.new(style_props_from_json(av)))
+        }
+    }
+    s.transition = json_obj_get(v, "transition")
+    move s
+}
+
+priv fn push_opt_str(mut e: Vec<(str, JsonValue)>, k: str, v: Option<str>) {
+    if v is .Some(s) { e.push((k.clone(), json_str(s.clone()))) }
+}
+
+priv fn push_opt_f32(mut e: Vec<(str, JsonValue)>, k: str, v: Option<f32>) {
+    if v is .Some(f) { e.push((k.clone(), json_float(f.to_f64()))) }
+}
+
+priv fn push_opt_scalar(mut e: Vec<(str, JsonValue)>, k: str, v: Option<ScalarOrPx>) {
+    if v is .Some(sc) { e.push((k.clone(), scalar_to_json(sc))) }
+}
+
+priv fn push_opt_spacing(mut e: Vec<(str, JsonValue)>, k: str, v: Option<SpacingSpec>) {
+    if v is .Some(sp) { e.push((k.clone(), spacing_to_json(sp))) }
+}
+
+pub fn style_props_to_json(s: StyleProps) -> JsonValue {
+    let e: Vec<(str, JsonValue)> = []
+    push_opt_str(mut e, "display", s.display)
+    push_opt_str(mut e, "flexDirection", s.flex_direction)
+    push_opt_str(mut e, "flexWrap", s.flex_wrap)
+    push_opt_str(mut e, "alignItems", s.align_items)
+    push_opt_str(mut e, "alignSelf", s.align_self)
+    push_opt_str(mut e, "justifyContent", s.justify_content)
+    push_opt_scalar(mut e, "gap", s.gap)
+    push_opt_scalar(mut e, "rowGap", s.row_gap)
+    push_opt_scalar(mut e, "columnGap", s.column_gap)
+    push_opt_spacing(mut e, "padding", s.padding)
+    push_opt_scalar(mut e, "paddingTop", s.padding_top)
+    push_opt_scalar(mut e, "paddingRight", s.padding_right)
+    push_opt_scalar(mut e, "paddingBottom", s.padding_bottom)
+    push_opt_scalar(mut e, "paddingLeft", s.padding_left)
+    push_opt_spacing(mut e, "margin", s.margin)
+    push_opt_scalar(mut e, "marginTop", s.margin_top)
+    push_opt_scalar(mut e, "marginRight", s.margin_right)
+    push_opt_scalar(mut e, "marginBottom", s.margin_bottom)
+    push_opt_scalar(mut e, "marginLeft", s.margin_left)
+    push_opt_scalar(mut e, "width", s.width)
+    push_opt_scalar(mut e, "height", s.height)
+    push_opt_scalar(mut e, "minWidth", s.min_width)
+    push_opt_scalar(mut e, "maxWidth", s.max_width)
+    push_opt_scalar(mut e, "minHeight", s.min_height)
+    push_opt_scalar(mut e, "maxHeight", s.max_height)
+    push_opt_f32(mut e, "flexGrow", s.flex_grow)
+    push_opt_f32(mut e, "flexShrink", s.flex_shrink)
+    push_opt_scalar(mut e, "flexBasis", s.flex_basis)
+    push_opt_str(mut e, "gridTemplateColumns", s.grid_template_columns)
+    push_opt_str(mut e, "position", s.position)
+    push_opt_scalar(mut e, "top", s.top)
+    push_opt_scalar(mut e, "right", s.right)
+    push_opt_scalar(mut e, "bottom", s.bottom)
+    push_opt_scalar(mut e, "left", s.left)
+    push_opt_str(mut e, "background", s.background)
+    push_opt_str(mut e, "color", s.color)
+    push_opt_str(mut e, "fontFamily", s.font_family)
+    push_opt_f32(mut e, "fontSize", s.font_size)
+    match s.font_weight {
+        .Some(FontWeightSpec.Numeric { value }) => e.push(("fontWeight", json_int(value.to_i64()))),
+        .Some(FontWeightSpec.Named { text }) => e.push(("fontWeight", json_str(text.clone()))),
+        .None => {}
+    }
+    push_opt_f32(mut e, "letterSpacing", s.letter_spacing)
+    push_opt_f32(mut e, "lineHeight", s.line_height)
+    push_opt_str(mut e, "textAlign", s.text_align)
+    if s.max_lines is .Some(ml) { e.push(("maxLines", json_int(ml.to_i64()))) }
+    push_opt_str(mut e, "fontVariant", s.font_variant)
+    push_opt_f32(mut e, "borderRadius", s.border_radius)
+    push_opt_f32(mut e, "borderWidth", s.border_width)
+    push_opt_str(mut e, "borderColor", s.border_color)
+    push_opt_str(mut e, "boxShadow", s.box_shadow)
+    push_opt_str(mut e, "textShadow", s.text_shadow)
+    push_opt_f32(mut e, "opacity", s.opacity)
+    push_opt_str(mut e, "backdropBlur", s.backdrop_blur)
+    push_opt_str(mut e, "overflow", s.overflow)
+    if s.transform is .Some(t) {
+        let te: Vec<(str, JsonValue)> = []
+        push_opt_f32(mut te, "scale", t.scale)
+        push_opt_f32(mut te, "rotateDeg", t.rotate_deg)
+        push_opt_f32(mut te, "translateX", t.translate_x)
+        push_opt_f32(mut te, "translateY", t.translate_y)
+        e.push(("transform", json_object(move te)))
+    }
+    if s.hover is .Some(hb) {
+        let inner: StyleProps = hb.get()
+        e.push(("hover", style_props_to_json(inner)))
+    }
+    if s.active is .Some(ab) {
+        let inner: StyleProps = ab.get()
+        e.push(("active", style_props_to_json(inner)))
+    }
+    if s.transition is .Some(tr) { e.push(("transition", tr.clone())) }
+    json_object(move e)
+}
+
+pub fn diagnostic_to_json(d: Diagnostic) -> JsonValue {
+    let e: Vec<(str, JsonValue)> = []
+    e.push(("severity", json_str(severity_to_str(d.severity))))
+    e.push(("code", json_str(d.code.clone())))
+    e.push(("message", json_str(d.message.clone())))
+    match d.hint {
+        .Some(h) => e.push(("hint", json_str(h.clone()))),
+        .None => e.push(("hint", json_null())),
+    }
+    match d.source {
+        .Some(s) => e.push(("source", json_str(s.clone()))),
+        .None => e.push(("source", json_null())),
+    }
+    json_object(move e)
+}
+
+pub fn diagnostic_from_json(v: JsonValue) -> Diagnostic {
+    let sev: Severity = match jopt_str(v, ["severity"]) {
+        .Some(s) => if s == "error" { Severity.Error } else { Severity.Warning },
+        .None => Severity.Warning,
+    }
+    Diagnostic {
+        severity: sev,
+        code: jopt_str(v, ["code"]) ?? "",
+        message: jopt_str(v, ["message"]) ?? "",
+        hint: jopt_str(v, ["hint"]),
+        source: jopt_str(v, ["source"]),
+    }
+}
+
+pub fn render3d_stats_to_json(st: Render3dStats) -> JsonValue {
+    json_object([
+        ("triangles", json_int(st.triangles.to_i64())),
+        ("drawCalls", json_int(st.draw_calls.to_i64())),
+        ("render3dMs", json_float(st.render3d_ms)),
+    ])
+}
+
+pub fn canvas_op_from_json(v: JsonValue) -> Option<CanvasOp> {
+    let op: str = jopt_str(v, ["op"]) ?? ""
+    if op == "rect" {
+        .Some(CanvasOp.Rect {
+            x: jopt_f32(v, ["x"]) ?? 0.0f32,
+            y: jopt_f32(v, ["y"]) ?? 0.0f32,
+            w: jopt_f32(v, ["w"]) ?? 0.0f32,
+            h: jopt_f32(v, ["h"]) ?? 0.0f32,
+            fill: jopt_str(v, ["fill"]),
+            stroke: jopt_str(v, ["stroke"]),
+            stroke_width: jopt_f32(v, ["strokeWidth", "stroke_width"]),
+        })
+    } else if op == "roundRect" {
+        .Some(CanvasOp.RoundRect {
+            x: jopt_f32(v, ["x"]) ?? 0.0f32,
+            y: jopt_f32(v, ["y"]) ?? 0.0f32,
+            w: jopt_f32(v, ["w"]) ?? 0.0f32,
+            h: jopt_f32(v, ["h"]) ?? 0.0f32,
+            radius: jopt_f32(v, ["radius"]) ?? 0.0f32,
+            fill: jopt_str(v, ["fill"]),
+            stroke: jopt_str(v, ["stroke"]),
+            stroke_width: jopt_f32(v, ["strokeWidth", "stroke_width"]),
+        })
+    } else if op == "line" {
+        .Some(CanvasOp.Line {
+            x1: jopt_f32(v, ["x1"]) ?? 0.0f32,
+            y1: jopt_f32(v, ["y1"]) ?? 0.0f32,
+            x2: jopt_f32(v, ["x2"]) ?? 0.0f32,
+            y2: jopt_f32(v, ["y2"]) ?? 0.0f32,
+            stroke: jopt_str(v, ["stroke"]) ?? "#ffffff",
+            width: jopt_f32(v, ["width"]) ?? 2.0f32,
+        })
+    } else if op == "circle" {
+        .Some(CanvasOp.Circle {
+            cx: jopt_f32(v, ["cx"]) ?? 0.0f32,
+            cy: jopt_f32(v, ["cy"]) ?? 0.0f32,
+            r: jopt_f32(v, ["r"]) ?? 0.0f32,
+            fill: jopt_str(v, ["fill"]),
+            stroke: jopt_str(v, ["stroke"]),
+            stroke_width: jopt_f32(v, ["strokeWidth", "stroke_width"]),
+        })
+    } else if op == "arc" {
+        .Some(CanvasOp.Arc {
+            cx: jopt_f32(v, ["cx"]) ?? 0.0f32,
+            cy: jopt_f32(v, ["cy"]) ?? 0.0f32,
+            r: jopt_f32(v, ["r"]) ?? 0.0f32,
+            start_rad: jopt_f32(v, ["startRad", "start_rad"]) ?? 0.0f32,
+            end_rad: jopt_f32(v, ["endRad", "end_rad"]) ?? 0.0f32,
+            stroke: jopt_str(v, ["stroke"]) ?? "#ffffff",
+            width: jopt_f32(v, ["width"]) ?? 2.0f32,
+            cap: jopt_str(v, ["cap"]),
+        })
+    } else if op == "bars" {
+        let vals: Vec<f32> = match json_obj_get(v, "values") { .Some(a) => jf32_vec(a), .None => [] }
+        .Some(CanvasOp.Bars {
+            x: jopt_f32(v, ["x"]) ?? 0.0f32,
+            y: jopt_f32(v, ["y"]) ?? 0.0f32,
+            w: jopt_f32(v, ["w"]) ?? 0.0f32,
+            h: jopt_f32(v, ["h"]) ?? 0.0f32,
+            values: move vals,
+            gap: jopt_f32(v, ["gap"]) ?? 0.0f32,
+            radius: jopt_f32(v, ["radius"]) ?? 0.0f32,
+            fill: jopt_str(v, ["fill"]) ?? "#ffffff",
+        })
+    } else if op == "text" {
+        .Some(CanvasOp.Text {
+            x: jopt_f32(v, ["x"]) ?? 0.0f32,
+            y: jopt_f32(v, ["y"]) ?? 0.0f32,
+            text: jopt_str(v, ["text"]) ?? "",
+            color: jopt_str(v, ["color"]) ?? "#ffffff",
+            size: jopt_f32(v, ["size"]) ?? 12.0f32,
+        })
+    } else if op == "sparkline" {
+        let vals: Vec<f32> = match json_obj_get(v, "values") { .Some(a) => jf32_vec(a), .None => [] }
+        .Some(CanvasOp.Sparkline {
+            x: jopt_f32(v, ["x"]) ?? 0.0f32,
+            y: jopt_f32(v, ["y"]) ?? 0.0f32,
+            w: jopt_f32(v, ["w"]) ?? 0.0f32,
+            h: jopt_f32(v, ["h"]) ?? 0.0f32,
+            values: move vals,
+            stroke: jopt_str(v, ["stroke"]) ?? "#38bdf8",
+            fill: jopt_str(v, ["fill"]),
+            width: jopt_f32(v, ["width"]) ?? 2.0f32,
+            dot: jopt_str(v, ["dot"]),
+        })
+    } else if op == "radialGlow" {
+        .Some(CanvasOp.RadialGlow {
+            cx: jopt_f32(v, ["cx"]) ?? 0.0f32,
+            cy: jopt_f32(v, ["cy"]) ?? 0.0f32,
+            rx: jopt_f32(v, ["rx"]) ?? 0.0f32,
+            ry: jopt_f32(v, ["ry"]) ?? 0.0f32,
+            inner: jopt_str(v, ["inner"]) ?? "rgba(56,189,248,0.35)",
+            outer: jopt_str(v, ["outer"]) ?? "",
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn scene3d_from_json(v: JsonValue) -> Scene3dSpec {
+    let sc: Scene3dSpec = scene3d_default()
+    if !(v is JsonValue.Object { .. }) { return sc }
+    sc.clear_color = jopt_str(v, ["clearColor", "clear_color"])
+    sc.ambient_color = jopt_str(v, ["ambientColor", "ambient_color"])
+    sc.ambient_intensity = jopt_f32(v, ["ambientIntensity", "ambient_intensity"]) ?? 0.0f32
+    if json_obj_get(v, "camera") is .Some(cv) {
+        let cam: Camera3dSpec = camera3d_default()
+        if json_obj_get(cv, "position") is .Some(p) { cam.position = jvec3(p, cam.position) }
+        if json_obj_get(cv, "target") is .Some(t) { cam.target = jvec3(t, cam.target) }
+        if json_obj_get(cv, "up") is .Some(u) { cam.up = jvec3(u, cam.up) }
+        cam.fov_deg = jopt_f32(cv, ["fovDeg", "fov", "fov_deg"]) ?? 50.0f32
+        cam.near = jopt_f32(cv, ["near"]) ?? 0.05f32
+        cam.far = jopt_f32(cv, ["far"]) ?? 100.0f32
+        if jopt_str(cv, ["type"]) is .Some(ts) {
+            cam.kind = if ts == "orthographic" { CameraKind.Orthographic } else { CameraKind.Perspective }
+        }
+        cam.ortho_height = jopt_f32(cv, ["orthoHeight", "ortho_height"]) ?? 2.0f32
+        if json_obj_get(cv, "fit") is .Some(fv) {
+            if fv is JsonValue.Object { .. } {
+                let targets: Vec<str> = match json_obj_get(fv, "targets") { .Some(tv) => jstr_vec(tv), .None => [] }
+                cam.fit = .Some(CameraFit { targets: move targets, padding: jopt_f32(fv, ["padding"]) ?? 0.1f32 })
+            }
+        }
+        sc.camera = move cam
+    }
+    if json_obj_get(v, "lights") is .Some(lv) {
+        if json_as_array(lv) is .Some(arr) {
+            for i in 0u64..arr.len() {
+                let l: Light3dSpec = light3d_default()
+                let item: JsonValue = arr[i]
+                if json_obj_get(item, "position") is .Some(p) { l.position = jvec3(p, l.position) }
+                l.color = jopt_str(item, ["color"]) ?? "#ffffff"
+                l.intensity = jopt_f32(item, ["intensity"]) ?? 1.0f32
+                if jopt_str(item, ["kind"]) is .Some(ks) {
+                    l.kind = if ks == "point" { LightKind.Point }
+                        else if ks == "spot" { LightKind.Spot }
+                        else if ks == "hemisphere" { LightKind.Hemisphere }
+                        else if ks == "ambient" { LightKind.Ambient }
+                        else { LightKind.Directional }
+                }
+                if json_obj_get(item, "target") is .Some(t) { l.target = jvec3(t, l.target) }
+                l.distance = jopt_f32(item, ["distance"]) ?? 0.0f32
+                l.decay = jopt_f32(item, ["decay"]) ?? 2.0f32
+                l.angle_deg = jopt_f32(item, ["angleDeg", "angle_deg"]) ?? 60.0f32
+                l.penumbra = jopt_f32(item, ["penumbra"]) ?? 0.0f32
+                l.ground_color = jopt_str(item, ["groundColor", "ground_color"])
+                l.cast_shadow = match json_obj_get_first(item, ["castShadow", "cast_shadow"]) { .Some(b) => json_as_bool(b) ?? false, .None => false }
+                l.shadow_bias = jopt_f32(item, ["shadowBias", "shadow_bias"]) ?? -0.0005f32
+                l.shadow_normal_bias = jopt_f32(item, ["shadowNormalBias", "shadow_normal_bias"]) ?? 0.02f32
+                l.shadow_radius = jopt_f32(item, ["shadowRadius", "shadow_radius"]) ?? 1.0f32
+                l.shadow_map_size = jopt_u32(item, ["shadowMapSize", "shadow_map_size"]) ?? 2048u32
+                sc.lights.push(move l)
+            }
+        }
+    }
+    if json_obj_get(v, "meshes") is .Some(mv) {
+        if json_as_array(mv) is .Some(arr) {
+            for i in 0u64..arr.len() {
+                let m: Mesh3dSpec = mesh3d_default()
+                let item: JsonValue = arr[i]
+                m.key = jopt_str(item, ["key"])
+                m.primitive = jopt_str(item, ["primitive"]) ?? "box"
+                if json_obj_get(item, "position") is .Some(p) { m.position = jvec3(p, m.position) }
+                if json_obj_get_first(item, ["rotationDeg", "rotation_deg"]) is .Some(r) { m.rotation_deg = jvec3(r, m.rotation_deg) }
+                if json_obj_get(item, "scale") is .Some(s) { m.scale = jvec3(s, m.scale) }
+                m.color = jopt_str(item, ["color"]) ?? "#ffffff"
+                m.emissive = jopt_str(item, ["emissive"])
+                m.emissive_intensity = jopt_f32(item, ["emissiveIntensity", "emissive_intensity"]) ?? 1.0f32
+                m.metalness = jopt_f32(item, ["metalness", "metallic"]) ?? 0.0f32
+                m.roughness = jopt_f32(item, ["roughness"]) ?? 1.0f32
+                m.opacity = jopt_f32(item, ["opacity"]) ?? 1.0f32
+                m.transparent = match json_obj_get(item, "transparent") { .Some(b) => json_as_bool(b) ?? false, .None => false }
+                if jopt_str(item, ["side"]) is .Some(ss) {
+                    m.side = if ss == "back" { Side.Back } else if ss == "double" { Side.Double } else { Side.Front }
+                }
+                m.wireframe = match json_obj_get(item, "wireframe") { .Some(b) => json_as_bool(b) ?? false, .None => false }
+                m.segments = jopt_u32(item, ["segments"])
+                m.map = jopt_str(item, ["map"])
+                m.normal_map = jopt_str(item, ["normalMap", "normal_map"])
+                m.roughness_map = jopt_str(item, ["roughnessMap", "roughness_map"])
+                m.metalness_map = jopt_str(item, ["metalnessMap", "metalness_map"])
+                m.emissive_map = jopt_str(item, ["emissiveMap", "emissive_map"])
+                m.ao_map = jopt_str(item, ["aoMap", "ao_map"])
+                m.normal_scale = jopt_f32(item, ["normalScale", "normal_scale"]) ?? 1.0f32
+                m.wgsl = jopt_str(item, ["wgsl"])
+                if json_obj_get(item, "uniforms") is .Some(u) { m.uniforms = jf32_vec(u) }
+                m.radius = jopt_f32(item, ["radius"])
+                m.height = jopt_f32(item, ["height"])
+                m.width = jopt_f32(item, ["width"])
+                m.depth = jopt_f32(item, ["depth"])
+                m.tube = jopt_f32(item, ["tube"])
+                m.inner_radius = jopt_f32(item, ["innerRadius", "inner_radius"])
+                if json_obj_get(item, "geometry") is .Some(gv) {
+                    if gv is JsonValue.Object { .. } {
+                        m.geometry = .Some(Geometry3dSpec {
+                            positions: match json_obj_get(gv, "positions") { .Some(a) => jf32_vec(a), .None => [] },
+                            normals: match json_obj_get(gv, "normals") { .Some(a) => jf32_vec(a), .None => [] },
+                            uvs: match json_obj_get(gv, "uvs") { .Some(a) => jf32_vec(a), .None => [] },
+                            indices: match json_obj_get(gv, "indices") { .Some(a) => ju32_vec(a), .None => [] },
+                        })
+                    }
+                }
+                m.model = jopt_str(item, ["model"])
+                if json_obj_get(item, "instances") is .Some(iv) {
+                    if json_as_array(iv) is .Some(iarr) {
+                        for j in 0u64..iarr.len() {
+                            let inst: Instance3dSpec = instance3d_default()
+                            let ji: JsonValue = iarr[j]
+                            if json_obj_get(ji, "position") is .Some(p) { inst.position = jvec3(p, inst.position) }
+                            if json_obj_get_first(ji, ["rotationDeg", "rotation_deg"]) is .Some(r) { inst.rotation_deg = jvec3(r, inst.rotation_deg) }
+                            if json_obj_get(ji, "scale") is .Some(scv) { inst.scale = jvec3(scv, inst.scale) }
+                            inst.color = jopt_str(ji, ["color"])
+                            m.instances.push(move inst)
+                        }
+                    }
+                }
+                if json_obj_get(item, "parents") is .Some(pv) {
+                    if json_as_array(pv) is .Some(parr) {
+                        for j in 0u64..parr.len() {
+                            let tr: Transform3dSpec = transform3d_default()
+                            let jt: JsonValue = parr[j]
+                            if json_obj_get(jt, "position") is .Some(p) { tr.position = jvec3(p, tr.position) }
+                            if json_obj_get_first(jt, ["rotationDeg", "rotation_deg"]) is .Some(r) { tr.rotation_deg = jvec3(r, tr.rotation_deg) }
+                            if json_obj_get(jt, "scale") is .Some(scv) { tr.scale = jvec3(scv, tr.scale) }
+                            m.parents.push(tr)
+                        }
+                    }
+                }
+                m.cast_shadow = match json_obj_get_first(item, ["castShadow", "cast_shadow"]) { .Some(b) => json_as_bool(b) ?? false, .None => false }
+                m.receive_shadow = match json_obj_get_first(item, ["receiveShadow", "receive_shadow"]) { .Some(b) => json_as_bool(b) ?? false, .None => false }
+                m.animation = jopt_str(item, ["animation"])
+                m.animation_time = jopt_f32(item, ["animationTime", "animation_time"])
+                m.animation_speed = jopt_f32(item, ["animationSpeed", "animation_speed"]) ?? 1.0f32
+                m.animation_loop = match json_obj_get_first(item, ["animationLoop", "animation_loop"]) { .Some(b) => json_as_bool(b) ?? true, .None => true }
+                if json_obj_get_first(item, ["morphWeights", "morph_weights"]) is .Some(mw) { m.morph_weights = jf32_vec(mw) }
+                sc.meshes.push(move m)
+            }
+        }
+    }
+    if json_obj_get(v, "shader") is .Some(shv) {
+        if shv is JsonValue.Object { .. } {
+            sc.shader = .Some(Shader3dSpec {
+                wgsl: jopt_str(shv, ["wgsl"]) ?? "",
+                time: jopt_f32(shv, ["time"]) ?? 0.0f32,
+                uniforms: match json_obj_get(shv, "uniforms") { .Some(u) => jf32_vec(u), .None => [] },
+                audio_bands: match json_obj_get_first(shv, ["audioBands", "audio_bands"]) { .Some(u) => jf32_vec(u), .None => [] },
+            })
+        }
+    }
+    if json_obj_get(v, "environment") is .Some(ev) {
+        if ev is JsonValue.Object { .. } {
+            sc.environment = .Some(Environment3dSpec {
+                map: jopt_str(ev, ["map"]),
+                wgsl: jopt_str(ev, ["wgsl"]),
+                intensity: jopt_f32(ev, ["intensity"]) ?? 1.0f32,
+                background: match json_obj_get(ev, "background") { .Some(b) => json_as_bool(b) ?? false, .None => false },
+                rotation_deg: jopt_f32(ev, ["rotationDeg", "rotation_deg"]) ?? 0.0f32,
+            })
+        }
+    }
+    if jopt_str(v, ["toneMapping", "tone_mapping"]) is .Some(tms) {
+        sc.tone_mapping = tone_mapping_from_str(tms)
+    }
+    sc.exposure = jopt_f32(v, ["exposure"]) ?? 1.0f32
+    if json_obj_get(v, "bloom") is .Some(bv) {
+        if bv is JsonValue.Object { .. } {
+            sc.bloom = .Some(Bloom3dSpec {
+                threshold: jopt_f32(bv, ["threshold"]) ?? 1.0f32,
+                strength: jopt_f32(bv, ["strength"]) ?? 0.5f32,
+                radius: jopt_f32(bv, ["radius"]) ?? 0.5f32,
+            })
+        }
+    }
+    if json_obj_get(v, "fog") is .Some(fv) {
+        if fv is JsonValue.Object { .. } {
+            sc.fog = .Some(Fog3dSpec {
+                color: jopt_str(fv, ["color"]) ?? "#ffffff",
+                density: jopt_f32(fv, ["density"]),
+                near: jopt_f32(fv, ["near"]),
+                far: jopt_f32(fv, ["far"]),
+            })
+        }
+    }
+    if json_obj_get(v, "diagnostics") is .Some(dv) {
+        if json_as_array(dv) is .Some(darr) {
+            for i in 0u64..darr.len() {
+                sc.diagnostics.push(diagnostic_from_json(darr[i]))
+            }
+        }
+    }
+    sc.width = jopt_f32(v, ["width"])
+    sc.height = jopt_f32(v, ["height"])
+    sc.animate = match json_obj_get(v, "animate") { .Some(b) => json_as_bool(b) ?? false, .None => false }
+    sc.fps = jopt_u32(v, ["fps"])
+    sc.time = jopt_f32(v, ["time"])
+    sc.js_animated = match json_obj_get_first(v, ["jsAnimated", "js_animated"]) { .Some(b) => json_as_bool(b) ?? false, .None => false }
+    sc.orbit = match json_obj_get(v, "orbit") { .Some(b) => json_as_bool(b) ?? false, .None => false }
+    sc.pickable = match json_obj_get(v, "pickable") { .Some(b) => json_as_bool(b) ?? false, .None => false }
+    move sc
+}
+
+pub fn widget_node_from_json(v: JsonValue) -> WidgetNode {
+    let n: WidgetNode = widget_node_default()
+    if !(v is JsonValue.Object { .. }) { return n }
+    n.key = jopt_str(v, ["key"])
+    if jopt_str(v, ["kind"]) is .Some(ks) { n.kind = node_kind_from_str(ks) }
+    n.class_name = jopt_str(v, ["className", "class", "class_name"])
+    if json_obj_get(v, "style") is .Some(sv) { n.style = style_props_from_json(sv) }
+    if json_obj_get(v, "motion") is .Some(mv) {
+        if mv is JsonValue.Object { .. } {
+            n.motion = .Some(MotionSpec {
+                spring: jopt_str(mv, ["spring"]),
+                duration_s: jopt_f32(mv, ["durationS", "duration_s"]),
+                bounce: jopt_f32(mv, ["bounce"]),
+                enter: jopt_str(mv, ["enter"]),
+                exit: jopt_str(mv, ["exit"]),
+            })
+        }
+    }
+    if json_obj_get(v, "handlers") is .Some(hv) {
+        if hv is JsonValue.Object { .. } {
+            n.handlers = EventBindings {
+                on_click: jopt_str(hv, ["onClick", "on_click"]),
+                on_middle_click: jopt_str(hv, ["onMiddleClick", "on_middle_click"]),
+                on_double_click: jopt_str(hv, ["onDoubleClick", "on_double_click"]),
+                on_hover: jopt_str(hv, ["onHover", "on_hover"]),
+                on_wheel: jopt_str(hv, ["onWheel", "on_wheel"]),
+                on_drag: jopt_str(hv, ["onDrag", "on_drag"]),
+                on_change: jopt_str(hv, ["onChange", "on_change"]),
+            }
+        }
+    }
+    if json_obj_get(v, "live") is .Some(lv) {
+        if lv is JsonValue.Object { .. } {
+            n.live = .Some(LiveBinding {
+                source: jopt_str(lv, ["source"]) ?? "",
+                property: jopt_str(lv, ["property"]) ?? "",
+            })
+        }
+    }
+    n.text = jopt_str(v, ["text"])
+    n.svg = jopt_str(v, ["svg"])
+    n.image = jopt_str(v, ["image"])
+    n.width = jopt_f32(v, ["width"])
+    n.height = jopt_f32(v, ["height"])
+    if json_obj_get(v, "value") is .Some(vv) { n.value = json_as_f64(vv) }
+    if json_obj_get(v, "min") is .Some(mv) { n.min = json_as_f64(mv) }
+    if json_obj_get(v, "max") is .Some(mv) { n.max = json_as_f64(mv) }
+    n.placeholder = jopt_str(v, ["placeholder"])
+    if json_obj_get_first(v, ["canvasOps", "canvas_ops"]) is .Some(cov) {
+        if json_as_array(cov) is .Some(arr) {
+            for i in 0u64..arr.len() {
+                if canvas_op_from_json(arr[i]) is .Some(op) { n.canvas_ops.push(move op) }
+            }
+        }
+    }
+    if json_obj_get(v, "scene3d") is .Some(scv) {
+        if scv is JsonValue.Object { .. } {
+            n.scene3d = .Some(scene3d_from_json(scv))
+        }
+    }
+    if json_obj_get(v, "children") is .Some(chv) {
+        if json_as_array(chv) is .Some(arr) {
+            for i in 0u64..arr.len() {
+                n.children.push(widget_node_from_json(arr[i]))
+            }
+        }
+    }
+    move n
+}
+
+pub fn pick_hit3d_to_json(h: PickHit3d) -> JsonValue {
+    let e: Vec<(str, JsonValue)> = []
+    match h.key { .Some(k) => e.push(("key", json_str(k.clone()))), .None => e.push(("key", json_null())) }
+    e.push(("meshIndex", json_int(h.mesh_index.to_i64())))
+    match h.instance_index { .Some(i) => e.push(("instanceIndex", json_int(i.to_i64()))), .None => e.push(("instanceIndex", json_null())) }
+    e.push(("distance", json_float(h.distance.to_f64())))
+    e.push(("point", jvec3_to_json(h.point)))
+    e.push(("normal", jvec3_to_json(h.normal)))
+    json_object(move e)
+}
+
+pub fn layout_tree_report_to_json(r: LayoutTreeReport) -> JsonValue {
+    let nodes_j: Vec<JsonValue> = []
+    for i in 0u64..r.nodes.len() {
+        let nd: LayoutNodeReport = r.nodes[i].clone()
+        let ne: Vec<(str, JsonValue)> = []
+        ne.push(("index", json_int(nd.index.to_i64())))
+        match nd.key { .Some(k) => ne.push(("key", json_str(k.clone()))), .None => ne.push(("key", json_null())) }
+        ne.push(("kind", json_str(node_kind_to_str(nd.kind))))
+        ne.push(("x", json_float(nd.x.to_f64())))
+        ne.push(("y", json_float(nd.y.to_f64())))
+        ne.push(("width", json_float(nd.width.to_f64())))
+        ne.push(("height", json_float(nd.height.to_f64())))
+        ne.push(("clipped", json_bool(nd.clipped)))
+        ne.push(("zeroSized", json_bool(nd.zero_sized)))
+        match nd.text_preview { .Some(tp) => ne.push(("textPreview", json_str(tp.clone()))), .None => ne.push(("textPreview", json_null())) }
+        nodes_j.push(json_object(move ne))
+    }
+    let clipped_j: Vec<JsonValue> = []
+    for i in 0u64..r.clipped_nodes.len() { clipped_j.push(json_str(r.clipped_nodes[i].clone())) }
+    let zero_j: Vec<JsonValue> = []
+    for i in 0u64..r.zero_sized_nodes.len() { zero_j.push(json_str(r.zero_sized_nodes[i].clone())) }
+    let warn_j: Vec<JsonValue> = []
+    for i in 0u64..r.warnings.len() { warn_j.push(json_str(r.warnings[i].clone())) }
+    json_object([
+        ("width", json_float(r.width.to_f64())),
+        ("height", json_float(r.height.to_f64())),
+        ("nodes", json_array(move nodes_j)),
+        ("clippedNodes", json_array(move clipped_j)),
+        ("zeroSizedNodes", json_array(move zero_j)),
+        ("warnings", json_array(move warn_j)),
+    ])
+}
